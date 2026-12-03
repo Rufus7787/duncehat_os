@@ -40,3 +40,9 @@ Notes:
 - **seq behaviour (observed):** counts every send, not only screen changes. Ticks slowly when idle (periodic resends,
   so a late receiver catches up) and faster while navigating (every change is sent at once).
   → GUI can skip redraws when the text is unchanged. Idle resend rate: not measured yet.
+
+## 2026-12-03 — own GUI, step 2: `duncehat_gui.py` (PySide6) on hardware
+- LCD (DISPLAY), waveform (WAVE, 8×32 peaks) and start/end markers (TRIM, `num7` 5×7-bit numbers) all work with the real MPC.
+- Decoding lives in `protocol.py` (no MIDI/GUI), 5×7 dot font in `lcdfont.py`, look styled after the MPC500 (cyan LCD, dark-blue dots).
+- `--demo` runs on fake data (second LCD line reads `** DEMO  MODE **`).
+- Still open: the tempo-note byte (shows `?`), editing start/end from the PC (step 3).
