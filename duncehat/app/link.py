@@ -1,0 +1,490 @@
+"""
+link.py - the connection to the MPC500 (real one over MIDI, or the virtual one for --demo).
+
+One worker thread owns the MIDI ports: it reads everything that comes in, sends notes at once, and sends the
+Open500 requests (EVENT, PEEK, CAPS, PING) one at a time, waiting for each reply, as the MPC wants.
+
+The GUI only talks to `Link` (a QObject that lives in the GUI thread):
+    link.press("PLAY") / link.release("PLAY") / link.tap("PLAY", shift=False)
+    link.wheel(+1)
+    link.pad(i, velocity, on)        # i = 0..11 in the current bank
+    link.note(note, velocity, on)    # raw MIDI note to the MPC
+"""
+import collections
+import queue
+import time
+
+from PySide6.QtCore import QObject, QThread, Signal, QTimer
+
+import protocol as P
+
+PORT_HINTS = ("u2midi", "mpc500", "mpc")
+CLOCK_PPQ = 24
+
+
+# ------------------------------------------------------------------ transports
+class MidoTransport:
+    """Real MIDI ports via mido + python-rtmidi."""
+
+    def __init__(self, in_name=None, out_name=None):
+        import mido
+        self.mido = mido
+        ins, outs = mido.get_input_names(), mido.get_output_names()
+        self.in_name = in_name or pick_port(ins)
+        self.out_name = out_name or pick_port(outs)
+        if not self.in_name or not self.out_name:
+            raise RuntimeError(f"no MPC MIDI port found (in: {ins}, out: {outs})")
+        self.inp = mido.open_input(self.in_name)
+        self.out = mido.open_output(self.out_name)
+        self.name = f"{self.in_name} / {self.out_name}"
+
+    def send_sysex(self, body):
+        self.out.send(self.mido.Message("sysex", data=body))
+
+    def send_bytes(self, raw):
+        self.out.send(self.mido.Message.from_bytes(raw))
+
+    def poll(self):
+        return [m.bytes() for m in self.inp.iter_pending()]
+
+    def close(self):
+        for p in (self.inp, self.out):
+            try:
+                p.close()
+            except Exception:
+                pass
+
+
+def pick_port(names):
+    for hint in PORT_HINTS:
+        for n in names:
+            if hint in n.lower():
+                return n
+    return None
+
+
+def list_ports():
+    try:
+        import mido
+        return mido.get_input_names(), mido.get_output_names()
+    except Exception as e:
+        return [], [f"(mido/python-rtmidi missing: {e})"]
+
+
+class VirtualTransport:
+    """The virtual MPC500 (virtual_mpc.py) behind the same interface."""
+
+    def __init__(self):
+        from virtual_mpc import VirtualMPC
+        self.mpc = VirtualMPC()
+        self.name = "virtual MPC500 (demo)"
+
+    def send_sysex(self, body):
+        self.mpc.receive([0xF0] + list(body) + [0xF7])
+
+    def send_bytes(self, raw):
+        self.mpc.receive(list(raw))
+
+    def poll(self):
+        self.mpc.tick()
+        return self.mpc.take_output()
+
+    def close(self):
+        pass
+
+
+# ------------------------------------------------------------------ worker thread
+class Request:
+    __slots__ = ("kind", "args", "tag", "tries", "timeout", "rid", "deadline", "sent_at")
+
+    def __init__(self, kind, args, tag=None, tries=1, timeout=0.3):
+        self.kind, self.args, self.tag, self.tries, self.timeout = kind, args, tag, tries, timeout
+        self.rid = self.deadline = self.sent_at = None
+
+
+class LinkWorker(QThread):
+    message = Signal(dict)            # decoded MPC -> PC message
+    midi_in = Signal(int, int, int)   # status, data1, data2 (notes from the MPC's pads/sequencer)
+    reply = Signal(str, dict)         # tag, reply
+    status = Signal(str, str)         # text, state: ok / wait / error
+    stats = Signal(dict)
+
+    def __init__(self, transport_factory):
+        super().__init__()
+        self.factory = transport_factory
+        self.raw = queue.Queue()             # notes, clock: sent at once
+        self.reqs = collections.deque()      # Open500 requests: one at a time
+        self.lock = __import__("threading").Lock()
+        self.pending = None
+        self.rid = 0
+        self.st = {"in": 0, "out": 0, "ok": 0, "timeouts": 0, "bad": 0, "rtt_ms": 0.0}
+
+    # called from the GUI thread
+    def put_raw(self, raw):
+        self.raw.put(list(raw))
+
+    def put_request(self, req):
+        with self.lock:
+            if req.kind == "wheel":       # turn the data wheel fast -> one message with the sum, not 40
+                for q in reversed(self.reqs):
+                    if q.kind == "wheel":
+                        q.args = (q.args[0] + req.args[0],)
+                        return
+                    break
+            self.reqs.append(req)
+
+    def run(self):
+        try:
+            t = self.factory()
+        except Exception as e:
+            self.status.emit(str(e), "error")
+            return
+        self.status.emit(f"connected · {t.name}", "wait")
+        asm = P.ViewAssembler()
+        last_stats = 0.0
+        try:
+            while not self.isInterruptionRequested():
+                busy = False
+                # 1. incoming
+                for raw in t.poll():
+                    busy = True
+                    self.st["in"] += len(raw)
+                    if raw and raw[0] == 0xF0:
+                        d = P.decode(raw[1:-1] if raw[-1] == 0xF7 else raw[1:])
+                        if not d:
+                            continue
+                        if d["type"] == "bad":
+                            self.st["bad"] += 1
+                        elif d["type"] == "reply":
+                            self._got_reply(d)
+                        elif d["type"] == "viewpart":
+                            v = asm.feed(d)
+                            if v:
+                                self.message.emit(v)
+                        else:
+                            self.message.emit(d)
+                    elif raw and 0x80 <= raw[0] < 0xF0 and len(raw) >= 3:
+                        self.midi_in.emit(raw[0], raw[1], raw[2])
+                # 2. raw MIDI out (notes, clock): never waits
+                while True:
+                    try:
+                        raw = self.raw.get_nowait()
+                    except queue.Empty:
+                        break
+                    busy = True
+                    t.send_bytes(raw)
+                    self.st["out"] += len(raw)
+                # 3. requests
+                now = time.perf_counter()
+                if self.pending and now > self.pending.deadline:
+                    p = self.pending
+                    self.pending = None
+                    self.st["timeouts"] += 1
+                    p.tries -= 1
+                    if p.tries > 0:
+                        with self.lock:
+                            self.reqs.appendleft(p)
+                    elif p.tag:
+                        self.reply.emit(p.tag, {"timeout": True})
+                if not self.pending:
+                    with self.lock:
+                        req = self.reqs.popleft() if self.reqs else None
+                    if req:
+                        busy = True
+                        self._send_request(t, req)
+                if now - last_stats > 0.5:
+                    last_stats = now
+                    self.stats.emit(dict(self.st))
+                if not busy:
+                    time.sleep(0.001)
+        finally:
+            t.close()
+
+    def _send_request(self, t, r):
+        self.rid = (self.rid + 1) & 0x7F
+        r.rid = self.rid
+        if r.kind == "event":
+            body = P.encode_event(r.rid, *r.args)
+        elif r.kind == "wheel":
+            body = P.encode_event(r.rid, P.EV_WHEEL, 0, r.args[0])
+        elif r.kind == "peek":
+            body = P.encode_peek(r.rid, *r.args)
+        elif r.kind == "caps":
+            body = P.encode_caps(r.rid)
+        elif r.kind == "ping":
+            body = P.encode_ping(r.rid)
+        elif r.kind == "action":
+            body = P.encode_action(r.rid, *r.args)
+        else:
+            return
+        r.sent_at = time.perf_counter()
+        r.deadline = r.sent_at + r.timeout
+        self.pending = r
+        t.send_sysex(body)
+        self.st["out"] += len(body) + 2
+
+    def _got_reply(self, d):
+        p = self.pending
+        if not p or d["id"] != p.rid:
+            return
+        self.pending = None
+        self.st["ok"] += 1
+        rtt = (time.perf_counter() - p.sent_at) * 1000
+        self.st["rtt_ms"] = rtt if not self.st["rtt_ms"] else self.st["rtt_ms"] * 0.8 + rtt * 0.2
+        if p.tag:
+            self.reply.emit(p.tag, d)
+
+
+# ------------------------------------------------------------------ the GUI-side object
+class Link(QObject):
+    """Everything the GUI needs: send controls, and the MPC's state as far as we know it."""
+    display = Signal(list, int)          # codes[32], cursor
+    message = Signal(dict)               # every decoded MPC message (wave, trim, mix, pads, ...)
+    status = Signal(str, str)
+    stats = Signal(dict)
+    state_changed = Signal()             # bank / program / pad names / LEDs / transport
+    pad_hit = Signal(int, int)           # absolute pad 0..47, velocity (0 = release): from the app OR the MPC
+    note_in = Signal(int, int, int)      # note, velocity, channel: notes coming FROM the MPC
+    sent = Signal(str)                   # human readable: "PLAY", "SHIFT+STOP", "PAD 5 (A05) vel 100", "DATA +3"
+    lcd_unknown = Signal(int)
+
+    PAD_ROUTES = ("event+note", "event", "note")
+
+    def __init__(self, demo=False, in_name=None, out_name=None):
+        super().__init__()
+        self.demo = demo
+        self.in_name, self.out_name = in_name, out_name
+        self.worker = None
+        # what we know about the MPC
+        self.bank = 0
+        self.program = None
+        self.pad_names = [""] * 48
+        self.note_map = list(P.DEFAULT_NOTES)
+        self.note_map_real = False
+        self.levels = [100] * 48
+        self.version = None
+        self.connected = False
+        self.views_alive = 0.0
+        # transport / LEDs (inferred from what we send: the MPC does not report its LEDs)
+        self.playing = False
+        self.rec = False
+        self.overdub = False
+        self.full_level = False
+        self.levels12 = False
+        self.qlink_after = False
+        self.pad_route = "event+note"
+        self.channel = 0
+        self.seen_unknown = set()
+        self._caps = QTimer(self)
+        self._caps.timeout.connect(self._subscribe)
+
+    # ---- lifecycle
+    def start(self):
+        self.stop()
+        demo, i, o = self.demo, self.in_name, self.out_name
+        factory = (lambda: VirtualTransport()) if demo else (lambda: MidoTransport(i, o))
+        self.worker = LinkWorker(factory)
+        self.worker.message.connect(self._on_message)
+        self.worker.midi_in.connect(self._on_midi_in)
+        self.worker.reply.connect(self._on_reply)
+        self.worker.status.connect(self._on_status)
+        self.worker.stats.connect(self.stats)
+        self.worker.start()
+        self._caps.start(4000)
+        QTimer.singleShot(300, self._subscribe)
+
+    def stop(self):
+        self._caps.stop()
+        if self.worker:
+            self.worker.requestInterruption()
+            self.worker.wait(1500)
+            self.worker = None
+        self.connected = False
+
+    def set_ports(self, in_name, out_name, demo=False):
+        self.in_name, self.out_name, self.demo = in_name, out_name, demo
+        self.start()
+
+    # ---- sending
+    def _req(self, kind, args, tag=None, tries=1, timeout=0.3):
+        if self.worker:
+            self.worker.put_request(Request(kind, args, tag, tries, timeout))
+
+    def raw(self, b):
+        if self.worker:
+            self.worker.put_raw(b)
+
+    def press(self, name, shift=False):
+        code = P.KEY[name] | (P.EV_SHIFT if shift and name != "SHIFT" else 0)
+        self._req("event", (P.EV_PRESS, code, 0))
+        self._track_leds(name, shift)
+
+    def release(self, name, shift=False):
+        code = P.KEY[name] | (P.EV_SHIFT if shift and name != "SHIFT" else 0)
+        self._req("event", (P.EV_RELEASE, code, 0))
+
+    def tap(self, name, shift=False):
+        self.press(name, shift)
+        self.release(name, shift)
+        self.sent.emit(("SHIFT + " if shift else "") + nice(name))
+
+    def pad_as_key(self, i, on=True):
+        """A pad while MODE is on: the OS turns pads into keys 0x21 + pad (see protocol.PAD_KEY0)."""
+        self._req("event", (P.EV_PRESS if on else P.EV_RELEASE, P.PAD_KEY0 + i, 0))
+        self.pad_hit.emit(self.bank * 12 + i, 100 if on else 0)
+
+    def numeric_pad(self, i, on=True):
+        """A pad while NUMERIC is held: the OS posts the digit as a character event (4 press / 5 release)."""
+        if i < 10:
+            ch = ord(P.NUMERIC_CHARS[i])
+        elif i == 10:
+            if on:
+                self._minus = not getattr(self, "_minus", False)
+            ch = ord("-") if getattr(self, "_minus", False) else ord("+")
+        else:
+            return
+        self._req("event", (P.EV_CHAR_PRESS if on else P.EV_CHAR_RELEASE, ch, 0))
+        self.pad_hit.emit(self.bank * 12 + i, 100 if on else 0)
+
+    def select_mode(self, i):
+        """MODE then pad i (0-based), exactly the sequence the MPC makes itself: MODE on, pad-key press/release, MODE off."""
+        self.press("MODE")
+        self.pad_as_key(i, True)
+        self.pad_as_key(i, False)
+        self.release("MODE")
+
+    def wheel(self, delta):
+        if delta:
+            self._req("wheel", (int(delta),))
+
+    def pad(self, i, velocity, on=True, note=True):
+        """i = 0..11 in the current bank. Same route as a pad on the panel: the OS pad event (menus, MODE + PAD,
+        Grid Seq...) and/or the MIDI note (sound and recording). note=False: pad event only (MODE/NUMERIC + pad)."""
+        absolute = self.bank * 12 + i
+        vel = max(1, min(127, int(velocity))) if on else 0
+        if self.pad_route in ("event+note", "event") or not note:
+            self._req("event", (P.EV_PAD, i, vel))
+        if self.pad_route in ("event+note", "note") and note:
+            self.note(self.note_map[absolute], vel, on)
+        self.pad_hit.emit(absolute, vel)
+        if on:
+            self.sent.emit(f"PAD {i + 1} ({'ABCD'[self.bank]}{i + 1:02d}) vel {vel}")
+
+    def play_pad_note(self, absolute, velocity, on=True):
+        """For the grid editor: play an absolute pad (0..47) through its MIDI note, whatever the bank."""
+        self.note(self.note_map[absolute % 48], velocity if on else 0, on)
+
+    def note(self, note, velocity, on=True):
+        if on and velocity > 0:
+            self.raw([0x90 | self.channel, note & 0x7F, max(1, min(127, int(velocity)))])
+        else:
+            self.raw([0x80 | self.channel, note & 0x7F, 0])
+
+    def all_notes_off(self):
+        self.raw([0xB0 | self.channel, 123, 0])
+
+    def peek(self, addr, n, tag):
+        self._req("peek", (addr, n), tag, tries=2, timeout=0.6)
+
+    def _subscribe(self):
+        """MIDI Screen v11 publishes pad names, mixer and memory only while an app asks CAPS now and then."""
+        if self.version is None:
+            self._req("ping", (), "ping", tries=1, timeout=0.6)
+        self._req("caps", (), "caps", tries=1, timeout=0.6)
+
+    # ---- LEDs: the MPC does not send them, so follow our own presses (and the MPC's notes)
+    def _track_leds(self, name, shift):
+        if name in ("PLAY", "PLAY_START"):
+            self.playing = True
+        elif name == "STOP":
+            self.playing = self.rec = self.overdub = False
+        elif name == "REC_PLAY":
+            self.playing, self.rec, self.overdub = True, True, False
+        elif name == "OVERDUB_PLAY":
+            self.playing, self.overdub, self.rec = True, True, False
+        elif name == "FULL_LEVEL" and not shift:
+            self.full_level = not self.full_level
+            self.levels12 = False if self.full_level else self.levels12
+        elif name == "LEVELS_12" and not shift:
+            self.levels12 = not self.levels12
+            self.full_level = False if self.levels12 else self.full_level
+        elif name == "QLINK_AFTER":
+            self.qlink_after = not self.qlink_after
+        elif name.startswith("BANK_"):
+            self.bank = "ABCD".index(name[-1])
+        self.state_changed.emit()
+
+    # ---- incoming
+    def _on_status(self, text, state):
+        self.status.emit(text, state)
+
+    def _on_message(self, d):
+        t = d["type"]
+        if not self.connected:
+            self.connected = True
+            self.status.emit("link up · MPC talking", "ok")
+        if t == "display":
+            for c in d["codes"]:
+                if c < 32 and c not in (0x06, 0x07, 0x0E, 0x16) and c not in self.seen_unknown:
+                    self.seen_unknown.add(c)
+                    self.lcd_unknown.emit(c)
+            self.display.emit(d["codes"], d["cursor"])
+        elif t == "mix":
+            self.views_alive = time.time()
+            changed = d["bank"] != self.bank or d["program"] != self.program
+            self.bank = d["bank"]
+            self.levels = list(d["levels"])
+            if d["program"] != self.program:
+                self.program = d["program"]
+                self._read_note_map()
+            if changed:
+                self.state_changed.emit()
+        elif t == "pads":
+            if d["names"] != self.pad_names:
+                self.pad_names = d["names"]
+                self.state_changed.emit()
+        self.message.emit(d)
+
+    def _read_note_map(self):
+        """pad -> note table of the current program (2 PEEKs: 32 + 16 bytes)."""
+        if self.program is None:
+            return
+        base = P.PROG_BASE + self.program * P.PROG_STRIDE + P.PAD_TO_NOTE
+        self.peek(base, 32, "notes0")
+        self.peek(base + 32, 16, "notes1")
+
+    def _on_reply(self, tag, d):
+        if d.get("timeout"):
+            if tag == "ping":
+                self.status.emit("MPC is not answering requests: is MIDISCR.WAV (Open500 MIDI Screen) loaded?",
+                                 "error")
+            return
+        if tag == "ping":
+            self.version = d.get("version")
+            self.connected = True
+            self.status.emit(f"link up · MIDI Screen v{self.version}", "ok")
+        elif tag in ("notes0", "notes1") and d.get("bytes"):
+            off = 0 if tag == "notes0" else 32
+            for k, v in enumerate(d["bytes"]):
+                if off + k < 48 and 0 < v < 128:
+                    self.note_map[off + k] = v
+            self.note_map_real = True
+            self.state_changed.emit()
+
+    def _on_midi_in(self, status, a, b):
+        kind, ch = status & 0xF0, status & 0x0F
+        if kind in (0x90, 0x80):
+            vel = b if kind == 0x90 else 0
+            self.note_in.emit(a, vel, ch)
+            if a in self.note_map:
+                self.pad_hit.emit(self.note_map.index(a), vel)
+
+    def pad_for_note(self, note):
+        return self.note_map.index(note) if note in self.note_map else None
+
+
+def nice(name):
+    return {"LEVELS_12": "12 LEVELS", "QLINK_AFTER": "AFTER", "STEP_BACK": "LOCATE <", "STEP_FWD": "LOCATE >",
+            "REC_PLAY": "REC + PLAY", "OVERDUB_PLAY": "OVERDUB + PLAY", "ERASE": "ERASE/UNDO",
+            "CURSOR_UP": "CURSOR ▲", "CURSOR_DOWN": "CURSOR ▼", "CURSOR_LEFT": "CURSOR ◀",
+            "CURSOR_RIGHT": "CURSOR ▶"}.get(name, name.replace("_", " "))

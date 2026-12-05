@@ -1,0 +1,243 @@
+"""
+protocol.py - the Open500 link (SysEx F0 7D ...), both directions. Pure Python, no MIDI, no GUI.
+
+Source: Open500 docs/PROTOCOL.md + docs/o5link.js (reference receiver) + sdk/mpcmod.py (key codes, confirmed on HW).
+
+decode(data)  data = SysEx body from mido (F0/F7 stripped)  -> dict or None
+encode_*()    -> SysEx body for mido.Message('sysex', data=...)
+"""
+
+OPEN500 = 0x7D
+
+# ---- legacy screen messages (MPC ->) ----
+DISPLAY, WAVE, TRIM, CHOP, PLAYMSG = 0x01, 0x02, 0x03, 0x04, 0x05
+# ---- request / reply (<->) ----
+PING, PONG, PEEK, PEEK_R, POKE, POKE_R, EVENT, EVENT_R, CAPS, CAPS_R = range(0x10, 0x1A)
+HELLO = 0x20
+VIEW = 0x30
+ACTION, ACTION_R = 0x40, 0x41
+
+# ---- OS event types and key codes (sdk/mpcmod.py EVCODE: "event code", not the matrix id) ----
+EV_PRESS, EV_RELEASE, EV_WHEEL, EV_PAD = 2, 3, 6, 0x38
+EV_SHIFT = 0x40          # OR-ed into a key code by the OS while SHIFT is held
+KEY = {
+    "CURSOR_DOWN": 0x01, "CURSOR_LEFT": 0x02, "CURSOR_RIGHT": 0x03, "CURSOR_UP": 0x04,
+    "FULL_LEVEL": 0x05, "LEVELS_12": 0x06,
+    "BANK_A": 0x07, "BANK_B": 0x08, "BANK_C": 0x09, "BANK_D": 0x0A,
+    "TAP_TEMPO": 0x0B, "NOTE_REPEAT": 0x0C, "TRACK_MUTE": 0x0D, "STATUS": 0x0E,
+    "MODE": 0x0F, "METRONOME": 0x10, "TIMING_CORRECT": 0x11, "NUMERIC": 0x12,
+    "SEQUENCE": 0x13, "TRACK": 0x14, "PARAMS": 0x15, "ERASE": 0x16,
+    "STEP_BACK": 0x17, "STEP_FWD": 0x18, "PLAY_START": 0x19,
+    "REC": 0x1A, "OVERDUB": 0x1B, "STOP": 0x1C, "PLAY": 0x1D,
+    "REC_PLAY": 0x1E, "OVERDUB_PLAY": 0x1F, "QLINK_AFTER": 0x20, "SHIFT": 0x40,
+}
+# Pads as buttons (found in the OS 2026-12-05, input object FUN @file 0x534E4 / 0x53A96): while MODE is on, the OS's own
+# pad scanner does NOT post pad events but key events {2/3, 0x21 + pad}. The MODE screen only reacts to those.
+# The MODE key itself toggles that state: 1st press posts {2, 0x0F} (screen opens), the next one posts {3, 0x0F}
+# (screen closes); after a pad was used the OS sends {3, 0x0F} by itself.
+PAD_KEY0 = 0x21                     # PAD 1 = 0x21 ... PAD 12 = 0x2C
+# NUMERIC held + pad: the OS posts {4 press / 5 release, character}: '1'..'9', PAD 10 = '0', PAD 11 = '-' / '+'
+EV_CHAR_PRESS, EV_CHAR_RELEASE = 4, 5
+NUMERIC_CHARS = "1234567890"
+KEY_NAME = {v: k for k, v in KEY.items()}
+
+# ---- system views (MIDI Screen v11, published while an app sends CAPS now and then) ----
+VIEW_GRID, VIEW_MUTE, VIEW_PADS, VIEW_MIX, VIEW_MEM = 2, 4, 7, 10, 11
+
+# ---- OS 1.31 addresses, read-only through PEEK (sdk/README.md) ----
+PROG_BASE, PROG_IDX, PROG_STRIDE = 0x8837B5AC, 0x8847C0E2, 0x1F98
+PAD_TO_NOTE = 0x1ED8     # program + this: 48 bytes, pad -> MIDI note
+BANK_ADDR = 0x8849C98C
+
+
+# ------------------------------------------------------------------ number codecs
+def num7(data, i, n):
+    """n bytes of 7 bits, little-endian -> int"""
+    v = 0
+    for k in range(n - 1, -1, -1):
+        v = v * 128 + data[i + k]
+    return v
+
+
+def enc7(x, n):
+    """int -> n bytes of 7 bits, little-endian (negative numbers as 32-bit two's complement)"""
+    x &= 0xFFFFFFFF if n >= 5 else (1 << (7 * n)) - 1
+    out = []
+    for _ in range(n):
+        out.append(x & 0x7F)
+        x >>= 7
+    return out
+
+
+def pack7(b):
+    out = []
+    for i in range(0, len(b), 7):
+        g = b[i:i + 7]
+        hi = 0
+        for j, v in enumerate(g):
+            if v & 0x80:
+                hi |= 1 << j
+        out.append(hi)
+        out.extend(v & 0x7F for v in g)
+    return out
+
+
+def unpack7(b):
+    out = []
+    for i in range(0, len(b), 8):
+        hi = b[i]
+        for j in range(1, 8):
+            if i + j >= len(b):
+                break
+            out.append(b[i + j] | (0x80 if (hi >> (j - 1)) & 1 else 0))
+    return out
+
+
+def chk(d, start, end):
+    x = 0
+    for v in d[start:end]:
+        x ^= v
+    return x & 0x7F
+
+
+def u16(b, i):
+    return b[i] | b[i + 1] << 8
+
+
+def u32(b, i):
+    return b[i] | b[i + 1] << 8 | b[i + 2] << 16 | b[i + 3] << 24
+
+
+def cstr(b, i, n):
+    s = ""
+    for k in range(i, i + n):
+        if k >= len(b) or not b[k]:
+            break
+        s += chr(b[k]) if 32 <= b[k] < 127 else "?"
+    return s.rstrip()
+
+
+# ------------------------------------------------------------------ decode (MPC ->)
+def decode(data):
+    """data = SysEx body (no F0/F7). Positions below are body positions = o5link positions - 1."""
+    data = list(data)
+    if len(data) < 2 or data[0] != OPEN500:
+        return None
+    cmd, n = data[1], len(data)
+
+    if cmd == DISPLAY and n == 36:
+        return {"type": "display", "seq": data[2], "cursor": data[3] - 1, "codes": data[4:36]}
+    if cmd == WAVE and n == 36:
+        return {"type": "wave", "sig": data[2], "chunk": data[3], "peaks": data[4:36]}
+    if cmd == TRIM and n == 18:
+        return {"type": "trim", "sig": data[2], "length": num7(data, 3, 5), "start": num7(data, 8, 5),
+                "end": num7(data, 13, 5)}
+    if cmd == PLAYMSG and n == 16:
+        return {"type": "play", "sig": data[2], "on": bool(data[4]), "slice": data[5] - 1,
+                "start": num7(data, 6, 5), "end": num7(data, 11, 5)}
+    if cmd == HELLO and n >= 3:
+        return {"type": "hello", "n": data[2]}
+    if cmd == PONG and n >= 4:
+        return {"type": "reply", "cmd": cmd, "id": data[2], "version": data[3]}
+    if cmd == PEEK_R and n >= 4:
+        cnt = data[3]
+        out = [(data[4 + 2 * i] << 4) | data[5 + 2 * i] for i in range(cnt) if 5 + 2 * i < n]
+        return {"type": "reply", "cmd": cmd, "id": data[2], "bytes": out}
+    if cmd in (POKE_R, EVENT_R) and n >= 3:
+        return {"type": "reply", "cmd": cmd, "id": data[2]}
+    if cmd == CAPS_R and n >= 6:
+        if chk(data, 1, n - 1) != data[n - 1]:
+            return {"type": "bad"}
+        views = [{"view": data[5 + 2 * i], "ver": data[6 + 2 * i]} for i in range(data[4])]
+        return {"type": "reply", "cmd": cmd, "id": data[2], "proto": data[3], "views": views}
+    if cmd == ACTION_R and n >= 5:
+        if chk(data, 1, n - 1) != data[n - 1]:
+            return {"type": "bad"}
+        return {"type": "reply", "cmd": cmd, "id": data[2], "result": data[3]}
+    if cmd == VIEW and n >= 9:
+        if chk(data, 1, n - 1) != data[n - 1]:
+            return {"type": "bad"}
+        return {"type": "viewpart", "view": data[2], "ver": data[3], "seq": data[4], "part": data[5],
+                "nparts": data[6], "data": unpack7(data[7:n - 1])}
+    return None
+
+
+class ViewAssembler:
+    """Puts multi-part VIEW messages back together; returns a full view dict when complete."""
+
+    def __init__(self):
+        self.parts = {}
+
+    def feed(self, p):
+        key = (p["view"], p["seq"])
+        e = self.parts.setdefault(key, {"n": p["nparts"], "parts": {}})
+        e["parts"][p["part"]] = p["data"]
+        if len(e["parts"]) < e["n"]:
+            return None
+        data = []
+        for k in range(e["n"]):
+            data += e["parts"].get(k, [])
+        for k in [k for k in self.parts if k[0] == p["view"]]:
+            del self.parts[k]
+        return system_view({"view": p["view"], "ver": p["ver"], "seq": p["seq"], "data": data})
+
+
+def system_view(v):
+    d = v["data"]
+    if v["view"] == VIEW_MIX and len(d) >= 51:
+        return {"type": "mix", "program": u16(d, 0), "bank": d[2] & 3, "levels": d[3:51]}
+    if v["view"] == VIEW_PADS and len(d) >= 2 + 48 * 16:
+        return {"type": "pads", "program": u16(d, 0), "names": [cstr(d, 2 + 16 * i, 16) for i in range(48)]}
+    if v["view"] == VIEW_MEM and len(d) >= 30:
+        return {"type": "mem", "used": u32(d, 0), "total": u32(d, 4), "count": u16(d, 8), "frames": u32(d, 10),
+                "name": cstr(d, 14, 16)}
+    if v["view"] == VIEW_MUTE and len(d) >= 49:
+        return {"type": "mute", "bank": d[0], "flags": d[1:49]}
+    return {"type": "view", **v}
+
+
+# ------------------------------------------------------------------ encode (-> MPC)
+def encode_event(rid, ev_type, code, data=0):
+    """EVENT 0x16: the OS posts {type, code, data} as if it came from the panel. Reply: 0x17 id."""
+    return [OPEN500, EVENT, rid & 0x7F] + enc7(ev_type, 2) + enc7(code, 2) + enc7(data, 5)
+
+
+def encode_ping(rid):
+    return [OPEN500, PING, rid & 0x7F]
+
+
+def encode_peek(rid, addr, n):
+    return [OPEN500, PEEK, rid & 0x7F] + enc7(addr, 5) + [min(32, n)]
+
+
+def encode_caps(rid):
+    body = [OPEN500, CAPS, rid & 0x7F]
+    return body + [chk(body, 1, len(body))]
+
+
+def encode_action(rid, view, action, arg):
+    body = [OPEN500, ACTION, rid & 0x7F, view, action] + enc7(arg, 5)
+    return body + [chk(body, 1, len(body))]
+
+
+def reply_for(cmd):
+    return {PING: PONG, PEEK: PEEK_R, POKE: POKE_R, EVENT: EVENT_R, CAPS: CAPS_R, ACTION: ACTION_R}[cmd]
+
+
+# ------------------------------------------------------------------ MPC500 default pad notes
+# Used until the real map is read from the program (PEEK). Pads 1-12 per bank, same order as the MPC1000 default
+# map that the MPC500 shares (pads seen on hardware: 36/38/42/46 in bank A).
+DEFAULT_NOTES = [37, 36, 42, 82, 40, 38, 46, 44, 48, 47, 45, 43,
+                 49, 55, 51, 53, 54, 69, 81, 80, 65, 66, 76, 77,
+                 56, 62, 63, 64, 73, 74, 71, 39, 52, 57, 58, 59,
+                 60, 61, 67, 68, 70, 72, 75, 78, 79, 35, 41, 50]
+
+
+if __name__ == "__main__":
+    # self-test against the vectors in Open500's own test (sdk/addons/wav_midiscreen.py)
+    assert encode_event(8, EV_PRESS, KEY["PLAY"]) == [0x7D, 0x16, 8, 2, 0, 0x1D, 0, 0, 0, 0, 0, 0]
+    assert enc7(-3, 5) == enc7(0xFFFFFFFD, 5)
+    assert unpack7(pack7(list(range(256)))) == list(range(256))
+    d = decode([0x7D, 0x01, 5, 3] + [ord(c) for c in "001.01 x:120.0 ASq:01-Sequence01"])
+    assert d["cursor"] == 2 and len(d["codes"]) == 32
+    print("protocol ok")

@@ -1,0 +1,322 @@
+"""
+virtual_mpc.py - a small pretend MPC500 for --demo: answers the Open500 protocol like MIDI Screen v11 does.
+
+It is NOT an emulator of the real OS: it fakes enough screens (main, MODE + pads, LOAD/SAVE lists, SEQUENCE,
+TRACK, PARAMS...) to click through the app without the hardware. Text is made up where the real wording is unknown.
+"""
+import math
+import time
+
+import protocol as P
+
+NOTE_CHAR = 0x01            # the tempo note (custom character on the real LCD)
+
+MODE_PAGES = {              # pad (0-based) -> page, from the panel print
+    0: "SLIDER", 1: "LOAD", 2: "SAVE", 3: "RECORD", 4: "TRIM", 5: "PROGRAM", 6: "MIDI/SYNC", 7: "OTHER",
+    8: "EFFECT", 9: "SEQ EDIT", 10: "STEP EDIT", 11: "SONG",
+}
+FILES = ["AUTOLOAD.ALL", "DJ-Hip_Set.PGM", "DRUMS2.PGM", "ARUMS2.PGM", "NJEMTOPJDNG.PGM", "Sunny_Set.PGM",
+         "Top_Set.PGM", "emptyprogram.PGM", "KICK_01.WAV", "SNARE_02.WAV", "HAT_CL.WAV"]
+PADS = ["KICK_01", "SNARE_02", "HAT_CL", "HAT_OP", "CLAP_X", "RIM_09", "TOM_LO", "TOM_HI", "PERC_3", "VOX_HEY",
+        "BASS_C1", "STAB_F"] + [""] * 36
+OTHER = ["Grid Seq", "Chop Shop", "Pad Mute", "Scale Pads", "Seq Tools", "Master FX"]
+
+
+class VirtualMPC:
+    def __init__(self):
+        self.out = []
+        self.seq_counter = 0
+        self.tempo = 92.0
+        self.seq = 1
+        self.bar, self.beat = 1, 1
+        self.playing = False
+        self.rec = self.overdub = False
+        self.bank = 0
+        self.page = "MAIN"
+        self.field = 1               # MAIN: 0 = bar, 1 = tempo, 2 = sequence
+        self.list_pos = 0
+        self.shift = False
+        self.erase_held = False
+        self.track = 1
+        self.msg_until = 0
+        self.msg = None
+        self.last_tick = time.perf_counter()
+        self.last_screen = None
+        self.last_send = 0
+        self.wave_sent = False
+        self.trim = [800, 4600, 5487]
+
+    # ---------------------------------------------------------------- io
+    def take_output(self):
+        o, self.out = self.out, []
+        return o
+
+    def sysex(self, body):
+        self.out.append([0xF0] + list(body) + [0xF7])
+
+    def receive(self, raw):
+        if raw[0] == 0xF0:
+            body = raw[1:-1]
+            if len(body) < 3 or body[0] != P.OPEN500:
+                return
+            cmd, rid = body[1], body[2]
+            if cmd == P.EVENT:
+                self.on_event(P.num7(body, 3, 2), P.num7(body, 5, 2), P.num7(body, 7, 5))
+                self.sysex([P.OPEN500, P.EVENT_R, rid])
+            elif cmd == P.PING:
+                self.sysex([P.OPEN500, P.PONG, rid, 11])
+            elif cmd == P.CAPS:
+                b = [P.OPEN500, P.CAPS_R, rid, 1, 3, 7, 1, 10, 1, 11, 1]
+                self.sysex(b + [P.chk(b, 1, len(b))])
+                self.publish_views()
+            elif cmd == P.PEEK:
+                addr, n = P.num7(body, 3, 5), body[8]
+                data = self.peek(addr, n)
+                b = [P.OPEN500, P.PEEK_R, rid, len(data)]
+                for v in data:
+                    b += [v >> 4, v & 15]
+                self.sysex(b)
+        # MIDI notes from the app play the sound only; the screen is driven by the pad event
+
+    def peek(self, addr, n):
+        base = P.PROG_BASE + P.PAD_TO_NOTE
+        if base <= addr < base + 48:
+            off = addr - base
+            return P.DEFAULT_NOTES[off:off + n]
+        return [0] * n
+
+    def publish_views(self):
+        mix = [2, 0, self.bank] + [100 - (i * 7) % 40 for i in range(48)]
+        self.view(P.VIEW_MIX, mix)
+        pads = [2, 0]
+        for name in PADS:
+            pads += list(name.encode()[:16].ljust(16, b"\0"))
+        self.view(P.VIEW_PADS, pads)
+
+    def view(self, vw, data):
+        self.seq_counter = (self.seq_counter + 1) & 0x7F
+        parts = [data[i:i + 40] for i in range(0, len(data), 40)]
+        for k, part in enumerate(parts):
+            b = [P.OPEN500, P.VIEW, vw, 1, self.seq_counter, k, len(parts)] + P.pack7(part)
+            self.sysex(b + [P.chk(b, 1, len(b))])
+
+    # ---------------------------------------------------------------- the pretend OS
+    def on_event(self, typ, code, data):
+        if typ == P.EV_WHEEL:
+            delta = data - (1 << 32) if data & 0x80000000 else data
+            self.on_wheel(delta)
+            return
+        if typ == P.EV_PAD:
+            if data and self.page != "MODE":       # like the real OS: the MODE screen ignores pad events
+                self.on_pad(code, data)
+            return
+        if typ == P.EV_PRESS and P.PAD_KEY0 <= code < P.PAD_KEY0 + 12:
+            if self.page == "MODE":
+                self.page = MODE_PAGES[code - P.PAD_KEY0]
+                self.list_pos = 0
+                self.wave_sent = False
+                self.screen(force=True)
+            return
+        if typ in (P.EV_CHAR_PRESS, P.EV_CHAR_RELEASE):
+            if typ == P.EV_CHAR_PRESS:
+                self.flash(f"Numeric: {chr(code)}")
+                self.screen(force=True)
+            return
+        if typ == P.EV_RELEASE:
+            if code == P.KEY["MODE"] and self.page == "MODE":
+                self.page = getattr(self, "before_mode", "MAIN")     # like the real OS: MODE let go before a pad
+                self.screen(force=True)
+            if code == P.KEY["SHIFT"]:
+                self.shift = False
+            if code == P.KEY["ERASE"]:
+                self.erase_held = False
+            return
+        if typ != P.EV_PRESS:
+            return
+        shifted = bool(code & P.EV_SHIFT) and code != P.KEY["SHIFT"]
+        name = P.KEY_NAME.get(code & ~P.EV_SHIFT if shifted else code, "?")
+        if name == "SHIFT":
+            self.shift = True
+        elif name == "ERASE":
+            self.erase_held = True
+            self.flash("Erase: hit pad   to erase notes")
+        elif name in ("PLAY", "PLAY_START", "REC_PLAY", "OVERDUB_PLAY"):
+            if name == "PLAY_START":
+                self.bar, self.beat = 1, 1
+            self.playing = True
+            self.rec = name == "REC_PLAY"
+            self.overdub = name == "OVERDUB_PLAY"
+            self.last_tick = time.perf_counter()
+        elif name == "STOP":
+            self.playing = self.rec = self.overdub = False
+        elif name in ("REC", "OVERDUB"):
+            pass                                   # only meaningful held together with PLAY
+        elif name.startswith("BANK_"):
+            self.bank = "ABCD".index(name[-1])
+            self.publish_views()
+        elif name == "MODE":
+            if self.page != "MODE":
+                self.before_mode = self.page
+            self.page = "MODE"
+        elif name in ("SEQUENCE",):
+            self.page = "MAIN"
+        elif name == "TRACK":
+            self.page = "TRACK"
+        elif name == "PARAMS":
+            self.page = "PARAMS"
+        elif name == "STATUS":
+            self.page = "STATUS"
+        elif name == "TIMING_CORRECT":
+            self.page = "TIMING"
+        elif name == "METRONOME":
+            self.page = "METRONOME"
+        elif name == "NOTE_REPEAT":
+            self.flash("Note repeat")
+        elif name == "TRACK_MUTE":
+            self.page = "MUTE"
+        elif name == "TAP_TEMPO":
+            self.flash("Tap tempo")
+        elif name == "NUMERIC":
+            self.flash("Numeric mode")
+        elif name == "FULL_LEVEL":
+            if self.page not in ("MAIN", "MODE"):
+                self.page = "MAIN"                 # CANCEL
+            else:
+                self.flash("Full level")
+        elif name == "LEVELS_12":
+            if self.page in ("LOAD", "SAVE"):
+                self.flash(("Loading " if self.page == "LOAD" else "Saving ") + FILES[self.list_pos % len(FILES)])
+            else:
+                self.flash("12 levels")
+        elif name == "CURSOR_LEFT":
+            self.field = max(0, self.field - 1)
+        elif name == "CURSOR_RIGHT":
+            self.field = min(2, self.field + 1)
+        elif name in ("CURSOR_UP", "CURSOR_DOWN"):
+            self.list_pos += -1 if name == "CURSOR_UP" else 1
+        elif name in ("STEP_BACK", "STEP_FWD"):
+            d = -1 if name == "STEP_BACK" else 1
+            if shifted:
+                self.bar = max(1, self.bar + d)
+                self.beat = 1
+            else:
+                self.beat += d
+                if self.beat > 4:
+                    self.bar, self.beat = self.bar + 1, 1
+                if self.beat < 1:
+                    self.bar, self.beat = max(1, self.bar - 1), 4
+        elif name == "QLINK_AFTER":
+            self.flash("Q-link: after")
+        self.screen(force=True)
+
+    def on_wheel(self, delta):
+        if self.page == "MAIN":
+            if self.field == 0:
+                self.bar = max(1, self.bar + delta)
+            elif self.field == 1:
+                self.tempo = max(30.0, min(300.0, self.tempo + delta * 0.1 * (10 if self.shift else 1)))
+            else:
+                self.seq = max(1, min(99, self.seq + delta))
+        else:
+            self.list_pos += delta
+        self.screen(force=True)
+
+    def on_pad(self, pad, vel):
+        if self.page == "MODE":
+            self.page = MODE_PAGES[pad]
+            self.list_pos = 0
+            if self.page == "TRIM":
+                self.wave_sent = False
+        elif self.erase_held:
+            self.flash(f"Erased {'ABCD'[self.bank]}{pad + 1:02d}")
+        else:
+            absolute = self.bank * 12 + pad
+            note = P.DEFAULT_NOTES[absolute]
+            self.out.append([0x90, note, vel])      # the MPC echoes its pads on MIDI OUT
+            self.out.append([0x80, note, 0])
+            if self.page == "MAIN" and not self.playing:
+                self.flash(f"{'ABCD'[self.bank]}{pad + 1:02d} {PADS[absolute][:12] or '(empty)'}")
+        self.screen(force=True)
+
+    def flash(self, text):
+        self.msg = (text + " " * 32)[:32]
+        self.msg_until = time.perf_counter() + 1.2
+
+    def tick(self):
+        now = time.perf_counter()
+        if self.playing:
+            beats = (now - self.last_tick) * self.tempo / 60.0
+            self.last_tick = now
+            self.tick_f = getattr(self, "tick_f", 0.0) + beats
+            while self.tick_f >= 1:
+                self.tick_f -= 1
+                self.beat += 1
+                if self.beat > 4:
+                    self.beat, self.bar = 1, self.bar + 1
+                    if self.bar > 8:
+                        self.bar = 1
+        else:
+            self.last_tick = now
+        self.screen()
+        if self.page == "TRIM" and not self.wave_sent:
+            self.send_wave()
+
+    def send_wave(self):
+        peaks = [int(min(127, abs(math.sin(i / 6.0)) * 118 * math.exp(-i / 120) + 5)) for i in range(256)]
+        for c in range(8):
+            self.sysex([P.OPEN500, P.WAVE, 1, c] + peaks[c * 32:(c + 1) * 32])
+        s, e, n = self.trim
+        self.sysex([P.OPEN500, P.TRIM, 1] + P.enc7(n, 5) + P.enc7(s, 5) + P.enc7(e, 5))
+        self.wave_sent = True
+
+    # ---------------------------------------------------------------- screens
+    def text(self):
+        b = "ABCD"[self.bank]
+        if self.msg and time.perf_counter() < self.msg_until:
+            return self.msg, -1
+        p, k = self.page, self.list_pos
+        if p == "MAIN":
+            row0 = f"{self.bar:03d}.{self.beat:02d} \x01:{self.tempo:5.1f} {b}"
+            mark = "R" if self.rec else "O" if self.overdub else "-"
+            row1 = f"Sq:{self.seq:02d}{mark}Sequence{self.seq:02d}"
+            cursor = [2, 13, 20][self.field]
+            return row0 + row1, cursor
+        if p == "MODE":
+            return "MODE: press a pad (1=SLD 2=LOAD..)", -1
+        if p in ("LOAD", "SAVE"):
+            f = FILES[k % len(FILES)]
+            return f"{p:<6}{'CARD':>10}" + f"{f[:16]:<16}", 16
+        if p == "TRIM":
+            s, e, n = self.trim
+            return f"TRIM {PADS[0]:<11}" + f"St:{s:<5} End:{e:<4}", 19
+        if p == "PROGRAM":
+            names = ["DJ-Hip_Set", "DRUMS2", "ARUMS2", "Sunny_Set", "Top_Set"]
+            return f"Program:{names[k % 5]:<8}" + f"Pad:{b}01 Note:37 ", 8
+        if p == "OTHER":
+            return "OTHER" + " " * 11 + f"{OTHER[k % len(OTHER)]:<16}", 16
+        if p == "MIDI/SYNC":
+            return "Receive ch: ALL " + "Sync: OFF       ", 12
+        if p == "TRACK":
+            return f"Track:{self.track:02d}-Track{self.track:02d}"[:16].ljust(16) + "Pgm: DJ-Hip_Set ", 7
+        if p == "PARAMS":
+            return "Track params    " + "MIDI ch:1  Vel:100"[:16], 24
+        if p == "STATUS":
+            return "Memory  62% used" + "Samples: 24     ", -1
+        if p == "TIMING":
+            return "Timing correct  " + "Note: 1/16  Sw:50", 27
+        if p == "METRONOME":
+            return "Count in: REC   " + "Click: 1/4  Vol:80"[:16], 24
+        if p == "MUTE":
+            return "Track mute: pads" + "1-12 = tracks   ", -1
+        return f"{p:<16}" + "(virtual page)  ", -1
+
+    def screen(self, force=False):
+        now = time.perf_counter()
+        text, cursor = self.text()
+        if text == self.last_screen and not force and now - self.last_send < 1.0:
+            return
+        if text != self.last_screen or force or now - self.last_send >= 1.0:
+            self.last_screen, self.last_send = text, now
+            codes = [ord(c) & 0x7F for c in text[:32].ljust(32)]
+            self.seq_counter = (self.seq_counter + 1) & 0x7F
+            self.sysex([P.OPEN500, P.DISPLAY, self.seq_counter, cursor + 1] + codes)

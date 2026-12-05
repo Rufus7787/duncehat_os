@@ -1,0 +1,512 @@
+"""
+duncehat.py - duncehatOS: the MPC500 on your desktop.
+
+    pip install PySide6 mido python-rtmidi
+    python duncehat.py            real MPC over the U2MIDI cable (Open500 + MIDISCR.WAV loaded on the MPC)
+    python duncehat.py --demo     virtual MPC, no hardware needed
+
+Two modes (Ctrl+1 / Ctrl+2, or the switch at the top):
+  MPC MODE   the front panel, every control clickable; it drives the real MPC (press H for keyboard stickers)
+  ADVANCED   grid editor (plays and records through the MPC), history, LCD mirror + mini remote
+"""
+import os
+import sys
+import time
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+
+from PySide6.QtCore import Qt, QTimer, QStandardPaths, QRectF, QPointF
+from PySide6.QtGui import QKeySequence, QShortcut, QPainter, QColor, QPen, QAction, QActionGroup, QIcon, QPixmap
+from PySide6.QtWidgets import (QApplication, QMainWindow, QWidget, QVBoxLayout, QHBoxLayout, QLabel, QPushButton,
+                               QStackedWidget, QSplitter, QToolButton, QMenu, QFileDialog, QMessageBox, QGridLayout,
+                               QFrame, QSizePolicy)
+
+from theme import C, qc, STYLESHEET, ui_font
+from link import Link, list_ports, nice
+from mpc_panel import MpcPanel
+from lcd import LcdWidget
+from model import Project
+from grid import GridPage
+from history_panel import HistoryPanel
+
+APP = "duncehatOS"
+
+
+class Led(QWidget):
+    def __init__(self):
+        super().__init__()
+        self.state = "off"
+        self.setFixedSize(14, 14)
+
+    def set(self, state):
+        self.state = state
+        self.update()
+
+    def paintEvent(self, _):
+        p = QPainter(self)
+        p.setRenderHint(QPainter.Antialiasing)
+        col = {"ok": C["led_green"], "error": C["led_red"], "wait": C["accent"]}.get(self.state, C["led_off"])
+        if self.state != "off":
+            g = QColor(col)
+            g.setAlpha(70)
+            p.setBrush(g)
+            p.setPen(Qt.NoPen)
+            p.drawEllipse(QPointF(7, 7), 7, 7)
+        p.setBrush(QColor(col))
+        p.setPen(QPen(QColor("#000"), 1))
+        p.drawEllipse(QPointF(7, 7), 4, 4)
+
+
+class ModeSwitch(QWidget):
+    """MPC MODE | ADVANCED segmented switch."""
+
+    def __init__(self, on_change):
+        super().__init__()
+        lay = QHBoxLayout(self)
+        lay.setContentsMargins(0, 0, 0, 0)
+        lay.setSpacing(0)
+        self.btns = []
+        for i, name in enumerate(("MPC MODE", "ADVANCED")):
+            b = QPushButton(name)
+            b.setCheckable(True)
+            b.setMinimumWidth(110)
+            b.setStyleSheet(
+                f"QPushButton {{ border-radius: 0; font-weight: bold; letter-spacing: 1px; padding: 5px 14px;"
+                f" {'border-top-left-radius: 5px; border-bottom-left-radius: 5px;' if i == 0 else 'border-top-right-radius: 5px; border-bottom-right-radius: 5px;'} }}")
+            b.clicked.connect(lambda _=False, k=i: on_change(k))
+            lay.addWidget(b)
+            self.btns.append(b)
+
+    def set(self, i):
+        for k, b in enumerate(self.btns):
+            b.setChecked(k == i)
+
+
+class SampleView(QWidget):
+    """Waveform of the current sample (TRIM page on the MPC): 256 columns + start/end."""
+
+    def __init__(self):
+        super().__init__()
+        self.sig, self.peaks, self.have, self.trim = None, [0] * 256, [False] * 8, None
+        self.setMinimumHeight(90)
+
+    def on_message(self, d):
+        t = d["type"]
+        if t in ("wave", "trim") and d["sig"] != self.sig:
+            self.sig, self.peaks, self.have, self.trim = d["sig"], [0] * 256, [False] * 8, None
+        if t == "wave" and 0 <= d["chunk"] < 8:
+            self.peaks[d["chunk"] * 32:(d["chunk"] + 1) * 32] = d["peaks"]
+            self.have[d["chunk"]] = True
+            self.update()
+        elif t == "trim":
+            self.trim = d
+            self.update()
+
+    def paintEvent(self, _):
+        p = QPainter(self)
+        r = QRectF(self.rect()).adjusted(1, 1, -1, -1)
+        p.fillRect(r, QColor("#0b1a2a"))
+        p.setPen(QPen(qc("line"), 1))
+        p.drawRect(r)
+        if not any(self.have):
+            p.setPen(QColor(C["text_dim"]))
+            p.setFont(ui_font(11))
+            p.drawText(r, Qt.AlignCenter, "open TRIM on the MPC (MODE + PAD 5)\nto see the sample here")
+            return
+        mid = r.center().y()
+        cw = r.width() / 256
+        x0 = x1 = None
+        if self.trim and self.trim["length"]:
+            L = self.trim["length"]
+            x0 = r.left() + r.width() * self.trim["start"] / L
+            x1 = r.left() + r.width() * self.trim["end"] / L
+        for c in range(256):
+            if not self.have[c // 32]:
+                continue
+            x = r.left() + c * cw
+            h = self.peaks[c] / 127 * (r.height() / 2 - 4)
+            inside = x0 is None or x0 <= x <= x1
+            p.fillRect(QRectF(x, mid - h, max(1.0, cw * 0.8), 2 * h), QColor(C["accent2"] if inside else "#2e5d80"))
+        if x0 is not None:
+            p.setPen(QPen(qc("accent"), 1.4))
+            p.drawLine(QPointF(x0, r.top()), QPointF(x0, r.bottom()))
+            p.drawLine(QPointF(x1, r.top()), QPointF(x1, r.bottom()))
+            p.setFont(ui_font(10, True))
+            p.drawText(QPointF(r.left() + 4, r.bottom() - 4),
+                       f"start {self.trim['start']}   end {self.trim['end']}   len {self.trim['length']}")
+
+
+class MiniRemote(QWidget):
+    """The keys you need most, next to the grid: menus, cursor, wheel (scroll on the LCD), DO IT / CANCEL, transport."""
+
+    def __init__(self, link):
+        super().__init__()
+        self.link = link
+        g = QGridLayout(self)
+        g.setContentsMargins(0, 0, 0, 0)
+        g.setSpacing(4)
+        keys = [
+            [("MODE", "MODE"), ("MAIN", "SEQUENCE"), ("TRACK", "TRACK"), ("PARAMS", "PARAMS")],
+            [("◀", "CURSOR_LEFT"), ("▲", "CURSOR_UP"), ("▼", "CURSOR_DOWN"), ("▶", "CURSOR_RIGHT")],
+            [("−", -1), ("+", +1), ("CANCEL", "FULL_LEVEL"), ("DO IT", "LEVELS_12")],
+            [("■ STOP", "STOP"), ("▶ PLAY", "PLAY"), ("● REC+PLAY", "REC_PLAY"), ("|◀ START", "PLAY_START")],
+        ]
+        for r, row in enumerate(keys):
+            for c, (label, key) in enumerate(row):
+                b = QPushButton(label + (" ▾" if key == "MODE" else ""))
+                b.setFocusPolicy(Qt.NoFocus)
+                b.setMinimumHeight(26)
+                if key == "MODE":           # MODE is "hold + pad": pick the mode from a list instead
+                    menu = QMenu(b)
+                    for k, name in enumerate(("SLIDER", "LOAD", "SAVE", "RECORD", "TRIM", "PROGRAM", "MIDI/SYNC",
+                                              "OTHER", "EFFECT", "SEQ EDIT", "STEP EDIT", "SONG")):
+                        menu.addAction(f"{k + 1:>2}  {name}",
+                                       lambda k=k, n=name: (self.link.select_mode(k), self.link.sent.emit(f"MODE + PAD {k + 1} ({n})")))
+                    b.setMenu(menu)
+                    g.addWidget(b, r, c)
+                    continue
+                if isinstance(key, int):
+                    b.clicked.connect(lambda _=False, d=key: (self.link.wheel(d), self.link.sent.emit(f"DATA {d:+d}")))
+                    b.setAutoRepeat(True)
+                    b.setToolTip("DATA wheel (or scroll on the LCD)")
+                else:
+                    b.clicked.connect(lambda _=False, k=key: self.link.tap(k))
+                if key in ("REC_PLAY",):
+                    b.setStyleSheet(f"color: {C['danger']};")
+                g.addWidget(b, r, c)
+
+
+class MainWindow(QMainWindow):
+    def __init__(self, demo=False):
+        super().__init__()
+        self.setWindowTitle(APP + (" — demo (virtual MPC)" if demo else ""))
+        self.resize(1600, 980)
+        self.project = Project()
+        self.link = Link(demo=demo)
+
+        # --- top bar
+        top = QWidget()
+        top.setStyleSheet(f"background: {C['chrome']}; border-bottom: 1px solid {C['line']};")
+        tl = QHBoxLayout(top)
+        tl.setContentsMargins(12, 6, 12, 6)
+        brand = QLabel("duncehat<span style='color:%s'>OS</span>" % C["accent"])
+        brand.setStyleSheet("font-size: 17px; font-weight: 900; font-style: italic; letter-spacing: 1px;")
+        tl.addWidget(brand)
+        tl.addSpacing(18)
+        self.switch = ModeSwitch(self.set_mode)
+        tl.addWidget(self.switch)
+        tl.addSpacing(18)
+        self.led = Led()
+        tl.addWidget(self.led)
+        self.status = QLabel("starting…")
+        self.status.setStyleSheet(f"color: {C['text_dim']};")
+        tl.addWidget(self.status, 1)
+        self.file_btn = self._menu_button("File", [
+            ("New project", self.new_project, "Ctrl+N"), ("Open project…", self.open_project, "Ctrl+O"),
+            ("Save project", self.save_project, "Ctrl+S"), ("Save project as…", self.save_as, "Ctrl+Shift+S")])
+        tl.addWidget(self.file_btn)
+        self.port_btn = QToolButton()
+        self.port_btn.setText("MIDI")
+        self.port_btn.setPopupMode(QToolButton.InstantPopup)
+        self.port_menu = QMenu(self.port_btn)
+        self.port_menu.aboutToShow.connect(self._fill_ports)
+        self.port_btn.setMenu(self.port_menu)
+        tl.addWidget(self.port_btn)
+        self.set_btn = QToolButton()
+        self.set_btn.setText("Settings")
+        self.set_btn.setPopupMode(QToolButton.InstantPopup)
+        self.set_btn.setMenu(self._settings_menu())
+        tl.addWidget(self.set_btn)
+        help_b = QPushButton("?")
+        help_b.setFixedWidth(30)
+        help_b.clicked.connect(self.show_help)
+        tl.addWidget(help_b)
+
+        # --- MPC mode page
+        self.panel = MpcPanel(self.link)
+        mpc_page = QWidget()
+        ml = QVBoxLayout(mpc_page)
+        ml.setContentsMargins(10, 8, 10, 4)
+        ml.addWidget(self.panel, 1)
+
+        # --- advanced page
+        self.gridpage = GridPage(self.project, self.link)
+        side = QWidget()
+        side.setMinimumWidth(300)
+        side.setMaximumWidth(460)
+        sl = QVBoxLayout(side)
+        sl.setContentsMargins(10, 8, 10, 8)
+        h1 = QLabel("MPC  ·  LIVE")
+        h1.setObjectName("h")
+        sl.addWidget(h1)
+        self.mirror = LcdWidget()
+        self.mirror.setFixedHeight(84)
+        self.mirror.wheel_turned.connect(lambda d: (self.link.wheel(d), self.link.sent.emit(f"DATA {d:+d}")))
+        self.mirror.setToolTip("Live copy of the MPC's LCD. Scroll on it = DATA wheel.")
+        sl.addWidget(self.mirror)
+        sl.addWidget(MiniRemote(self.link))
+        self.sample = SampleView()
+        sl.addWidget(self.sample)
+        sl.addSpacing(6)
+        self.history = HistoryPanel(self.project.history)
+        sl.addWidget(self.history, 1)
+        split = QSplitter(Qt.Horizontal)
+        split.addWidget(self.gridpage)
+        split.addWidget(side)
+        split.setStretchFactor(0, 1)
+        split.setSizes([1200, 360])
+
+        self.stack = QStackedWidget()
+        self.stack.addWidget(mpc_page)
+        self.stack.addWidget(split)
+
+        # --- bottom bar
+        bottom = QWidget()
+        bottom.setStyleSheet(f"background: {C['chrome']}; border-top: 1px solid {C['line']};")
+        bl = QHBoxLayout(bottom)
+        bl.setContentsMargins(12, 3, 12, 3)
+        self.last = QLabel("")
+        self.last.setStyleSheet(f"color: {C['accent']}; font-weight: bold;")
+        self.info = QLabel("")
+        self.info.setStyleSheet(f"color: {C['text_dim']};")
+        self.stats_l = QLabel("")
+        self.stats_l.setStyleSheet(f"color: {C['text_dim']};")
+        bl.addWidget(self.last)
+        bl.addSpacing(16)
+        bl.addWidget(self.info, 1)
+        bl.addWidget(self.stats_l)
+
+        root = QWidget()
+        rl = QVBoxLayout(root)
+        rl.setContentsMargins(0, 0, 0, 0)
+        rl.setSpacing(0)
+        rl.addWidget(top)
+        rl.addWidget(self.stack, 1)
+        rl.addWidget(bottom)
+        self.setCentralWidget(root)
+
+        # --- wiring
+        L = self.link
+        L.status.connect(self.on_status)
+        L.stats.connect(self.on_stats)
+        L.display.connect(self.mirror.set_display)
+        L.message.connect(self.sample.on_message)
+        L.sent.connect(self.on_sent)
+        L.lcd_unknown.connect(lambda c: self.say(
+            f"LCD sent character code 0x{c:02X}: drawn as ♩ for now (tell Claude where it showed up)"))
+        L.state_changed.connect(self._bank_follow)
+        for w in (self.panel, self.gridpage, self.history):
+            sig = getattr(w, "status_msg", None) or getattr(w, "message", None)
+            if sig:
+                sig.connect(self.say)
+
+        for seq, fn in (("Ctrl+1", lambda: self.set_mode(0)), ("Ctrl+2", lambda: self.set_mode(1)),
+                        ("Ctrl+Z", self._undo), ("Ctrl+Y", self._redo), ("Ctrl+Shift+Z", self._redo),
+                        ("F11", self._fullscreen)):
+            QShortcut(QKeySequence(seq), self, activated=fn)
+        QShortcut(QKeySequence("Space"), self.gridpage, activated=self.gridpage.toggle_play,
+                  context=Qt.WidgetWithChildrenShortcut)
+
+        self.autosave = QTimer(self)
+        self.autosave.timeout.connect(self._autosave)
+        self.autosave.start(60_000)
+        self.set_mode(0)
+        L.start()
+        self.project.history.log("Session started" + (" (demo)" if demo else ""), "info")
+
+    # ---- helpers
+    def _menu_button(self, text, items):
+        b = QToolButton()
+        b.setText(text)
+        b.setPopupMode(QToolButton.InstantPopup)
+        m = QMenu(b)
+        for label, fn, key in items:
+            a = m.addAction(label, fn)
+            if key:
+                a.setShortcut(QKeySequence(key))
+                self.addAction(a)
+        b.setMenu(m)
+        return b
+
+    def _settings_menu(self):
+        m = QMenu(self)
+        sub = m.addMenu("Pads send")
+        grp = QActionGroup(self)
+        for route, label in (("event+note", "Pad event + MIDI note (default)"),
+                             ("event", "Pad event only (like the panel; menus, MODE + PAD)"),
+                             ("note", "MIDI note only (sound/recording, no menus)")):
+            a = QAction(label, self, checkable=True)
+            a.setChecked(route == self.link.pad_route)
+            a.triggered.connect(lambda _=False, r=route: self._set_route(r))
+            grp.addAction(a)
+            sub.addAction(a)
+        ch = m.addMenu("MIDI channel for notes")
+        grp2 = QActionGroup(self)
+        for c in range(16):
+            a = QAction(f"Channel {c + 1}", self, checkable=True)
+            a.setChecked(c == self.link.channel)
+            a.triggered.connect(lambda _=False, k=c: setattr(self.link, "channel", k))
+            grp2.addAction(a)
+            ch.addAction(a)
+        m.addSeparator()
+        a = m.addAction("Keyboard stickers on the panel (H)")
+        a.triggered.connect(lambda: (setattr(self.panel, "hints", not self.panel.hints), self.panel.update()))
+        a = m.addAction("Re-read pad notes from the MPC")
+        a.triggered.connect(self.link._read_note_map)
+        return m
+
+    def _set_route(self, r):
+        self.link.pad_route = r
+        self.say(f"Pads now send: {r}")
+
+    def _fill_ports(self):
+        m = self.port_menu
+        m.clear()
+        ins, outs = list_ports()
+        m.addSection("Connect to")
+        a = m.addAction("Virtual MPC (demo)")
+        a.triggered.connect(lambda: self._connect(None, None, True))
+        auto = m.addAction("Auto-detect (U2MIDI / MPC500)")
+        auto.triggered.connect(lambda: self._connect(None, None, False))
+        m.addSection("Input → Output")
+        for i in ins:
+            for o in outs:
+                if i.split()[0] == o.split()[0]:
+                    a = m.addAction(f"{i}  →  {o}")
+                    a.triggered.connect(lambda _=False, a_=i, b_=o: self._connect(a_, b_, False))
+        if not ins:
+            m.addAction("(no MIDI inputs found)").setEnabled(False)
+
+    def _connect(self, i, o, demo):
+        self.link.set_ports(i, o, demo)
+        self.setWindowTitle(APP + (" — demo (virtual MPC)" if demo else ""))
+        self.project.history.log("Connected to " + ("virtual MPC" if demo else (i or "auto-detected port")), "info")
+
+    def set_mode(self, i):
+        self.stack.setCurrentIndex(i)
+        self.switch.set(i)
+        (self.panel if i == 0 else self.gridpage.grid).setFocus()
+        if i == 0:
+            self.say("MPC MODE · click anything · press H for keyboard stickers")
+        else:
+            self.say("ADVANCED · grid: click to add, drag to move, right-click to delete, Ctrl+wheel to zoom")
+
+    def _bank_follow(self):
+        pass
+
+    def say(self, text):
+        self.info.setText(text)
+
+    def on_status(self, text, state):
+        self.status.setText(text)
+        self.led.set(state)
+
+    def on_stats(self, st):
+        rtt = f" · {st['rtt_ms']:.0f} ms" if st.get("rtt_ms") else ""
+        bad = f" · {st['timeouts']} no-reply" if st.get("timeouts") else ""
+        self.stats_l.setText(f"in {st['in']} B · out {st['out']} B · {st['ok']} replies{rtt}{bad}")
+
+    def on_sent(self, label):
+        self.last.setText(label)
+        self.project.history.log(label, "mpc")
+
+    def _undo(self):
+        lbl = self.project.history.undo()
+        self.say(f"Undo: {lbl}" if lbl else "Nothing to undo")
+
+    def _redo(self):
+        lbl = self.project.history.redo()
+        self.say(f"Redo: {lbl}" if lbl else "Nothing to redo")
+
+    def _fullscreen(self):
+        self.showNormal() if self.isFullScreen() else self.showFullScreen()
+
+    # ---- project files
+    def _project_dir(self):
+        d = os.path.join(QStandardPaths.writableLocation(QStandardPaths.DocumentsLocation), "duncehatOS")
+        os.makedirs(d, exist_ok=True)
+        return d
+
+    def new_project(self):
+        if QMessageBox.question(self, APP, "Start a new project? Unsaved changes are lost "
+                                           "(the autosave in Documents/duncehatOS keeps the last minute).") \
+                != QMessageBox.Yes:
+            return
+        self.gridpage.set_playing(False)
+        from model import Pattern
+        pr = self.project
+        pr.patterns, pr.current, pr.path, pr.old_log = [Pattern()], 0, None, []
+        pr.history.entries = []
+        pr.changed.emit()
+        pr.history.changed.emit()
+        self.gridpage.grid.fit()
+
+    def open_project(self):
+        path, _ = QFileDialog.getOpenFileName(self, "Open project", self._project_dir(),
+                                              "duncehatOS projects (*.dhat.json *.json)")
+        if path:
+            self.gridpage.set_playing(False)
+            self.project.load(path)
+            self.gridpage.refresh()
+            self.gridpage.grid.fit()
+            self.project.history.log(f"Opened {os.path.basename(path)}", "info")
+
+    def save_project(self):
+        if not self.project.path:
+            return self.save_as()
+        self.project.save(self.project.path)
+        self.say(f"Saved {self.project.path}")
+
+    def save_as(self):
+        path, _ = QFileDialog.getSaveFileName(self, "Save project", os.path.join(self._project_dir(), "session.dhat.json"),
+                                              "duncehatOS projects (*.dhat.json)")
+        if path:
+            self.project.save(path)
+            self.say(f"Saved {path}")
+
+    def _autosave(self):
+        try:
+            p = self.project.path
+            self.project.save(os.path.join(self._project_dir(), "autosave.dhat.json"))
+            self.project.path = p
+        except Exception as e:
+            self.say(f"autosave failed: {e}")
+
+    def show_help(self):
+        QMessageBox.information(self, APP, (
+            "MPC MODE\n"
+            "• Click any button, pad or cursor key: it goes to the MPC as if you pressed it.\n"
+            "• Pads: higher on the pad = harder hit (FULL LEVEL on = 127).\n"
+            "• MODE, SHIFT, REC, OVERDUB, ERASE, NOTE REPEAT, NUMERIC, TAP TEMPO: click = held until the next control\n  (MODE then a pad = that mode, REC then PLAY = record).\n"
+            "• DATA wheel: drag around it, or scroll on the wheel or the LCD.\n"
+            "• Keyboard: H shows the stickers. Pads Z X C / A S D / Q W E / 1 2 3, arrows, PgUp/PgDn, Space,\n"
+            "  Enter = DO IT, Esc = CANCEL, F1–F4 = banks.\n"
+            "• The volume/gain knobs and the Q-link slider are analog: only on the MPC itself.\n"
+            "• LEDs follow what you do in the app (the MPC doesn't report them).\n\n"
+            "ADVANCED\n"
+            "• Grid: click = add, drag = move, right edge = length, right-click/double-click = delete,\n"
+            "  Ctrl+drag = select box, Alt+drag = copy, Ctrl+wheel = zoom, Q = quantize, Ctrl+D = duplicate.\n"
+            "• ▶ plays the pattern through the MPC's sounds. ● records what you hit on the MPC's pads.\n"
+            "• Export a MIDI file from the pattern menu (⋯) and LOAD it on the MPC.\n"
+            "• History: every edit, click one to jump back. Ctrl+Z / Ctrl+Y.\n\n"
+            "Ctrl+1 / Ctrl+2 switch modes · F11 full screen · projects autosave to Documents/duncehatOS"))
+
+    def closeEvent(self, e):
+        self.gridpage.set_playing(False)
+        self._autosave()
+        self.link.all_notes_off()
+        self.link.stop()
+        super().closeEvent(e)
+
+
+def main():
+    app = QApplication(sys.argv)
+    app.setApplicationName(APP)
+    app.setStyleSheet(STYLESHEET)
+    win = MainWindow(demo="--demo" in sys.argv)
+    win.show()
+    sys.exit(app.exec())
+
+
+if __name__ == "__main__":
+    main()

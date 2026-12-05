@@ -46,3 +46,13 @@ Notes:
 - Decoding lives in `protocol.py` (no MIDI/GUI), 5×7 dot font in `lcdfont.py`, look styled after the MPC500 (cyan LCD, dark-blue dots).
 - `--demo` runs on fake data (second LCD line reads `** DEMO  MODE **`).
 - Still open: the tempo-note byte (shows `?`), editing start/end from the PC (step 3).
+
+## 2026-12-05 — app v1 (`duncehat/app/duncehat.py`): MPC mode + advanced mode on hardware
+- Full front panel (MPC mode) drives the real MPC through Open500 EVENT messages; link, LCD mirror and buttons work.
+- **Bug: MODE + PAD did not open the mode.** First the MODE screen closed at once (the app sent press + release; the OS
+  posts "MODE released" only when MODE is switched off, and closes the screen on it). Then the screen stayed but the pad
+  did nothing: while MODE is on, the OS's pad scanner sends pads as **key events 0x21 + pad**, not as pad events (0x38).
+  Found in the firmware (pad input function, file offset 0x534E4; MODE toggle 0x53A96). Fixed: MODE + PAD n now sends
+  `{2,0x0F} {2,0x20+n} {3,0x20+n} {3,0x0F}`, exactly what the MPC does itself. **Confirmed on hardware: works.**
+- Not tested yet: NUMERIC + pad (character events 4/5), LOAD/SAVE with DO IT, REC/OVERDUB + PLAY, grid playback and
+  recording from the pads, pad double-trigger question (Settings → Pads send), the tempo-note byte.
