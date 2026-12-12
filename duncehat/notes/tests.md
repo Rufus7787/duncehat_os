@@ -148,3 +148,10 @@ Advanced mode is parked behind `--daw`. Start normally first (read-only):
    sequence plays → the MPC should mute/unmute that track (check on the MPC's TRACK MUTE page too).
    If the MPC ignores it until STOP/PLAY, note that: the OS may keep a copy of the mutes elsewhere.
 
+### Results 2026-12-12 (Rufus)
+- Steps 1-6 OK after fixes (auto-load, tempo 160.8 from +0x20, playhead, sequence switching, MPC-side mutes,
+  STOP on the unit ends quiet mode). Ctrl+2 does nothing on this PC (not needed).
+- **Step 7 OK: mute/unmute from the app with --live-writes works while playing, instantly, no glitches.**
+  First live write into the MPC's sequence memory confirmed: track record +0x29 bit 7 is the real mute state
+  (the OS keeps no second copy).
+

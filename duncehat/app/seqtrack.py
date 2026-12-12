@@ -237,8 +237,7 @@ class LiveSeq(QObject):
         same sequence still selected -> read the byte -> change only bit 7 -> POKE -> read back."""
         L = self.link
         if not L.allow_writes:
-            self.message.emit("Writing to the MPC is switched off until we test it together "
-                              "(start the app with --live-writes)")
+            self.message.emit("LIVE EDIT is off: switch it on (top right) to mute/unmute on the MPC")
             return False
         if L.recording:
             self.message.emit("The MPC is recording: no changes now")
@@ -416,7 +415,10 @@ class SeqTrackPage(QWidget):
         again = QPushButton("↻  Read again")
         again.setToolTip("Read the whole sequence again (needed after in-place step edits on the MPC).")
         again.clicked.connect(self.live.read)
-        self.writes = QLabel()
+        self.writes = QPushButton()               # LIVE EDIT on/off: may the app change the MPC's memory?
+        self.writes.setCheckable(True)
+        self.writes.setMinimumWidth(130)
+        self.writes.toggled.connect(self._set_live)
         fit = QPushButton("Fit")
         fit.clicked.connect(self.grid.fit)
         for w in (h, self.title, self.state):
@@ -506,13 +508,28 @@ class SeqTrackPage(QWidget):
         self.live.active = False
         super().hideEvent(e)
 
+    def _set_live(self, on):
+        if on == self.link.allow_writes:
+            self._writes_label()
+            return
+        self.link.allow_writes = on
+        self._writes_label()
+        self.logged.emit("LIVE EDIT on: changes go straight into the MPC" if on else "LIVE EDIT off (view only)")
+        self.message.emit("LIVE EDIT on: M buttons change the MPC right away (its memory, not the card: save on the "
+                          "MPC to keep them)" if on else "LIVE EDIT off: the app only watches the MPC")
+
     def _writes_label(self):
         on = self.link.allow_writes
-        self.writes.setText("writes to MPC: ON" if on else "read-only")
-        self.writes.setStyleSheet(f"color: {C['danger'] if on else C['text_dim']}; font-weight: bold;")
-        self.writes.setToolTip("Changes go straight into the MPC's memory (not its flash): save on the MPC to keep "
-                               "them." if on else "Mute buttons and edits are switched off until we test them on the "
-                               "hardware.\nStart with --live-writes to switch them on.")
+        self.writes.blockSignals(True)
+        self.writes.setChecked(on)
+        self.writes.blockSignals(False)
+        self.writes.setText("●  LIVE EDIT: ON" if on else "○  LIVE EDIT: OFF")
+        self.writes.setStyleSheet(
+            f"QPushButton {{ font-weight: bold; color: {C['text_dim']}; }}"
+            f"QPushButton:checked {{ color: {C['danger']}; border-color: {C['danger']}; background: #3a1612; }}")
+        self.writes.setToolTip("ON: mute buttons (and later edits) change the MPC's memory right away. Nothing is "
+                               "written to the card or flash: save on the MPC to keep changes.\n"
+                               "OFF: the app only watches. Start with --live-writes to have it ON from the start.")
 
     # ---- building the view
     def _rebuild(self):
