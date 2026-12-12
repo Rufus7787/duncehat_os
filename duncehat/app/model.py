@@ -20,17 +20,26 @@ _ids = itertools.count(1)
 
 
 class Note:
-    __slots__ = ("id", "pad", "tick", "length", "vel")
+    """track = the MPC track it came from (0 = made in the app); level = the MPC's 12 LEVELS byte (0 = none)."""
+    __slots__ = ("id", "pad", "tick", "length", "vel", "track", "level")
 
-    def __init__(self, pad, tick, length, vel=100, nid=None):
+    def __init__(self, pad, tick, length, vel=100, nid=None, track=0, level=0):
         self.id = nid or next(_ids)
         self.pad, self.tick, self.length, self.vel = int(pad), int(tick), max(1, int(length)), int(vel)
+        self.track, self.level = int(track), int(level)
 
     def copy(self):
-        return Note(self.pad, self.tick, self.length, self.vel, self.id)
+        return Note(self.pad, self.tick, self.length, self.vel, self.id, self.track, self.level)
+
+    def moved(self, pad=None, tick=None, length=None, vel=None):
+        """A NEW note (new id) like this one, with some fields changed: copies keep their MPC track and level."""
+        return Note(self.pad if pad is None else pad, self.tick if tick is None else tick,
+                    self.length if length is None else length, self.vel if vel is None else vel,
+                    track=self.track, level=self.level)
 
     def to_json(self):
-        return [self.pad, self.tick, self.length, self.vel]
+        j = [self.pad, self.tick, self.length, self.vel]
+        return j + [self.track, self.level] if (self.track or self.level) else j
 
     @property
     def end(self):
@@ -45,6 +54,7 @@ class Pattern(QObject):
         super().__init__()
         self.name, self.bars, self.tempo, self.beats = name, bars, tempo, beats
         self.notes = {}
+        self.tracks = {}          # MPC track number -> {"name", "program", "muted"} (patterns read from the MPC)
 
     @property
     def length(self):
@@ -59,15 +69,23 @@ class Pattern(QObject):
     def sorted(self):
         return sorted(self.notes.values(), key=lambda n: (n.tick, n.pad))
 
+    def is_muted(self, n):
+        t = self.tracks.get(n.track)
+        return bool(t and t["muted"])
+
     def to_json(self):
-        return {"name": self.name, "bars": self.bars, "tempo": self.tempo, "beats": self.beats,
-                "notes": [n.to_json() for n in self.sorted()]}
+        d = {"name": self.name, "bars": self.bars, "tempo": self.tempo, "beats": self.beats,
+             "notes": [n.to_json() for n in self.sorted()]}
+        if self.tracks:
+            d["tracks"] = {str(k): v for k, v in self.tracks.items()}
+        return d
 
     def load_json(self, d):
         self.name, self.bars, self.tempo, self.beats = d["name"], d["bars"], d["tempo"], d.get("beats", 4)
         self.notes = {}
-        for pad, tick, length, vel in d["notes"]:
-            self.set_note(Note(pad, tick, length, vel))
+        for j in d["notes"]:                  # [pad, tick, length, vel] or [..., track, level]
+            self.set_note(Note(*j[:4], track=j[4] if len(j) > 4 else 0, level=j[5] if len(j) > 5 else 0))
+        self.tracks = {int(k): v for k, v in d.get("tracks", {}).items()}
         self.changed.emit()
 
 

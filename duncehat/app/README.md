@@ -1,11 +1,15 @@
 # duncehatOS app
 
-The MPC500 on your desktop. Two modes:
+The MPC500 on your desktop. Two modes, and one parked:
 
 - **MPC MODE**: the front panel, drawn after photos of my own MPC500. Every pad, button, cursor key and the DATA
   wheel is clickable and drives the real MPC through Open500 (exactly as if you pressed it on the hardware).
-- **ADVANCED**: grid editor that plays and records through the MPC, a visible history with undo/jump-back,
-  a live LCD mirror with a mini remote, and the sample waveform from the TRIM page.
+- **SEQ + TRACK** (live): the sequence that is selected on the MPC, straight from its memory: tracks with their
+  program and mute, every note in a grid, the MPC's playhead. The MPC is the boss: nothing is copied or saved
+  in the app. It keeps following the MPC (another sequence, new notes, mutes). Side panel: LCD mirror, mini
+  remote, history. Mute/unmute on the MPC is built but only switched on with `--live-writes`.
+- **DAW** (parked, `--daw`): the old ADVANCED grid with app-only patterns, MIDI import/export and project files.
+  Comes back later as DAW mode: build things in the app, bounce them to the MPC over USB.
 
 ## Run
 
@@ -13,6 +17,9 @@ The MPC500 on your desktop. Two modes:
 pip install PySide6 mido python-rtmidi
 python duncehat.py            # real MPC (U2MIDI cable, Open500 + MIDISCR.WAV loaded)
 python duncehat.py --demo     # virtual MPC, no hardware
+python duncehat.py --live-writes   # SEQ + TRACK may write into the MPC's RAM (mute/unmute), not flash
+python duncehat.py --daw      # also show the parked DAW mode (Ctrl+3)
+python duncehat.py --seq-debug   # print what the SEQ + TRACK watch sees (in the PowerShell window)
 ```
 
 Close `screen.html` / `lcd_mirror.py` / `duncehat_gui.py` first: only one program can use the MIDI port.
@@ -32,6 +39,13 @@ All through Open500's MIDI Screen protocol (`docs/PROTOCOL.md`), SysEx `F0 7D �
 | pad names, bank, program | system views PADS / MIX (sent while the app asks CAPS every 4 s) |
 | pad → note map | `PEEK` of the current program (+0x1ED8), re-read when the program changes |
 | LCD, waveform, trim | DISPLAY / WAVE / TRIM, as before |
+| LEDs | `PEEK` of the OS's button object every 250 ms (paused while the MPC records, see below) |
+| the MPC's sequence | `PEEK` only, step by step (`seqread.py`): grid → **⬇ Read from MPC** |
+
+**While the MPC records (REC / OVERDUB LED on) the app sends no background messages.** The MPC records every
+SysEx that comes in on MIDI IN into the sequence (found 2026-12-12: our LED poll ended up as ~60 events in a
+track). Your own presses still go out (and get recorded as SysEx: the reader skips them); after a press the app
+reads the LEDs once, so a STOP on the MPC itself is noticed as soon as you touch the app.
 
 Requests go one at a time and wait for the MPC's reply (like `o5link.js`). Key presses are never retried,
 so a lost reply can't press a button twice.
@@ -45,7 +59,9 @@ so a lost reply can't press a button twice.
 | `link.py` | MIDI worker thread + `Link` (what the GUI calls) |
 | `protocol.py` | Open500 encode/decode, key codes (run it: self-test) |
 | `virtual_mpc.py` | pretend MPC for `--demo` (made-up screens, real protocol) |
-| `grid.py` | grid editor + playback thread + MIDI import/export |
+| `grid.py` | grid editor + playback thread + MIDI import/export + Read from MPC |
+| `seqread.py` | reads the MPC's current sequence (layout notes at the top of the file) |
+| `seqtrack.py` | SEQ + TRACK mode: `LiveSeq` (watch, re-read, playhead, guarded mute write) + the page |
 | `model.py` | patterns, notes, actions with do/undo, history, project files |
 | `history_panel.py` | the history list |
 | `lcd.py`, `lcdfont.py` | the 2×16 LCD (shared by both modes) |
@@ -75,6 +91,10 @@ Tick these off in `../notes/tests.md`:
 ## Known limits
 
 - MAIN VOLUME / REC GAIN are analog and the Q-link slider has no Open500 message yet: shown, not remote-controllable.
-- The MPC doesn't report its LEDs: the app's LEDs follow what *you* press in the app.
+- SEQ + TRACK doesn't see an in-place change made on the MPC that keeps the sequence size (e.g. a step-edited
+  velocity): press ↻ Read again. Mute writes are untested on the hardware (hence `--live-writes`).
+- DAW's Read from MPC copies the sequence into the app; editing that copy does **not** change the MPC.
+  Notes go to the pad that plays them in the *current* program; tracks with another program may land on the
+  wrong rows. 12 LEVELS notes show as `L1`…`L12` but play back as the plain pad. Tempo (+0x1A) is a guess.
 - Holding ERASE or NOTE REPEAT while playing pads is sent as press … pads … release; whether the OS treats
   that like a real hold still has to be tested.

@@ -5,10 +5,16 @@ duncehat.py - duncehatOS: the MPC500 on your desktop.
     python duncehat.py            real MPC over the U2MIDI cable (Open500 + MIDISCR.WAV loaded on the MPC)
     python duncehat.py --demo     virtual MPC, no hardware needed
     python duncehat.py --led-debug  also print which MPC LEDs are lit (to map them to the panel)
+    python duncehat.py --live-writes   SEQ + TRACK may write into the MPC's memory (mute/unmute); off by default
+    python duncehat.py --daw      also show DAW mode (the old ADVANCED grid; parked, see below)
+    python duncehat.py --seq-debug   print what the SEQ + TRACK watch sees (pointer, header changes, mutes)
 
-Two modes (Ctrl+1 / Ctrl+2, or the switch at the top):
-  MPC MODE   the front panel, every control clickable; it drives the real MPC (press H for keyboard stickers)
-  ADVANCED   grid editor (plays and records through the MPC), history, LCD mirror + mini remote
+Modes (Ctrl+1 / Ctrl+2, or the switch at the top):
+  MPC MODE     the front panel, every control clickable; it drives the real MPC (press H for keyboard stickers)
+  SEQ + TRACK  the MPC's own sequence, LIVE: tracks, mutes, notes, playhead (seqtrack.py). The MPC is the boss.
+  DAW          (--daw only, Ctrl+3) app-only patterns: grid editor, MIDI import/export, project files.
+               Parked on 2026-12-12 so it doesn't get in the way; comes back later as "DAW mode"
+               (build in the app, bounce to the MPC over USB).
 """
 import os
 import sys
@@ -29,6 +35,7 @@ from lcd import LcdWidget
 from model import Project
 from grid import GridPage
 from history_panel import HistoryPanel
+from seqtrack import SeqTrackPage
 
 APP = "duncehatOS"
 
@@ -59,21 +66,22 @@ class Led(QWidget):
 
 
 class ModeSwitch(QWidget):
-    """MPC MODE | ADVANCED segmented switch."""
+    """MPC MODE | SEQ + TRACK (| DAW) segmented switch."""
 
-    def __init__(self, on_change):
+    def __init__(self, on_change, names=("MPC MODE", "SEQ + TRACK")):
         super().__init__()
         lay = QHBoxLayout(self)
         lay.setContentsMargins(0, 0, 0, 0)
         lay.setSpacing(0)
         self.btns = []
-        for i, name in enumerate(("MPC MODE", "ADVANCED")):
+        last = len(names) - 1
+        for i, name in enumerate(names):
             b = QPushButton(name)
             b.setCheckable(True)
             b.setMinimumWidth(110)
             b.setStyleSheet(
                 f"QPushButton {{ border-radius: 0; font-weight: bold; letter-spacing: 1px; padding: 5px 14px;"
-                f" {'border-top-left-radius: 5px; border-bottom-left-radius: 5px;' if i == 0 else 'border-top-right-radius: 5px; border-bottom-right-radius: 5px;'} }}")
+                f" {'border-top-left-radius: 5px; border-bottom-left-radius: 5px;' if i == 0 else 'border-top-right-radius: 5px; border-bottom-right-radius: 5px;' if i == last else ''} }}")
             b.clicked.connect(lambda _=False, k=i: on_change(k))
             lay.addWidget(b)
             self.btns.append(b)
@@ -178,12 +186,15 @@ class MiniRemote(QWidget):
 
 
 class MainWindow(QMainWindow):
-    def __init__(self, demo=False, led_debug=False):
+    def __init__(self, demo=False, led_debug=False, daw=False, live_writes=False):
         super().__init__()
         self.setWindowTitle(APP + (" — demo (virtual MPC)" if demo else ""))
         self.resize(1600, 980)
-        self.project = Project()
+        self.daw = daw
+        self.project = Project()          # DAW patterns + the history log (the log is used in every mode)
         self.link = Link(demo=demo, led_debug=led_debug)
+        self.link.allow_writes = live_writes
+        self.link.seq_debug = "--seq-debug" in sys.argv
 
         # --- top bar
         top = QWidget()
@@ -194,7 +205,7 @@ class MainWindow(QMainWindow):
         brand.setStyleSheet("font-size: 17px; font-weight: 900; font-style: italic; letter-spacing: 1px;")
         tl.addWidget(brand)
         tl.addSpacing(18)
-        self.switch = ModeSwitch(self.set_mode)
+        self.switch = ModeSwitch(self.set_mode, ("MPC MODE", "SEQ + TRACK") + (("DAW",) if daw else ()))
         tl.addWidget(self.switch)
         tl.addSpacing(18)
         self.led = Led()
@@ -206,6 +217,7 @@ class MainWindow(QMainWindow):
             ("New project", self.new_project, "Ctrl+N"), ("Open project…", self.open_project, "Ctrl+O"),
             ("Save project", self.save_project, "Ctrl+S"), ("Save project as…", self.save_as, "Ctrl+Shift+S")])
         tl.addWidget(self.file_btn)
+        self.file_btn.setVisible(daw)              # project files only hold DAW patterns
         self.port_btn = QToolButton()
         self.port_btn.setText("MIDI")
         self.port_btn.setPopupMode(QToolButton.InstantPopup)
@@ -230,8 +242,8 @@ class MainWindow(QMainWindow):
         ml.setContentsMargins(10, 8, 10, 4)
         ml.addWidget(self.panel, 1)
 
-        # --- advanced page
-        self.gridpage = GridPage(self.project, self.link)
+        # --- SEQ + TRACK page: the live sequence + LCD mirror, mini remote and history on the side
+        self.seqpage = SeqTrackPage(self.link)
         side = QWidget()
         side.setMinimumWidth(300)
         side.setMaximumWidth(460)
@@ -246,13 +258,11 @@ class MainWindow(QMainWindow):
         self.mirror.setToolTip("Live copy of the MPC's LCD. Scroll on it = DATA wheel.")
         sl.addWidget(self.mirror)
         sl.addWidget(MiniRemote(self.link))
-        self.sample = SampleView()
-        sl.addWidget(self.sample)
         sl.addSpacing(6)
         self.history = HistoryPanel(self.project.history)
         sl.addWidget(self.history, 1)
         split = QSplitter(Qt.Horizontal)
-        split.addWidget(self.gridpage)
+        split.addWidget(self.seqpage)
         split.addWidget(side)
         split.setStretchFactor(0, 1)
         split.setSizes([1200, 360])
@@ -260,6 +270,24 @@ class MainWindow(QMainWindow):
         self.stack = QStackedWidget()
         self.stack.addWidget(mpc_page)
         self.stack.addWidget(split)
+
+        # --- DAW page (parked: only with --daw)
+        self.gridpage = None
+        self.sample = SampleView()
+        if daw:
+            self.gridpage = GridPage(self.project, self.link)
+            dside = QWidget()
+            dside.setMaximumWidth(400)
+            dl = QVBoxLayout(dside)
+            dl.setContentsMargins(10, 8, 10, 8)
+            dl.addWidget(self.sample)
+            dl.addWidget(HistoryPanel(self.project.history), 1)
+            dsplit = QSplitter(Qt.Horizontal)
+            dsplit.addWidget(self.gridpage)
+            dsplit.addWidget(dside)
+            dsplit.setStretchFactor(0, 1)
+            dsplit.setSizes([1250, 330])
+            self.stack.addWidget(dsplit)
 
         # --- bottom bar
         bottom = QWidget()
@@ -306,21 +334,28 @@ class MainWindow(QMainWindow):
         L.lcd_unknown.connect(lambda c: self.say(
             f"LCD sent character code 0x{c:02X}: drawn as ♩ for now (tell Claude where it showed up)"))
         L.state_changed.connect(self._bank_follow)
-        for w in (self.panel, self.gridpage, self.history):
+        for w in (self.panel, self.seqpage, self.gridpage, self.history):
             sig = getattr(w, "status_msg", None) or getattr(w, "message", None)
             if sig:
                 sig.connect(self.say)
+        self.seqpage.logged.connect(lambda text: self.project.history.log(text, "mpc"))
 
-        for seq, fn in (("Ctrl+1", lambda: self.set_mode(0)), ("Ctrl+2", lambda: self.set_mode(1)),
-                        ("Ctrl+Z", self._undo), ("Ctrl+Y", self._redo), ("Ctrl+Shift+Z", self._redo),
-                        ("F11", self._fullscreen)):
+        keys = [("Ctrl+1", lambda: self.set_mode(0)), ("Ctrl+2", lambda: self.set_mode(1)), ("F11", self._fullscreen)]
+        if daw:
+            keys += [("Ctrl+3", lambda: self.set_mode(2)), ("Ctrl+Z", self._undo), ("Ctrl+Y", self._redo),
+                     ("Ctrl+Shift+Z", self._redo)]
+            QShortcut(QKeySequence("Space"), self.gridpage, activated=self.gridpage.toggle_play,
+                      context=Qt.WidgetWithChildrenShortcut)
+        for seq, fn in keys:
             QShortcut(QKeySequence(seq), self, activated=fn)
-        QShortcut(QKeySequence("Space"), self.gridpage, activated=self.gridpage.toggle_play,
-                  context=Qt.WidgetWithChildrenShortcut)
+            if seq[-1].isdigit():              # the same with the number pad (Ctrl + numpad 2 is another key)
+                QShortcut(QKeySequence(Qt.ControlModifier | Qt.KeypadModifier | getattr(Qt, "Key_" + seq[-1])),
+                          self, activated=fn)
 
         self.autosave = QTimer(self)
         self.autosave.timeout.connect(self._autosave)
-        self.autosave.start(60_000)
+        if daw:
+            self.autosave.start(60_000)
         self.set_mode(0)
         L.start()
         self.project.history.log("Session started" + (" (demo)" if demo else ""), "info")
@@ -394,13 +429,15 @@ class MainWindow(QMainWindow):
         self.project.history.log("Connected to " + ("virtual MPC" if demo else (i or "auto-detected port")), "info")
 
     def set_mode(self, i):
+        if i >= self.stack.count():
+            return
         self.stack.setCurrentIndex(i)
         self.switch.set(i)
-        (self.panel if i == 0 else self.gridpage.grid).setFocus()
-        if i == 0:
-            self.say("MPC MODE · click anything · press H for keyboard stickers")
-        else:
-            self.say("ADVANCED · grid: click to add, drag to move, right-click to delete, Ctrl+wheel to zoom")
+        (self.panel, self.seqpage.grid, self.gridpage.grid if self.gridpage else None)[i].setFocus()
+        self.say(("MPC MODE · click anything · press H for keyboard stickers",
+                  "SEQ + TRACK · the MPC's sequence, live · click a track to highlight it, a note to see what it is"
+                  + ("" if self.link.allow_writes else " · read-only"),
+                  "DAW (parked) · grid: click to add, drag to move, right-click to delete, Ctrl+wheel to zoom")[i])
 
     def _bank_follow(self):
         pass
@@ -451,6 +488,8 @@ class MainWindow(QMainWindow):
                                            "(the autosave in Documents/duncehatOS keeps the last minute).") \
                 != QMessageBox.Yes:
             return
+        if not self.gridpage:
+            return
         self.gridpage.set_playing(False)
         from model import Pattern
         pr = self.project
@@ -461,6 +500,8 @@ class MainWindow(QMainWindow):
         self.gridpage.grid.fit()
 
     def open_project(self):
+        if not self.gridpage:
+            return
         path, _ = QFileDialog.getOpenFileName(self, "Open project", self._project_dir(),
                                               "duncehatOS projects (*.dhat.json *.json)")
         if path:
@@ -471,6 +512,8 @@ class MainWindow(QMainWindow):
             self.project.history.log(f"Opened {os.path.basename(path)}", "info")
 
     def save_project(self):
+        if not self.gridpage:
+            return
         if not self.project.path:
             return self.save_as()
         self.project.save(self.project.path)
@@ -484,6 +527,8 @@ class MainWindow(QMainWindow):
             self.say(f"Saved {path}")
 
     def _autosave(self):
+        if not self.gridpage:
+            return                         # only DAW patterns are saved; SEQ + TRACK lives in the MPC
         try:
             p = self.project.path
             self.project.save(os.path.join(self._project_dir(), "autosave.dhat.json"))
@@ -502,16 +547,23 @@ class MainWindow(QMainWindow):
             "  Enter = DO IT, Esc = CANCEL, F1–F4 = banks.\n"
             "• The volume/gain knobs and the Q-link slider are analog: only on the MPC itself.\n"
             "• LEDs follow what you do in the app (the MPC doesn't report them).\n\n"
-            "ADVANCED\n"
+            "SEQ + TRACK (live)\n"
+            "• Shows the sequence that is selected on the MPC and keeps following it: another sequence, new\n"
+            "  notes, mutes, the playhead. ↻ after step edits on the MPC (those don't change the size).\n"
+            "• Tracks: click one to highlight it. Dashed notes = muted. L1–L12 = 12 LEVELS notes.\n"
+            "• While the MPC records, the app sends nothing (it would end up in your sequence).\n"
+            "• M = mute/unmute on the MPC: only with --live-writes (not tested on the hardware yet).\n\n"
+            "DAW (parked, --daw)\n"
             "• Grid: click = add, drag = move, right edge = length, right-click/double-click = delete,\n"
             "  Ctrl+drag = select box, Alt+drag = copy, Ctrl+wheel = zoom, Q = quantize, Ctrl+D = duplicate.\n"
             "• ▶ plays the pattern through the MPC's sounds. ● records what you hit on the MPC's pads.\n"
             "• Export a MIDI file from the pattern menu (⋯) and LOAD it on the MPC.\n"
             "• History: every edit, click one to jump back. Ctrl+Z / Ctrl+Y.\n\n"
-            "Ctrl+1 / Ctrl+2 switch modes · F11 full screen · projects autosave to Documents/duncehatOS"))
+            "Ctrl+1 / Ctrl+2 switch modes (Ctrl+3 = DAW with --daw) · F11 full screen"))
 
     def closeEvent(self, e):
-        self.gridpage.set_playing(False)
+        if self.gridpage:
+            self.gridpage.set_playing(False)
         self._autosave()
         self.link.all_notes_off()
         self.link.stop()
@@ -522,7 +574,8 @@ def main():
     app = QApplication(sys.argv)
     app.setApplicationName(APP)
     app.setStyleSheet(STYLESHEET)
-    win = MainWindow(demo="--demo" in sys.argv, led_debug="--led-debug" in sys.argv)
+    win = MainWindow(demo="--demo" in sys.argv, led_debug="--led-debug" in sys.argv, daw="--daw" in sys.argv,
+                     live_writes="--live-writes" in sys.argv)
     win.show()
     sys.exit(app.exec())
 

@@ -3,6 +3,7 @@ __pycache__/
 *.pyc
 # never commit Akai firmware
 *.bin
+*.os2
 *.zip
 
 # add-ons you build at the root

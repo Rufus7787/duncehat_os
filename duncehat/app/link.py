@@ -249,6 +249,7 @@ class Link(QObject):
     note_in = Signal(int, int, int)      # note, velocity, channel: notes coming FROM the MPC
     sent = Signal(str)                   # human readable: "PLAY", "SHIFT+STOP", "PAD 5 (A05) vel 100", "DATA +3"
     lcd_unknown = Signal(int)
+    peek_reply = Signal(str, dict)       # replies to PEEK/POKE tagged "seq…" (seqread.py, seqtrack.py)
 
     PAD_ROUTES = ("event+note", "event", "note")
 
@@ -287,6 +288,12 @@ class Link(QObject):
         self.pad_route = "event+note"
         self.channel = 0
         self.seen_unknown = set()
+        self.allow_writes = False        # live edits into the MPC's memory (--live-writes); off until tested on HW
+        self._quiet = False              # True while the MPC records: no background SysEx (see `recording`)
+        self._resync = False             # one LED read allowed after a press of ours, even while quiet
+        self._lcd_last = None            # LCD text as last received, and when it last changed
+        self._lcd_at = 0.0
+        self._lcd_checked = False        # did we already do the "LCD went still" LED check?
         self._caps = QTimer(self)
         self._caps.timeout.connect(self._subscribe)
         self._leds_timer = QTimer(self)
@@ -330,7 +337,30 @@ class Link(QObject):
         if self.worker:
             self.worker.put_raw(b)
 
+    # ---- recording: keep quiet
+    # The MPC's recorder stores EVERY SysEx that comes in on MIDI IN into the sequence (found 2026-12-12: our 250 ms
+    # LED poll ended up as ~60 SysEx events in track 20). So while REC or OVERDUB is on we send no background
+    # messages at all (LED poll, CAPS). We only read the LEDs once right after a press of ours (that press is SysEx
+    # anyway), so a STOP on the MPC itself is picked up as soon as you touch anything in the app.
+    # And without touching anything: the LCD keeps coming in (MIDI Screen sends it, we don't ask) and while the MPC
+    # runs, the bar.beat counter on the main page changes every beat. When the LCD has been still for LCD_STILL
+    # seconds we do ONE LED read: stopped -> back to normal; still recording (a page that doesn't change) -> at most
+    # one stray SysEx in the take, and no further check until the LCD changes again.
+    LCD_STILL = 2.5
+    @property
+    def recording(self):
+        return self.rec or self.overdub
+
+    def _update_quiet(self):
+        q = self.recording
+        if q != self._quiet:
+            self._quiet = q
+            self.status.emit("MPC recording: app background traffic paused (so it doesn't get recorded)" if q
+                             else "link up · background traffic back on", "wait" if q else "ok")
+
     def press(self, name, shift=False):
+        if self._quiet:
+            self._resync = True
         if name in self.LEVEL_KEYS and not shift:
             self._level_press(name)
             return
@@ -408,21 +438,35 @@ class Link(QObject):
         w = self.worker
         if not (w and self.connected) or w.pending or w.reqs:
             return                             # never delay the user's own presses
+        if self._quiet:
+            if (not self._resync and not self._lcd_checked and self._lcd_at
+                    and time.time() - self._lcd_at > self.LCD_STILL):
+                self._resync = self._lcd_checked = True        # LCD went still: stopped? (see `recording`)
+            if not self._resync:
+                return                         # MPC is recording: see `recording`
+            self._resync = False
         self._req("peek", (P.INPUT_OBJ + P.IN_LED_MASK, 13), "leds", tries=1, timeout=0.3)
 
     def _on_leds(self, b):
         leds = P.led_bits(b)
-        if leds is None or leds == self.mpc_leds:
+        if leds is None:
             return
-        self.mpc_leds = leds
-        if self.led_debug:
+        if leds != self.mpc_leds and self.led_debug:
             msg = f"MPC LEDs  A(+0xB8): {sorted(leds[0])}   B(+0xBD): {sorted(leds[1])}"
             print(msg)
             self.status.emit(msg, "ok")
+        self.mpc_leds = leds
+        # Always apply, even when the LEDs look the same as the last reading: our own presses also change these
+        # attributes (_track_leds), so "same as last reading" doesn't mean "same as what the app believes".
+        # (Bug found 2026-12-12: REC+PLAY from the app, STOP on the unit -> the reading after STOP equalled the one
+        # from before recording, was skipped, and the app stayed in recording mode.)
+        before = tuple(getattr(self, a) for a in self.LED_MAP) + (frozenset(self.blink),)
         for attr, idx in self.LED_MAP.items():
             setattr(self, attr, idx in leds[0])
         self.blink = {attr for attr, idx in self.LED_MAP.items() if idx in leds[1]}
-        self.state_changed.emit()
+        self._update_quiet()
+        if before != tuple(getattr(self, a) for a in self.LED_MAP) + (frozenset(self.blink),):
+            self.state_changed.emit()
 
     def pad_as_key(self, i, on=True):
         """A pad while MODE is on: the OS turns pads into keys 0x21 + pad (see protocol.PAD_KEY0)."""
@@ -482,8 +526,14 @@ class Link(QObject):
     def peek(self, addr, n, tag):
         self._req("peek", (addr, n), tag, tries=2, timeout=0.6)
 
+    def poke(self, addr, data, tag):
+        """Write up to 32 bytes of the MPC's RAM (never flash). Only for code that checks allow_writes first."""
+        self._req("poke", (addr, list(data)), tag, tries=2, timeout=0.6)
+
     def _subscribe(self):
         """MIDI Screen v11 publishes pad names, mixer and memory only while an app asks CAPS now and then."""
+        if self._quiet:
+            return                             # MPC is recording: see `recording`
         if self.version is None:
             self._req("ping", (), "ping", tries=1, timeout=0.6)
         self._req("caps", (), "caps", tries=1, timeout=0.6)
@@ -510,6 +560,7 @@ class Link(QObject):
             self.qlink_after = not self.qlink_after
         elif name.startswith("BANK_"):
             self.bank = "ABCD".index(name[-1])
+        self._update_quiet()
         self.state_changed.emit()
 
     # ---- incoming
@@ -522,6 +573,10 @@ class Link(QObject):
             self.connected = True
             self.status.emit("link up · MPC talking", "ok")
         if t == "display":
+            if d["codes"] != self._lcd_last:
+                self._lcd_last = list(d["codes"])
+                self._lcd_at = time.time()
+                self._lcd_checked = False
             for c in d["codes"]:
                 if c < 32 and c not in (0x06, 0x07, 0x0E, 0x16) and c not in self.seen_unknown:
                     self.seen_unknown.add(c)
@@ -552,6 +607,9 @@ class Link(QObject):
         self.peek(base + 32, 16, "notes1")
 
     def _on_reply(self, tag, d):
+        if tag.startswith("seq"):               # "seq:" = SeqReader, "seqw:" = LiveSeq (seqtrack.py)
+            self.peek_reply.emit(tag, d)
+            return
         if tag.startswith("lvl:"):
             self._level_decide(tag[4:], d)
             return

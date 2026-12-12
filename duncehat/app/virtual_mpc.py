@@ -47,6 +47,11 @@ class VirtualMPC:
         self.last_send = 0
         self.wave_sent = False
         self.trim = [800, 4600, 5487]
+        # a sequence in "RAM" for the sequence reader (seqread.py), at an address inside the real sequence arena
+        import seqread
+        self.seq_addr = seqread.ARENA_LO + 0x1B120
+        self.seq_blk = bytearray(seqread.demo_block(P.DEFAULT_NOTES))
+        self.play_t0 = None
 
     # ---------------------------------------------------------------- io
     def take_output(self):
@@ -75,7 +80,11 @@ class VirtualMPC:
                 addr, n = P.num7(body, 3, 5), body[8]
                 nib = body[9:9 + 2 * n]
                 for k in range(n):
-                    self.mem[addr + k] = (nib[2 * k] << 4) | nib[2 * k + 1]
+                    v = (nib[2 * k] << 4) | nib[2 * k + 1]
+                    if self.seq_addr <= addr + k < self.seq_addr + len(self.seq_blk):
+                        self.seq_blk[addr + k - self.seq_addr] = v      # writes into the sequence (mute...)
+                    else:
+                        self.mem[addr + k] = v
                 if addr == P.INPUT_OBJ + P.IN_CANCEL_ON:
                     self.menu_keys_off = True
                 self.sysex([P.OPEN500, P.POKE_R, rid])
@@ -88,7 +97,29 @@ class VirtualMPC:
                 self.sysex(b)
         # MIDI notes from the app play the sound only; the screen is driven by the pad event
 
+    def _play_ptr(self):
+        import seqread
+        ev0 = self.seq_addr + seqread.EV_OFF
+        if not self.playing:
+            self.play_t0 = None
+            return ev0
+        if self.play_t0 is None:
+            self.play_t0 = time.perf_counter()
+        hd = seqread.parse_header(bytes(self.seq_blk[:seqread.HEAD_LEN]))
+        pos = ((time.perf_counter() - self.play_t0) * self.tempo / 60 * 96) % (hd["bars"] * 384)
+        ticks = seqread.event_ticks(bytes(self.seq_blk[seqread.EV_OFF:]))
+        i = next((k for k, t in enumerate(ticks) if t > pos), len(ticks))
+        return ev0 + 16 * i
+
     def peek(self, addr, n):
+        import seqread
+        if addr == seqread.CURSEQ:
+            return list(self.seq_addr.to_bytes(4, "little"))[:n]
+        if addr == 0x8847CBD0:                               # play pointer: next event to play
+            return list(self._play_ptr().to_bytes(4, "little"))[:n]
+        if self.seq_addr <= addr < self.seq_addr + len(self.seq_blk):
+            off = addr - self.seq_addr
+            return list(self.seq_blk[off:off + n]) + [0] * max(0, off + n - len(self.seq_blk))
         if addr == P.INPUT_OBJ + P.IN_ONESHOT:             # DO IT / CANCEL flags: on in LOAD / SAVE, like the real OS
             on = int(self.page in ("LOAD", "SAVE") and not getattr(self, "menu_keys_off", False))
             return ([0, 0, 0, 0] + [on, 0, 0, 0] * 2 + [1, 0, 0, 0])[:n]

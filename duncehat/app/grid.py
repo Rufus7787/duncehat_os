@@ -27,6 +27,7 @@ from PySide6.QtWidgets import (QWidget, QVBoxLayout, QHBoxLayout, QComboBox, QSp
                                QCheckBox, QApplication)
 
 from model import Note, NotesEdit, SetAttr, Pattern, PPQ
+from seqread import SeqReader, level_index
 from theme import C, qc, ui_font
 
 SNAPS = [("1/4", 96), ("1/8", 48), ("1/8T", 32), ("1/16", 24), ("1/16T", 16), ("1/32", 12), ("off", 1)]
@@ -57,7 +58,8 @@ class Player(QThread):
         self._cur = 0.0
 
     def set_pattern(self, pattern, loop=None):
-        self.notes = sorted((n.tick, n.pad, n.length, n.vel) for n in pattern.notes.values())
+        self.notes = sorted((n.tick, n.pad, n.length, n.vel) for n in pattern.notes.values()
+                            if not pattern.is_muted(n))      # muted MPC tracks stay silent, like on the MPC
         self.length = pattern.length
         self.tempo = pattern.tempo
         if loop:
@@ -145,6 +147,8 @@ class GridView(QWidget):
         self.last_len = 24
         self.default_vel = 100
         self.show_names = True
+        self.focus_track = None        # MPC track to highlight (None = all tracks look the same)
+        self.vel_hint = "drag bars up/down\n(selected notes first)"
         self.setFocusPolicy(Qt.StrongFocus)
         self.setMouseTracking(True)
         self.setMinimumSize(500, 300)
@@ -306,19 +310,35 @@ class GridView(QWidget):
                 continue
             sel = n.id in self.sel
             col = QColor(BANK_COLS[n.pad // 12])
+            muted = self.pat.is_muted(n)
+            faded = self.focus_track is not None and n.track != self.focus_track
             a = 0.35 + 0.65 * n.vel / 127
+            if faded:
+                a *= 0.18
             fill = QColor(col)
             fill.setAlphaF(a)
-            grad = QLinearGradient(r.topLeft(), r.bottomLeft())
-            grad.setColorAt(0, fill.lighter(125))
-            grad.setColorAt(1, fill)
-            p.setBrush(QBrush(grad))
-            p.setPen(QPen(QColor("#ffffff") if sel else col.darker(160), 1.6 if sel else 1.0))
+            if muted:                                     # muted MPC track: outline only
+                p.setBrush(Qt.NoBrush)
+                edge = QColor(col)
+                focused = self.focus_track is not None and not faded
+                edge.setAlphaF(0.25 if faded else 1.0 if focused else 0.75)
+                p.setPen(QPen(QColor("#ffffff") if sel else edge, 1.6 if (sel or focused) else 1.0, Qt.DashLine))
+            else:
+                grad = QLinearGradient(r.topLeft(), r.bottomLeft())
+                grad.setColorAt(0, fill.lighter(125))
+                grad.setColorAt(1, fill)
+                p.setBrush(QBrush(grad))
+                edge = col.darker(160)
+                if faded:
+                    edge.setAlphaF(0.3)
+                p.setPen(QPen(QColor("#ffffff") if sel else edge, 1.6 if sel else 1.0))
             p.drawRoundedRect(r, 3, 3)
-            if r.width() > 26 and self.row_h >= 16:
-                p.setPen(QColor(0, 0, 0, 170))
+            if r.width() > 26 and self.row_h >= 16 and not faded:
+                lv = level_index(n.level)
+                p.setPen(QColor(col) if muted else QColor(0, 0, 0, 170))
                 p.setFont(ui_font(9, True))
-                p.drawText(r.adjusted(4, 0, -2, 0), Qt.AlignVCenter | Qt.AlignLeft, str(n.vel))
+                p.drawText(r.adjusted(4, 0, -2, 0), Qt.AlignVCenter | Qt.AlignLeft,
+                           f"L{lv}" if lv else str(n.vel))
             if n is self.hover_note and not sel:
                 p.setPen(QPen(QColor(255, 255, 255, 120), 1))
                 p.setBrush(Qt.NoBrush)
@@ -398,8 +418,7 @@ class GridView(QWidget):
         p.setFont(ui_font(10, True))
         p.drawText(QRectF(9, v.top(), HEADER_W, 22), Qt.AlignVCenter, "VELOCITY")
         p.setFont(ui_font(10))
-        p.drawText(QRectF(9, v.top() + 20, HEADER_W - 12, 40), Qt.TextWordWrap,
-                   "drag bars up/down\n(selected notes first)")
+        p.drawText(QRectF(9, v.top() + 20, HEADER_W - 12, 40), Qt.TextWordWrap, self.vel_hint)
         p.save()
         p.setClipRect(v)
         for t in range(0, length + 1, bar):
@@ -413,8 +432,10 @@ class GridView(QWidget):
             h = (v.height() - 10) * n.vel / 127
             sel = n.id in self.sel
             col = QColor(BANK_COLS[n.pad // 12])
-            if self.sel and not sel:
-                col.setAlpha(70)
+            if (self.sel and not sel) or (self.focus_track is not None and n.track != self.focus_track):
+                col.setAlpha(45)
+            elif self.pat.is_muted(n):
+                col.setAlpha(110)
             p.setPen(QPen(col, 2.4))
             p.drawLine(QPointF(x + 1.5, v.bottom() - 3), QPointF(x + 1.5, v.bottom() - 3 - h))
             p.setBrush(col)
@@ -479,7 +500,7 @@ class GridView(QWidget):
             ids = list(self.sel) if n.id in self.sel else [n.id]
             before = [self.pat.notes[i].copy() for i in ids if i in self.pat.notes]
             if mods & Qt.AltModifier and not edge:          # copy-drag: new notes, originals stay
-                copies = [Note(b.pad, b.tick, b.length, b.vel) for b in before]
+                copies = [b.moved() for b in before]
                 for c in copies:
                     self.pat.set_note(c)
                 self.sel = {c.id for c in copies}
@@ -686,14 +707,14 @@ class GridView(QWidget):
         elif ctrl and k in (Qt.Key_C, Qt.Key_X):
             if sel:
                 t0 = min(n.tick for n in sel)
-                self.clip = [Note(n.pad, n.tick - t0, n.length, n.vel) for n in sel]
+                self.clip = [n.moved(tick=n.tick - t0) for n in sel]
                 self.message.emit(f"{len(sel)} notes copied")
                 if k == Qt.Key_X:
                     self._delete(sel)
         elif ctrl and k == Qt.Key_V:
             if self.clip:
                 t0 = self.snap_tick(self.playhead, "floor")
-                new = [Note(c.pad, t0 + c.tick, c.length, c.vel) for c in self.clip if t0 + c.tick < self.pat.length]
+                new = [c.moved(tick=t0 + c.tick) for c in self.clip if t0 + c.tick < self.pat.length]
                 H.push(NotesEdit(f"Paste {len(new)} notes at {self.fmt(t0)}", self.pat, [], new))
                 self.sel = {n.id for n in new}
         elif ctrl and k == Qt.Key_D:
@@ -704,7 +725,7 @@ class GridView(QWidget):
                 span = max(span, PPQ // 4)
                 bar = PPQ * self.pat.beats
                 span = ((t1 - t0 + bar - 1) // bar) * bar if (t1 - t0) > PPQ else span
-                new = [Note(n.pad, n.tick + span, n.length, n.vel) for n in sel if n.tick + span < self.pat.length]
+                new = [n.moved(tick=n.tick + span) for n in sel if n.tick + span < self.pat.length]
                 H.push(NotesEdit(f"Duplicate {len(new)} notes", self.pat, [], new))
                 self.sel = {n.id for n in new}
         elif k == Qt.Key_Q and not ctrl:
@@ -779,6 +800,20 @@ class GridPage(QWidget):
         m.addAction("Clear all notes", self.clear_notes)
         pat_menu.setMenu(m)
 
+        # the MPC's own sequence (read-only: PEEK only, see seqread.py)
+        self.reader = SeqReader(link)
+        self.reader.progress.connect(self._read_progress)
+        self.reader.done.connect(self._read_done)
+        self.reader.failed.connect(self._read_failed)
+        self.read_btn = QPushButton("⬇  Read from MPC")
+        self.read_btn.setToolTip("Copy the sequence that is open on the MPC into a pattern here (read-only:\n"
+                                 "nothing on the MPC changes; edits you make here stay in the app).")
+        self.read_btn.clicked.connect(self.read_from_mpc)
+        self.track_box = QComboBox()
+        self.track_box.setMinimumWidth(220)
+        self.track_box.setToolTip("Highlight one MPC track (the others fade). Dashed notes = muted track.")
+        self.track_box.currentIndexChanged.connect(self._pick_track)
+
         self.play_btn = QPushButton("▶  Play")
         self.play_btn.setCheckable(True)
         self.play_btn.toggled.connect(self.set_playing)
@@ -816,7 +851,8 @@ class GridPage(QWidget):
         redo = QPushButton("↷")
         redo.setToolTip("Redo (Ctrl+Y)")
         redo.clicked.connect(self.project.history.redo)
-        for w in (QLabel("PATTERN"), self.pat_box, pat_menu, self._sep(), self.play_btn, self.rec_btn, self.qrec,
+        for w in (QLabel("PATTERN"), self.pat_box, pat_menu, self.read_btn, self.track_box, self._sep(),
+                  self.play_btn, self.rec_btn, self.qrec,
                   self._sep(), self.bars, self.tempo, self.snap, self.clock):
             if isinstance(w, QLabel) and w.text() == "PATTERN":
                 w.setObjectName("h")
@@ -865,6 +901,7 @@ class GridPage(QWidget):
             self.pat_box.addItem(p.name)
         self.pat_box.setCurrentIndex(self.project.current)
         self.pat_box.blockSignals(False)
+        self._fill_tracks()
         self._sync_fields()
         self.grid.sel = set()
         self.grid.update()
@@ -885,8 +922,88 @@ class GridPage(QWidget):
         if 0 <= i < len(self.project.patterns):
             self.project.current = i
             self.grid.loop = None
+            self._fill_tracks()
             self._sync_fields()
             self.grid.fit()
+
+    # ---- the MPC's sequence
+    def read_from_mpc(self):
+        if self.reader.busy:                     # second click = cancel
+            self.reader.cancel()
+            self._read_reset()
+            self.message.emit("Reading cancelled")
+            return
+        self.read_btn.setText("Reading…  (click = cancel)")
+        self.reader.start()
+
+    def _read_reset(self):
+        self.read_btn.setText("⬇  Read from MPC")
+
+    def _read_progress(self, got, total):
+        self.read_btn.setText(f"Reading {min(100, 100 * got // max(1, total))}%  (click = cancel)")
+
+    def _read_failed(self, text):
+        self._read_reset()
+        self.message.emit(text)
+
+    def _read_done(self, seq):
+        """seq (from seqread) -> a pattern. MPC notes are MIDI notes + a track; the grid has pads as rows, so each
+        note goes to the pad that plays it in the current program (the same table the app uses to play pads)."""
+        self._read_reset()
+        L = self.link
+        name = f"{seq['name']} (MPC)"
+        p = Pattern(name, seq["bars"], seq["tempo"] or self.project.pattern.tempo)
+        p.tracks = seq["tracks"]
+        lost = 0
+        for e in seq["notes"]:
+            pad = L.pad_for_note(e["note"])
+            if pad is None:                      # no pad in this program plays that note
+                lost += 1
+                continue
+            p.set_note(Note(pad, e["tick"], max(1, e["len"]), e["vel"], track=e["track"], level=e["level"]))
+        same = [i for i, q in enumerate(self.project.patterns) if q.name == name]
+        if same:                                 # read again = replace the earlier copy
+            self.project.patterns[same[0]] = p
+            self.project.current = same[0]
+        else:
+            self.project.patterns.append(p)
+            self.project.current = len(self.project.patterns) - 1
+        muted = sum(1 for t in p.tracks.values() if t["muted"])
+        info = f"Read '{seq['name']}' from the MPC: {len(p.notes)} notes on {len(p.tracks)} tracks ({muted} muted)"
+        self.project.history.log(info, "edit-info")
+        extra = []
+        if lost:
+            extra.append(f"{lost} notes skipped (no pad plays them in the current program)")
+        if seq["skipped"]:
+            extra.append(f"{seq['skipped']} non-note events skipped (SysEx...)")
+        if not L.note_map_real:
+            extra.append("pad mapping not read from the MPC yet: rows may be off")
+        self.message.emit(info + ("  ·  " + "  ·  ".join(extra) if extra else ""))
+        self.grid.loop = None
+        self.refresh()
+        self.grid.fit()
+
+    def _fill_tracks(self):
+        p = self.project.pattern
+        box = self.track_box
+        box.blockSignals(True)
+        box.clear()
+        box.setVisible(bool(p.tracks))
+        if p.tracks:
+            count = {}
+            for n in p.notes.values():
+                count[n.track] = count.get(n.track, 0) + 1
+            box.addItem("All tracks", None)
+            for t in sorted(p.tracks):
+                tr = p.tracks[t]
+                box.addItem(f"{t:02d} {tr['name']} · {tr['program']}{' · muted' if tr['muted'] else ''}"
+                            f"  ({count.get(t, 0)})", t)
+        box.blockSignals(False)
+        self.grid.focus_track = None
+
+    def _pick_track(self, i):
+        self.grid.focus_track = self.track_box.itemData(i)
+        self.grid.update()
 
     def new_pattern(self):
         p = Pattern(f"Pattern {len(self.project.patterns) + 1}", self.project.pattern.bars,
@@ -900,8 +1017,9 @@ class GridPage(QWidget):
     def dup_pattern(self):
         src = self.project.pattern
         p = Pattern(src.name + " copy", src.bars, src.tempo, src.beats)
+        p.tracks = {k: dict(v) for k, v in src.tracks.items()}
         for n in src.notes.values():
-            p.set_note(Note(n.pad, n.tick, n.length, n.vel))
+            p.set_note(n.moved())
         self.project.patterns.append(p)
         self.project.current = len(self.project.patterns) - 1
         self.project.history.log(f"Duplicated '{src.name}'", "edit-info")

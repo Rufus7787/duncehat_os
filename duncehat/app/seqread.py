@@ -1,0 +1,253 @@
+"""
+seqread.py - read the sequence that is open on the MPC, READ-ONLY (PEEK only, nothing is written to the MPC).
+
+Memory layout (found with Open500's Grid Seq source + tools/seq_probe.py on the real 500, 2026-12-12):
+    *(u32*)0x8847CBC8  address of the current sequence block (format = MPC1000 .SEQ file 1.00)
+    block +0x00   u32  block size in bytes
+    block +0x04   16 B sequence name
+    block +0x1A   u16  1000 on every sequence seen so far: unknown (NOT the tempo, that was a wrong guess)
+    block +0x1C   u16  bars
+    block +0x20   u16  tempo x 10 (Sequence14: 1608 = 160.8 BPM, confirmed by Rufus 2026-12-12)
+    block +0x30        bar table, u32 per bar: start tick (low 24 bits), time signature (high byte, 0x60 = 4/4)
+    block +0xFD0       track records, 0x30 bytes each, record i = track i (1..48):
+                       +0x00 name (16 B), +0x11 program name (16 B, "OFF" = none), +0x29 bit 7 = muted
+    block +0x1C10      events, 16 bytes each, sorted by tick, ended by tick 0x7FFFFFFF
+                       note: u32 tick | u8 track | u8 0x90 | u8 note | u8 velocity | u16 length | u8 ? | u8 12-LEVELS
+                       other types seen: 0xF0 = SysEx (stored in chunks) - skipped here
+
+The two halves of this file:
+    parse_*()   pure functions: bytes in, Python data out. No MIDI, no Qt -> easy to test.
+    SeqReader   asks the MPC for those bytes, one PEEK (max 32 bytes) at a time, through Link.
+"""
+import struct
+
+from PySide6.QtCore import QObject, Signal
+
+CURSEQ = 0x8847CBC8
+ARENA_LO, ARENA_HI = 0x881DB59C, 0x881DB59C + 0x1A0000
+NAME_OFF, BARS_OFF, TEMPO_OFF, BART_OFF, TRACK_OFF, EV_OFF = 0x04, 0x1C, 0x20, 0x30, 0xFD0, 0x1C10
+HEAD_LEN = 0x24                  # header bytes we use (size ... tempo): 2 PEEKs
+TRACK_SIZE, TRACKS = 0x30, 48
+EV_SIZE, END = 16, 0x7FFFFFFF
+TYPE_NOTE = 0x90
+MUTE_BIT = 0x80
+PEEK_MAX = 32
+
+# u32 tick, u8 track, u8 type, u8 note, u8 vel, u16 length, u8 extra, u8 level (12 LEVELS), 4 bytes unknown
+EVENT_FMT = "<IBBBBHBB4s"
+
+
+def cstr(b):
+    """bytes up to the first 0 -> text (latin-1 keeps every byte, the MPC only uses plain ASCII anyway)."""
+    return bytes(b).split(b"\0")[0].decode("latin-1").strip()
+
+
+def parse_header(b):
+    """First HEAD_LEN bytes of the block -> dict. 'events' = how many events, worked out from the block size."""
+    size = struct.unpack_from("<I", b, 0)[0]
+    tempo10 = struct.unpack_from("<H", b, TEMPO_OFF)[0]
+    return {"size": size,
+            "name": cstr(b[NAME_OFF:NAME_OFF + 16]) or "Sequence",
+            "bars": max(1, struct.unpack_from("<H", b, BARS_OFF)[0]),
+            "tempo": tempo10 / 10 if 300 <= tempo10 <= 3000 else None,
+            "events": max(0, (size - EV_OFF) // EV_SIZE - 1)}
+
+
+def parse_track(b):
+    """One 0x30-byte track record -> dict."""
+    return {"name": cstr(b[0:16]), "program": cstr(b[0x11:0x21]), "muted": bool(b[0x29] & MUTE_BIT)}
+
+
+def level_index(v):
+    """The 12-LEVELS byte -> level 1..12, or None. Seen on HW: 0x88, 0x92 ... 0xF6 = 136 + 10*k."""
+    if v and 136 <= v <= 246 and (v - 136) % 10 == 0:
+        return (v - 136) // 10 + 1
+    return None
+
+
+def parse_events(raw):
+    """Event bytes -> (notes, skipped). notes = list of dicts; skipped = how many non-note events (SysEx...)."""
+    notes, skipped = [], 0
+    for off in range(0, len(raw) - EV_SIZE + 1, EV_SIZE):
+        tick, track, typ, note, vel, length, _extra, level, _rest = struct.unpack_from(EVENT_FMT, raw, off)
+        if tick == END:
+            break
+        if typ != TYPE_NOTE:
+            skipped += 1
+            continue
+        notes.append({"tick": tick, "track": track, "note": note, "vel": vel, "len": length, "level": level})
+    return notes, skipped
+
+
+def event_types(raw):
+    """How many events of each non-note type: {0xF0: 34, ...}. 0xF0 = SysEx; other types: still to find out."""
+    out = {}
+    for off in range(0, len(raw) - EV_SIZE + 1, EV_SIZE):
+        tick, _track, typ = struct.unpack_from("<IBB", raw, off)
+        if tick == END:
+            break
+        if typ != TYPE_NOTE:
+            out[typ] = out.get(typ, 0) + 1
+    return out
+
+
+def event_ticks(raw):
+    """The tick of EVERY event (notes and others), in memory order: event i of the list starts at tick ticks[i].
+    Used to turn the MPC's play pointer (an address in this list) into a position."""
+    ticks = []
+    for (tick,) in struct.iter_unpack("<I12x", raw[:len(raw) // EV_SIZE * EV_SIZE]):
+        if tick == END:
+            break
+        ticks.append(tick)
+    return ticks
+
+
+# ------------------------------------------------------------------ talking to the MPC
+class SeqReader(QObject):
+    """Reads the current sequence step by step. Each step = one PEEK; the next one goes out when its reply is in,
+    so a button you press in the app meanwhile gets its turn in between (the link sends requests one at a time).
+
+        reader = SeqReader(link); reader.done.connect(...); reader.start()
+    """
+    progress = Signal(int, int)     # bytes read, bytes to read
+    done = Signal(dict)             # {"name", "bars", "tempo", "tracks": {n: track}, "notes": [...], "skipped": n}
+    failed = Signal(str)
+
+    def __init__(self, link):
+        super().__init__()
+        self.link = link
+        self.busy = False
+        self.gen = 0                 # bumps on every start(): late replies of an older read are ignored
+        link.peek_reply.connect(self._on_reply)
+
+    def start(self):
+        if self.link.recording:
+            self.failed.emit("The MPC is recording: stop it first (reading now would put our messages in the sequence).")
+            return
+        self.gen += 1
+        self.busy = True
+        self.seq = None
+        self.head = None
+        self.jobs = []               # (what, address, total length) still to read
+        self.buf = b""
+        self.total = self.got = 0
+        self._peek("ptr", CURSEQ, 4)
+
+    def cancel(self):
+        self.gen += 1
+        self.busy = False
+
+    # one PEEK; the tag carries which read (gen) and which step this is
+    def _peek(self, what, addr, n):
+        self.link.peek(addr, min(PEEK_MAX, n), f"seq:{self.gen}:{what}")
+
+    def _fail(self, text):
+        self.busy = False
+        self.failed.emit(text)
+
+    def _on_reply(self, tag, d):
+        if not tag.startswith("seq:"):
+            return
+        _, gen, what = tag.split(":", 2)
+        if not self.busy or int(gen) != self.gen:
+            return
+        if d.get("timeout"):
+            self._fail("The MPC stopped answering while reading the sequence (is MIDI Screen loaded?). Try again.")
+            return
+        b = bytes(d.get("bytes") or [])
+        if what == "ptr":
+            self.seq = struct.unpack("<I", b[:4])[0] if len(b) >= 4 else 0
+            if not ARENA_LO <= self.seq < ARENA_HI:
+                self._fail("No sequence selected on the MPC.")
+                return
+            self._job("head", self.seq, HEAD_LEN)
+        else:                               # a piece of the current job
+            self.buf += b
+            if what not in ("head", "check"):
+                self.got += len(b)
+                self.progress.emit(self.got, self.total)
+            self._next_piece()
+
+    def _job(self, what, addr, length):
+        self.cur = (what, addr, length)
+        self.buf = b""
+        self._next_piece()
+
+    def _next_piece(self):
+        what, addr, length = self.cur
+        if len(self.buf) < length:
+            self._peek(what, addr + len(self.buf), length - len(self.buf))
+            return
+        # job finished
+        if what == "head":
+            self.head = parse_header(self.buf)
+            self.head_raw = self.buf
+            self.total = EV_SIZE * (self.head["events"] + 1)
+            self._job("events", self.seq + EV_OFF, self.total)
+        elif what == "check":               # header again at the end: did the sequence change meanwhile?
+            if self.buf != self.head_raw:
+                self._fail("The sequence changed while it was being read. Read it again.")
+                return
+            self._finish()
+        elif what == "events":
+            self.notes, self.skipped = parse_events(self.buf)
+            self.ticks = event_ticks(self.buf)
+            self.types = event_types(self.buf)
+            used = sorted({n["track"] for n in self.notes if 1 <= n["track"] <= TRACKS})
+            self.tracks = {}
+            self.track_list = used
+            self.total += TRACK_SIZE * len(used)
+            self._next_track()
+        elif what.startswith("track"):
+            self.tracks[int(what[5:])] = parse_track(self.buf)
+            self._next_track()
+
+    def _next_track(self):
+        todo = [t for t in self.track_list if t not in self.tracks]
+        if todo:
+            t = todo[0]
+            self._job(f"track{t}", self.seq + TRACK_OFF + TRACK_SIZE * t, TRACK_SIZE)
+        else:
+            self._job("check", self.seq, HEAD_LEN)
+
+    def _finish(self):
+        self.busy = False
+        self.done.emit({"name": self.head["name"], "bars": self.head["bars"], "tempo": self.head["tempo"],
+                        "tracks": self.tracks, "notes": self.notes, "skipped": self.skipped,
+                        "addr": self.seq, "head_raw": self.head_raw, "ticks": self.ticks, "types": self.types})
+
+
+# ------------------------------------------------------------------ a test sequence (virtual MPC + tests)
+def demo_block(note_for_pad):
+    """A small MPC-style sequence block: 2 bars, track 1 kick/snare, track 2 hats, track 3 (muted) a 12-LEVELS
+    run, track 4 a long note over the bar line, plus one SysEx event that the reader must skip.
+    note_for_pad = the program's pad -> note list (48)."""
+    kick, snare, hat, perc = (note_for_pad[i] for i in (1, 5, 2, 8))
+    ev = []
+    for bar in range(2):
+        t0 = bar * 384
+        for q in range(4):
+            ev.append((t0 + q * 96, 1, kick if q % 2 == 0 else snare, 120 - 10 * q, 40, 0))
+        for e in range(8):
+            ev.append((t0 + e * 48 + (3 if e % 2 else 0), 2, hat, 60 + 8 * e, 18, 0))
+    for k in range(12):
+        ev.append((k * 32, 3, perc, 127, 24, 136 + 10 * k))
+    ev.append((288, 4, note_for_pad[10], 100, 300, 0))
+    ev.sort(key=lambda e: e[0])
+    body = b"".join(struct.pack(EVENT_FMT, t, tr, TYPE_NOTE, n, v, ln, 0, lv, bytes(4)) for t, tr, n, v, ln, lv in ev)
+    body = struct.pack("<IBB10s", 100, 20, 0xF0, bytes([0xF0, 0x7D, 0x12, 0x01]) + bytes(6)) + body   # junk SysEx
+    body += struct.pack("<I12x", END)
+    hdr = bytearray(EV_OFF)
+    hdr[NAME_OFF:NAME_OFF + 16] = b"DemoSeq01".ljust(16, b"\0")
+    struct.pack_into("<H", hdr, BARS_OFF, 2)
+    struct.pack_into("<H", hdr, TEMPO_OFF, 925)
+    for i in range((TRACK_OFF - BART_OFF) // 4):
+        struct.pack_into("<I", hdr, BART_OFF + 4 * i, (0x60 << 24) | (384 * i))
+    for t in range(TRACKS + 1):
+        o = TRACK_OFF + TRACK_SIZE * t
+        hdr[o:o + 16] = f"Track{t:02d}".encode().ljust(16, b"\0")
+        hdr[o + 0x11:o + 0x21] = (b"Demo_Kit" if 1 <= t <= 4 else b"OFF").ljust(16, b"\0")
+        hdr[o + 0x29] = MUTE_BIT if t == 3 else 0
+    blk = hdr + body
+    struct.pack_into("<I", blk, 0, len(blk))
+    return bytes(blk)

@@ -131,3 +131,20 @@ didn't toggle), puts the app out of sync. Fix ideas: PEEK the OS's LED/key-objec
   REC 0, OVERDUB 3, PLAY 9 (REC+PLAY → [0, 9]); array B (+0xBD) = BLINKING: FULL LEVEL 7 / 12 LEVELS 10 blink on
   DO IT / CANCEL pages. App now takes REC, OVERDUB, PLAY, FULL LEVEL, 12 LEVELS from the MPC and animates blinking.
   Q-LINK AFTER still inferred (index unknown).
+
+## 2026-12-12 evening: SEQ + TRACK mode (live) — to test on hardware
+Built while Rufus was out; tested only against the virtual MPC (incl. his Sequence14 rebuilt from the probe dump).
+Advanced mode is parked behind `--daw`. Start normally first (read-only):
+1. `python duncehat.py` → switch to **SEQ + TRACK** (Ctrl+2). Sequence14 should load by itself (~10 s):
+   title "Sequence14 · 8 bars · 100.0 bpm", 22 tracks, red M on 3 4 5 7 8 10 11 13 14 15 16 17 19.
+   Is 100.0 bpm right? (tempo field +0x1A is still a guess)
+2. Notes on the right pad rows? Click a few notes: the line under the grid says track, pad, position, length.
+3. PLAY on the MPC → red playhead follows within a beat or so; STOP → it stops.
+4. Select another sequence on the MPC → the app reads that one by itself within a few seconds.
+5. Mute/unmute a track **on the MPC** (TRACK MUTE) → the M in the app follows within ~5 s.
+6. REC + PLAY on the MPC, play a few pads, STOP → status says "live view paused" while recording;
+   afterwards check with `tools/seq_probe.py` (app closed) that there are **no 0xF0 events** in the new take.
+7. Only then, with the AUTOLOAD backup at hand: `python duncehat.py --live-writes` → click M on a track while the
+   sequence plays → the MPC should mute/unmute that track (check on the MPC's TRACK MUTE page too).
+   If the MPC ignores it until STOP/PLAY, note that: the OS may keep a copy of the mutes elsewhere.
+
