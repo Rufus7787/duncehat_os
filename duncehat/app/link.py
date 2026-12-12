@@ -283,6 +283,7 @@ class Link(QObject):
         self.full_level = False
         self.levels12 = False
         self.qlink_after = False
+        self.from_start = False
         self.pad_route = "event+note"
         self.channel = 0
         self.seen_unknown = set()
@@ -489,6 +490,8 @@ class Link(QObject):
 
     # ---- LEDs: the MPC does not send them, so follow our own presses (and the MPC's notes)
     def _track_leds(self, name, shift):
+        if name in ("PLAY", "PLAY_START", "REC_PLAY", "OVERDUB_PLAY"):
+            self.from_start = name == "PLAY_START"     # PLAY START glows only for playback it started (app presses)
         if name in ("PLAY", "PLAY_START"):
             self.playing = True
         elif name == "STOP":

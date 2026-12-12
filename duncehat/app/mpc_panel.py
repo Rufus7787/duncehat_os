@@ -616,6 +616,8 @@ class MpcPanel(QWidget):
             down = self._is_down(c)
             latched = c.key in self.latched
             glow = None
+            if c.key == "PLAY_START" and L.playing and L.from_start:
+                glow = C["led_green"]
             if c.key in ("REC", "OVERDUB") and (L.rec if c.key == "REC" else L.overdub):
                 glow = C["led_red"]
             if c.style == "red":
