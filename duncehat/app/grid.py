@@ -1007,6 +1007,9 @@ class GridPage(QWidget):
 
     def set_recording(self, on):
         self.recording = on
+        self._rec_notes_in = 0
+        if on:
+            QTimer.singleShot(4000, self._check_rec_input)
         if on and not self.play_btn.isChecked():
             self.play_btn.setChecked(True)
         if not on:
@@ -1018,7 +1021,14 @@ class GridPage(QWidget):
         self.grid.flash[absolute] = time.perf_counter()
         self.grid.update()
 
+    def _check_rec_input(self):
+        if self.recording and not self._rec_notes_in:
+            self.message.emit("Recording, but no notes from the MPC yet. Is the track's MIDI out channel Off? "
+                              "On the MPC: TRACK → PARAMS → set a MIDI channel.")
+
     def _note_in(self, note, vel, ch):
+        if vel:
+            self._rec_notes_in = getattr(self, "_rec_notes_in", 0) + 1
         pad = self.link.pad_for_note(note)
         if pad is None:
             return

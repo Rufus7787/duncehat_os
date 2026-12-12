@@ -301,6 +301,8 @@ class MpcPanel(QWidget):
         if self.blink_phase % 8 == 0 and self.lcd.cursor >= 0:
             self.lcd.blink = not self.lcd.blink
             self.update()
+        if self.link.blink:
+            self.update()
         if self.pad_glow or self.latched:
             now = time.perf_counter()
             for k in [k for k, (t, _) in self.pad_glow.items() if now - t > 0.6 and k not in self.held_pads()]:
@@ -589,11 +591,12 @@ class MpcPanel(QWidget):
         paint_lcd(p, glass, self.lcd)
         # LEDs
         blink_on = (self.blink_phase // 6) % 2 == 0
-        led(p, 592, 284, L.full_level, C["led_red"])
-        led(p, 646, 284, L.levels12, C["led_red"])
-        led(p, 515, 515, L.rec or ("REC" in self.latched and blink_on), C["led_red"])
-        led(p, 570, 515, L.overdub or ("OVERDUB" in self.latched and blink_on), C["led_red"])
-        led(p, 682, 515, L.playing, C["led_green"])
+        bl = lambda attr: attr in L.blink and blink_on            # the MPC blinks it (read from the MPC)
+        led(p, 592, 284, L.full_level or bl("full_level"), C["led_red"])
+        led(p, 646, 284, L.levels12 or bl("levels12"), C["led_red"])
+        led(p, 515, 515, L.rec or bl("rec") or ("REC" in self.latched and blink_on), C["led_red"])
+        led(p, 570, 515, L.overdub or bl("overdub") or ("OVERDUB" in self.latched and blink_on), C["led_red"])
+        led(p, 682, 515, L.playing or bl("playing"), C["led_green"])
         led(p, 125, 357, L.qlink_after, C["led_red"])
         # knobs (static positions: they are analog)
         self._knob(p, 125, 222, 26, -20, "#f3efe2")
@@ -965,6 +968,8 @@ class MpcPanel(QWidget):
             send = "OVERDUB_PLAY"
         self._sent_key = send
         L.press(send, shift=self._shift())
+        if send in L.LEVEL_KEYS and not self._shift():
+            return                                      # Link reports what it really sent: DO IT / CANCEL / the level key
         label = ("SHIFT + " if self._shift() else "") + nice(send)
         self.status_msg.emit(label)
         L.sent.emit(label)

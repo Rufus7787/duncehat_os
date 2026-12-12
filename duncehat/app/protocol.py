@@ -36,6 +36,32 @@ KEY = {
 # The MODE key itself toggles that state: 1st press posts {2, 0x0F} (screen opens), the next one posts {3, 0x0F}
 # (screen closes); after a pad was used the OS sends {3, 0x0F} by itself.
 PAD_KEY0 = 0x21                     # PAD 1 = 0x21 ... PAD 12 = 0x2C
+# ---- the OS's button object (firmware RE 2026-12-12, functions 0x884E84CC FULL LEVEL / 0x884E8552 12 LEVELS) ----
+# On the real MPC the 12 LEVELS / FULL LEVEL buttons do not reach a page as 0x06 / 0x05 when the page has DO IT / CANCEL
+# switched on: the OS posts DO IT 0x2E / CANCEL 0x2D instead, on press AND release (same type 2/3). Flags are u32 in the
+# button object. With ONESHOT set, a press of the enabled key also clears both CANCEL_ON and DO_IT_ON (and their LEDs).
+# If only the OTHER one is on (e.g. 12 LEVELS on a CANCEL-only page), the OS posts nothing at all.
+INPUT_OBJ = 0x88483FDC
+IN_ONESHOT, IN_CANCEL_ON, IN_DOIT_ON, IN_LEVELS_ON = 0x94, 0x98, 0x9C, 0xA0
+KEY_CANCEL, KEY_DOIT = 0x2D, 0x2E
+# Panel LEDs live as bits in the same object: mask table at +0xB5 (3 bytes, index = led % 3), bytes at +0xB8 + led // 3
+# (set by 0x884E7724) = LED ON, and at +0xBD + led // 3 (set by 0x884E77C8) = LED BLINKING (confirmed on HW 2026-12-12:
+# DO IT / CANCEL pages make 12 LEVELS / FULL LEVEL blink, and only array B shows 7 / 10 there).
+IN_LED_MASK, IN_LED_A, IN_LED_B = 0xB5, 0xB8, 0xBD
+LED_COUNT = 15
+LED_REC, LED_OVERDUB, LED_FULL_LEVEL, LED_PLAY, LED_12_LEVELS = 0, 3, 7, 9, 10   # confirmed on HW (--led-debug)
+
+
+def led_bits(b):
+    """b = 13 bytes PEEKed from INPUT_OBJ + 0xB5 -> (set of LEDs in array A, set in array B), or None if no masks."""
+    if len(b) < 13 or not any(b[0:3]):
+        return None
+    m = b[0:3]
+    a = {i for i in range(LED_COUNT) if b[3 + i // 3] & m[i % 3]}
+    bb = {i for i in range(LED_COUNT) if b[8 + i // 3] & m[i % 3]}
+    return a, bb
+
+
 # NUMERIC held + pad: the OS posts {4 press / 5 release, character}: '1'..'9', PAD 10 = '0', PAD 11 = '-' / '+'
 EV_CHAR_PRESS, EV_CHAR_RELEASE = 4, 5
 NUMERIC_CHARS = "1234567890"
@@ -208,6 +234,15 @@ def encode_ping(rid):
 
 def encode_peek(rid, addr, n):
     return [OPEN500, PEEK, rid & 0x7F] + enc7(addr, 5) + [min(32, n)]
+
+
+def encode_poke(rid, addr, data):
+    """POKE 0x14: write len(data) bytes (max 32) at addr, sent as nibbles, high nibble first. Reply: 0x15 id."""
+    data = [int(x) & 0xFF for x in list(data)[:32]]
+    nib = []
+    for x in data:
+        nib += [x >> 4, x & 0x0F]
+    return [OPEN500, POKE, rid & 0x7F] + enc7(addr, 5) + [len(data)] + nib
 
 
 def encode_caps(rid):

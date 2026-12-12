@@ -209,6 +209,8 @@ class LinkWorker(QThread):
             body = P.encode_event(r.rid, P.EV_WHEEL, 0, r.args[0])
         elif r.kind == "peek":
             body = P.encode_peek(r.rid, *r.args)
+        elif r.kind == "poke":
+            body = P.encode_poke(r.rid, *r.args)
         elif r.kind == "caps":
             body = P.encode_caps(r.rid)
         elif r.kind == "ping":
@@ -250,9 +252,18 @@ class Link(QObject):
 
     PAD_ROUTES = ("event+note", "event", "note")
 
-    def __init__(self, demo=False, in_name=None, out_name=None):
+    LEVEL_KEYS = ("FULL_LEVEL", "LEVELS_12")
+    # app LED attribute -> MPC LED index (P.IN_LED_*): filled in as we confirm them on the hardware (--led-debug)
+    LED_MAP = {"rec": P.LED_REC, "overdub": P.LED_OVERDUB, "full_level": P.LED_FULL_LEVEL, "playing": P.LED_PLAY,
+               "levels12": P.LED_12_LEVELS}        # Q-LINK AFTER: not mapped yet (still follows our own presses)
+
+    def __init__(self, demo=False, in_name=None, out_name=None, led_debug=False):
         super().__init__()
         self.demo = demo
+        self.led_debug = led_debug
+        self._lvl = {}                   # FULL LEVEL / 12 LEVELS press waiting for the DO IT / CANCEL flags
+        self.mpc_leds = None             # (array A, array B) as read from the MPC, None = not read (yet)
+        self.blink = set()               # LED attributes the MPC is blinking right now (the panel animates them)
         self.in_name, self.out_name = in_name, out_name
         self.worker = None
         # what we know about the MPC
@@ -277,6 +288,8 @@ class Link(QObject):
         self.seen_unknown = set()
         self._caps = QTimer(self)
         self._caps.timeout.connect(self._subscribe)
+        self._leds_timer = QTimer(self)
+        self._leds_timer.timeout.connect(self._poll_leds)
 
     # ---- lifecycle
     def start(self):
@@ -291,10 +304,12 @@ class Link(QObject):
         self.worker.stats.connect(self.stats)
         self.worker.start()
         self._caps.start(4000)
+        self._leds_timer.start(250)
         QTimer.singleShot(300, self._subscribe)
 
     def stop(self):
         self._caps.stop()
+        self._leds_timer.stop()
         if self.worker:
             self.worker.requestInterruption()
             self.worker.wait(1500)
@@ -315,18 +330,98 @@ class Link(QObject):
             self.worker.put_raw(b)
 
     def press(self, name, shift=False):
+        if name in self.LEVEL_KEYS and not shift:
+            self._level_press(name)
+            return
         code = P.KEY[name] | (P.EV_SHIFT if shift and name != "SHIFT" else 0)
         self._req("event", (P.EV_PRESS, code, 0))
         self._track_leds(name, shift)
 
     def release(self, name, shift=False):
+        if name in self.LEVEL_KEYS and not shift:
+            self._level_release(name)
+            return
         code = P.KEY[name] | (P.EV_SHIFT if shift and name != "SHIFT" else 0)
         self._req("event", (P.EV_RELEASE, code, 0))
 
     def tap(self, name, shift=False):
         self.press(name, shift)
         self.release(name, shift)
-        self.sent.emit(("SHIFT + " if shift else "") + nice(name))
+        if not (name in self.LEVEL_KEYS and not shift):   # those report what they really sent (DO IT / CANCEL / ...)
+            self.sent.emit(("SHIFT + " if shift else "") + nice(name))
+
+    # ---- FULL LEVEL / 12 LEVELS = CANCEL / DO IT, decided like the OS does (see protocol.INPUT_OBJ)
+    def _level_press(self, name):
+        self._lvl[name] = {"state": "asking", "released": False, "code": None}
+        self._req("peek", (P.INPUT_OBJ + P.IN_ONESHOT, 16), "lvl:" + name, tries=1, timeout=0.4)
+
+    def _level_release(self, name):
+        st = self._lvl.get(name)
+        if st is None:
+            return
+        if st["state"] == "asking":
+            st["released"] = True              # the press is still waiting for the flags: release right after it
+            return
+        if st["code"]:
+            self._req("event", (P.EV_RELEASE, st["code"], 0))
+        self._lvl.pop(name, None)
+
+    def _level_decide(self, name, d):
+        st = self._lvl.get(name)
+        if st is None:
+            return
+        b = d.get("bytes") or []
+        raw = P.KEY[name]
+        if d.get("timeout") or len(b) < 16:
+            code, label = raw, nice(name)
+            self.status.emit("Could not read the DO IT / CANCEL state: sent " + nice(name), "wait")
+        else:
+            oneshot, cancel_on, doit_on = (P.u32(b, k) for k in (0, 4, 8))
+            want, other = (doit_on, cancel_on) if name == "LEVELS_12" else (cancel_on, doit_on)
+            if want:
+                code = P.KEY_DOIT if name == "LEVELS_12" else P.KEY_CANCEL
+                label = "DO IT" if name == "LEVELS_12" else "CANCEL"
+                if oneshot:                    # the OS clears both flags itself on this press
+                    self._req("poke", (P.INPUT_OBJ + P.IN_CANCEL_ON, [0] * 8))
+            elif other:
+                code, label = None, nice(name) + " (ignored on this page, like on the MPC)"
+            else:
+                code, label = raw, nice(name)
+        if self.led_debug:
+            fl = " ".join(f"+{0x94 + 4 * k:X}={P.u32(b, 4 * k)}" for k in range(4)) if len(b) >= 16 else "no flags"
+            print(f"{nice(name)}: reply={'timeout' if d.get('timeout') else len(b)} bytes  {fl}  -> send "
+                  f"{hex(code) if code else 'nothing'} ({label})")
+        if code:
+            self._req("event", (P.EV_PRESS, code, 0))
+        if code == raw:
+            self._track_leds(name, False)
+        # DO IT / CANCEL: press only. The OS debounces these keys (0x884E869A: < 300 ticks since the press = nothing
+        # posted), so a normal click never posts the release; ours landed on the NEXT window and switched CANCEL off.
+        st.update(state="sent", code=code if code == raw else None)
+        self.sent.emit(label)
+        if st["released"]:
+            self._level_release(name)
+
+    # ---- LEDs read from the MPC (the button object keeps them as bits)
+    def _poll_leds(self):
+        w = self.worker
+        if not (w and self.connected) or w.pending or w.reqs:
+            return                             # never delay the user's own presses
+        self._req("peek", (P.INPUT_OBJ + P.IN_LED_MASK, 13), "leds", tries=1, timeout=0.3)
+
+    def _on_leds(self, b):
+        leds = P.led_bits(b)
+        if leds is None or leds == self.mpc_leds:
+            return
+        self.mpc_leds = leds
+        if self.led_debug:
+            msg = f"MPC LEDs  A(+0xB8): {sorted(leds[0])}   B(+0xBD): {sorted(leds[1])}"
+            print(msg)
+            self.status.emit(msg, "ok")
+        for attr, idx in self.LED_MAP.items():
+            setattr(self, attr, idx in leds[0])
+        self.blink = {attr for attr, idx in self.LED_MAP.items() if idx in leds[1]}
+        self.state_changed.emit()
 
     def pad_as_key(self, i, on=True):
         """A pad while MODE is on: the OS turns pads into keys 0x21 + pad (see protocol.PAD_KEY0)."""
@@ -454,6 +549,13 @@ class Link(QObject):
         self.peek(base + 32, 16, "notes1")
 
     def _on_reply(self, tag, d):
+        if tag.startswith("lvl:"):
+            self._level_decide(tag[4:], d)
+            return
+        if tag == "leds":
+            if not d.get("timeout"):
+                self._on_leds(d.get("bytes") or [])
+            return
         if d.get("timeout"):
             if tag == "ping":
                 self.status.emit("MPC is not answering requests: is MIDISCR.WAV (Open500 MIDI Screen) loaded?",

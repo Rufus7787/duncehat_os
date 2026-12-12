@@ -4,6 +4,7 @@ duncehat.py - duncehatOS: the MPC500 on your desktop.
     pip install PySide6 mido python-rtmidi
     python duncehat.py            real MPC over the U2MIDI cable (Open500 + MIDISCR.WAV loaded on the MPC)
     python duncehat.py --demo     virtual MPC, no hardware needed
+    python duncehat.py --led-debug  also print which MPC LEDs are lit (to map them to the panel)
 
 Two modes (Ctrl+1 / Ctrl+2, or the switch at the top):
   MPC MODE   the front panel, every control clickable; it drives the real MPC (press H for keyboard stickers)
@@ -177,12 +178,12 @@ class MiniRemote(QWidget):
 
 
 class MainWindow(QMainWindow):
-    def __init__(self, demo=False):
+    def __init__(self, demo=False, led_debug=False):
         super().__init__()
         self.setWindowTitle(APP + (" — demo (virtual MPC)" if demo else ""))
         self.resize(1600, 980)
         self.project = Project()
-        self.link = Link(demo=demo)
+        self.link = Link(demo=demo, led_debug=led_debug)
 
         # --- top bar
         top = QWidget()
@@ -274,6 +275,15 @@ class MainWindow(QMainWindow):
         bl.addWidget(self.last)
         bl.addSpacing(16)
         bl.addWidget(self.info, 1)
+        self.midi_in_l = QLabel("● MIDI IN")
+        self.midi_in_l.setToolTip("Lights up when MIDI notes come in from the MPC (pads, sequencer).\n"
+                                  "Stays dark when you hit pads? Check the track's MIDI out channel: TRACK → PARAMS.")
+        self._midi_in_off()
+        self._midi_in_timer = QTimer(self)
+        self._midi_in_timer.setSingleShot(True)
+        self._midi_in_timer.timeout.connect(self._midi_in_off)
+        bl.addWidget(self.midi_in_l)
+        bl.addSpacing(16)
         bl.addWidget(self.stats_l)
 
         root = QWidget()
@@ -288,6 +298,7 @@ class MainWindow(QMainWindow):
         # --- wiring
         L = self.link
         L.status.connect(self.on_status)
+        L.note_in.connect(self._midi_in_on)
         L.stats.connect(self.on_stats)
         L.display.connect(self.mirror.set_display)
         L.message.connect(self.sample.on_message)
@@ -397,6 +408,14 @@ class MainWindow(QMainWindow):
     def say(self, text):
         self.info.setText(text)
 
+    def _midi_in_on(self, note, vel, ch):
+        if vel:
+            self.midi_in_l.setStyleSheet(f"color: {C['accent']}; font-weight: bold;")
+            self._midi_in_timer.start(150)
+
+    def _midi_in_off(self):
+        self.midi_in_l.setStyleSheet(f"color: {C['text_dim']};")
+
     def on_status(self, text, state):
         self.status.setText(text)
         self.led.set(state)
@@ -503,7 +522,7 @@ def main():
     app = QApplication(sys.argv)
     app.setApplicationName(APP)
     app.setStyleSheet(STYLESHEET)
-    win = MainWindow(demo="--demo" in sys.argv)
+    win = MainWindow(demo="--demo" in sys.argv, led_debug="--led-debug" in sys.argv)
     win.show()
     sys.exit(app.exec())
 

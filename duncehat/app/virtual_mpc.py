@@ -33,6 +33,8 @@ class VirtualMPC:
         self.rec = self.overdub = False
         self.bank = 0
         self.page = "MAIN"
+        self.mem = {}                    # bytes written with POKE
+        self.menu_keys_off = False
         self.field = 1               # MAIN: 0 = bar, 1 = tempo, 2 = sequence
         self.list_pos = 0
         self.shift = False
@@ -69,6 +71,14 @@ class VirtualMPC:
                 b = [P.OPEN500, P.CAPS_R, rid, 1, 3, 7, 1, 10, 1, 11, 1]
                 self.sysex(b + [P.chk(b, 1, len(b))])
                 self.publish_views()
+            elif cmd == P.POKE:
+                addr, n = P.num7(body, 3, 5), body[8]
+                nib = body[9:9 + 2 * n]
+                for k in range(n):
+                    self.mem[addr + k] = (nib[2 * k] << 4) | nib[2 * k + 1]
+                if addr == P.INPUT_OBJ + P.IN_CANCEL_ON:
+                    self.menu_keys_off = True
+                self.sysex([P.OPEN500, P.POKE_R, rid])
             elif cmd == P.PEEK:
                 addr, n = P.num7(body, 3, 5), body[8]
                 data = self.peek(addr, n)
@@ -79,6 +89,25 @@ class VirtualMPC:
         # MIDI notes from the app play the sound only; the screen is driven by the pad event
 
     def peek(self, addr, n):
+        if addr == P.INPUT_OBJ + P.IN_ONESHOT:             # DO IT / CANCEL flags: on in LOAD / SAVE, like the real OS
+            on = int(self.page in ("LOAD", "SAVE") and not getattr(self, "menu_keys_off", False))
+            return ([0, 0, 0, 0] + [on, 0, 0, 0] * 2 + [1, 0, 0, 0])[:n]
+        if addr == P.INPUT_OBJ + P.IN_LED_MASK:            # LED bits (index layout as in the firmware)
+            b = [1, 2, 4] + [0] * 10
+            on, blink = set(), set()
+            if self.page in ("LOAD", "SAVE"):
+                blink |= {P.LED_FULL_LEVEL, P.LED_12_LEVELS}     # DO IT / CANCEL available: they blink
+            if self.playing:
+                on.add(P.LED_PLAY)
+            if self.rec:
+                on.add(P.LED_REC)
+            if self.overdub:
+                on.add(P.LED_OVERDUB)
+            for i in on:
+                b[3 + i // 3] |= b[i % 3]
+            for i in blink:
+                b[8 + i // 3] |= b[i % 3]
+            return b[:n]
         base = P.PROG_BASE + P.PAD_TO_NOTE
         if base <= addr < base + 48:
             off = addr - base
@@ -113,6 +142,7 @@ class VirtualMPC:
         if typ == P.EV_PRESS and P.PAD_KEY0 <= code < P.PAD_KEY0 + 12:
             if self.page == "MODE":
                 self.page = MODE_PAGES[code - P.PAD_KEY0]
+                self.menu_keys_off = False
                 self.list_pos = 0
                 self.wave_sent = False
                 self.screen(force=True)
@@ -132,6 +162,14 @@ class VirtualMPC:
                 self.erase_held = False
             return
         if typ != P.EV_PRESS:
+            return
+        if code == P.KEY_DOIT:                          # what the OS posts for 12 LEVELS on a DO IT page
+            if self.page in ("LOAD", "SAVE"):
+                self.flash(("Loading " if self.page == "LOAD" else "Saving ") + FILES[self.list_pos % len(FILES)])
+            return
+        if code == P.KEY_CANCEL:                        # ... and for FULL LEVEL on a CANCEL page
+            self.page = "MAIN"
+            self.screen(force=True)
             return
         shifted = bool(code & P.EV_SHIFT) and code != P.KEY["SHIFT"]
         name = P.KEY_NAME.get(code & ~P.EV_SHIFT if shifted else code, "?")
@@ -178,16 +216,10 @@ class VirtualMPC:
             self.flash("Tap tempo")
         elif name == "NUMERIC":
             self.flash("Numeric mode")
-        elif name == "FULL_LEVEL":
-            if self.page not in ("MAIN", "MODE"):
-                self.page = "MAIN"                 # CANCEL
-            else:
-                self.flash("Full level")
+        elif name == "FULL_LEVEL":                 # the raw keys only reach a page that has no DO IT / CANCEL
+            self.flash("Full level")
         elif name == "LEVELS_12":
-            if self.page in ("LOAD", "SAVE"):
-                self.flash(("Loading " if self.page == "LOAD" else "Saving ") + FILES[self.list_pos % len(FILES)])
-            else:
-                self.flash("12 levels")
+            self.flash("12 levels")
         elif name == "CURSOR_LEFT":
             self.field = max(0, self.field - 1)
         elif name == "CURSOR_RIGHT":
