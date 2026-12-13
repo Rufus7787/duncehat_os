@@ -62,7 +62,8 @@ MBSEQ, CPART, CACT, CN, CHOPF = [pg.alloc_slot() for _ in range(5)]   # tagli: s
 pg.defaults[MBSEQ] = -1
 LASTCUR, PSEQ = pg.alloc_slot(), pg.alloc_slot(default=-1)   # cursore mandato, contatore ascolto mandato
 RXQ, RXQ_END, RXWR = 0x8848CBF8, 0x8848CC77, 0x881C067C
-VER = 11
+VER = 12                  # v12 (duncehat fork): TX copy in pieces, see ms_dinsend
+DIN_CHUNK = 16            # bytes copied per blocked stretch (v11: the whole packet, up to 70 B)
 # v8 (2026-10-16) VISTE (docs/PROTOCOL.md §4.2): ogni vista viva della cassetta B+VBOX_OFF (battito < VALIVE) e' mandata
 #   quando il suo seq cambia e ogni VKEEP:  F0 7D 30 vista ver seq parte nparti <packed7 di <= VPART_B byte> chk F7
 #   packed7 = gruppi di 7 byte: 1 byte coi bit alti (bit j = byte j) + 7 byte coi 7 bit bassi; chk = XOR da 0x30 in poi & 0x7F.
@@ -254,16 +255,33 @@ def inactive_and_subs(m):
     a.deflabel(upx); a.ldsl_pr(); a.rts(); a.nop()
     m.pool_jump()
     upipe_base(m, 'ms_upipe', need_alive=True)
+    # ---- ms_dinsend: r4 = pacchetto, r5 = lunghezza -> coda TX dell'OS. r0 = 1 messo, 0 niente posto / riprovare. r0-r7 ----
+    # v12 (duncehat, 2026-12-13) CRACKLE FIX: v11 copied the whole packet with interrupts blocked. On HW a 70-byte packet
+    #   (PEEK 32 reply) crackled, <= 56 bytes didn't (tools/burst_probe.py; emulator: longest blocked stretch 575 vs <= 463
+    #   instructions). Now: check room (blocked), then copy in pieces of at most DIN_CHUNK bytes, blocked only per piece.
+    #   The write pointer moves only at the end, so the TX interrupt never sends half a packet. Each piece first checks
+    #   that nobody else (OS MIDI OUT: clock, notes) wrote into the queue meanwhile; if so: give up (r0 = 0, the caller
+    #   retries the whole packet later). The bytes we already put after the write pointer are not sent: harmless.
     a.deflabel('ms_dinsend')
-    a.stc_sr(7); a.mov_rm_rn(7, 0); a.or_imm(0xF0); a.ldc_sr(0)
+    a.movl_st_dec(8, 15)                                                                 # r8 = pezzi (salvato)
+    a.stc_sr(7); a.mov_rm_rn(7, 0); a.or_imm(0xF0); a.ldc_sr(0)                          # bloccati: c'e' posto?
     m.imm32(TXWR, 6); a.movl_ld(6, 2); m.imm32(TXRD, 1); a.movl_ld(1, 0); a.sub(2, 0); a.add_imm(-1, 0); a.and_imm(0x7F)
     full = m.newlabel('full'); a.cmpge(5, 0); a.bf_lbl(full)
-    m.imm32(TXQ_END, 1); m.imm32(TXQ, 3)
-    sl = m.newlabel('sl'); sw = m.newlabel('sw'); sn = m.newlabel('sn'); a.deflabel(sl)
-    a.movb_ld(4, 0); a.add_imm(1, 4); a.movb_st(0, 2); a.cmpeq(1, 2); a.bf_lbl(sw); a.mov_rm_rn(3, 2); a.bra_lbl(sn); a.nop()
-    a.deflabel(sw); a.add_imm(1, 2); a.deflabel(sn); a.dt(5); a.bf_lbl(sl)
-    a.movl_st(2, 6); a.ldc_sr(7); a.rts(); a.mov_imm(1, 0)
-    a.deflabel(full); a.ldc_sr(7); a.rts(); a.mov_imm(0, 0)
+    a.mov_rm_rn(2, 3); a.ldc_sr(7)                                                       # r3 = scrittura all'inizio
+    pc_ = m.newlabel('dpc'); sl = m.newlabel('sl'); sw = m.newlabel('sw'); sn = m.newlabel('sn'); dd = m.newlabel('dd')
+    a.deflabel(pc_)                                                                      # un pezzo:
+    a.mov_rm_rn(7, 0); a.or_imm(0xF0); a.ldc_sr(0)                                       #   bloccati
+    a.movl_ld(6, 0); a.cmpeq(3, 0); a.bf_lbl(full)                                       #   qualcuno ha scritto: rinuncia
+    m.imm32(TXQ_END, 1); a.mov_imm(DIN_CHUNK, 8)
+    a.deflabel(sl)
+    a.movb_ld(4, 0); a.add_imm(1, 4); a.movb_st(0, 2); a.cmpeq(1, 2); a.bf_lbl(sw); m.imm32(TXQ, 2); a.bra_lbl(sn); a.nop()
+    a.deflabel(sw); a.add_imm(1, 2); a.deflabel(sn)
+    a.dt(5); a.bt_lbl(dd)                                                                #   tutto copiato (ancora bloccati)
+    a.dt(8); a.bf_lbl(sl)
+    a.ldc_sr(7); a.bra_lbl(pc_); a.nop()                                                 #   fine pezzo: sbloccati, avanti
+    a.deflabel(dd); a.movl_st(2, 6); a.ldc_sr(7)                                         # pacchetto intero: si parte
+    a.movl_ld_inc(15, 8); a.rts(); a.mov_imm(1, 0)
+    a.deflabel(full); a.ldc_sr(7); a.movl_ld_inc(15, 8); a.rts(); a.mov_imm(0, 0)
     m.pool_jump()
     # ---- ms_mbox: r0 = indirizzo della cassetta (loader con firme + 'SCR1'), 0 se non c'e'. r0-r3 ----
     a.deflabel('ms_mbox'); nmb = m.newlabel('nmb')
@@ -958,7 +976,76 @@ if __name__ == '__main__':
     # OFF
     h.ram_w32(EVQ + 0x68, pg.page); h.ram_w8(ONS, 0); fire_t(40); pkts(); fire_t(400); assert pkts() == []   # (40: l'ultimo pacchetto gia' in coda DIN finisce di uscire)
     print("  ok forma d'onda ripetuta ogni 3 s; coda piena = salta; nessun sample; OFF = silenzio")
+    # ---- v12 (duncehat) tests: TX copy in pieces ----
+    # SR is tracked here (shemu ignores 'ldc rn,sr'; 'stc sr' returns e.srv). blocked = SR.IMASK 15.
+    srun = [0, 0]; hook = [None]; step0 = e.step
+    def step_sr():
+        w_ = e.rd(e.pc, 2); was = (getattr(e, 'srv', 0) >> 4) & 15 == 15
+        step0()
+        if w_ & 0xF0FF == 0x400E:
+            e.srv = e.r[(w_ >> 8) & 15]
+            if was and (e.srv >> 4) & 15 != 15 and hook[0]: hook[0]()       # just unblocked: an interrupt may run now
+        if (getattr(e, 'srv', 0) >> 4) & 15 == 15: srun[0] += 1; srun[1] = max(srun[1], srun[0])
+        else: srun[0] = 0
+    e.step = step_sr
+    MASK_MAX = 200                        # v11: 575 for a PEEK 32 reply (crackle on HW), <= 463 otherwise (clean)
+    src = 0x88E31000; want = [(i * 37 + 5) & 0xFF for i in range(32)]
+    for i, b_ in enumerate(want): h.ram_w8(src + i, b_)
+    def load(seconds, check):
+        """app-style load: next PEEK 32 as soon as the reply is in; returns (replies, display packets, F8 seen)"""
+        nrep = ndisp = nf8 = fr = 0; idn = 30; cur = []; inside = False
+        while fr < int(seconds * 344):
+            idn = idn % 120 + 1
+            rx([0xF0, 0x7D, 0x12, idn] + v(src, 5) + [32, 0xF7]); ok = False
+            for _ in range(80):
+                fire_t(1); fr += 1
+                if fr % 100 == 0:
+                    for i, c in enumerate(("LOAD %5d" % fr).ljust(32).encode()): h.ram_w8(LCD_SHADOW + i, c)
+                for b_ in got:                                       # our own parser: F8 must never be inside a packet
+                    if b_ == 0xF8: assert not inside, "F8 inside a packet"; nf8 += 1; continue
+                    if b_ == 0xF0: inside = True; cur = []; continue
+                    if b_ == 0xF7:
+                        inside = False
+                        if cur[:1] == [0x7D] and cur[1] == 1: ndisp += 1
+                        if cur[:3] == [0x7D, 0x13, idn]:
+                            assert cur[3] == 32 and [(cur[4 + 2 * i] << 4) | cur[5 + 2 * i] for i in range(32)] == want, cur
+                            ok = True
+                        continue
+                    assert inside, "byte outside a packet: %02X" % b_; cur.append(b_)
+                del got[:]
+                if ok: nrep += 1; break
+            assert ok, "no reply to PEEK id %d" % idn
+            check()
+        return nrep, ndisp, nf8
+    rx([0xF0, 0x7D, 0x18, 40, 0, 0xF7]); fire_t(20); pkts()                 # CAPS: app connected (system views on)
+    h.ram_w8(ONS, 1); srun[1] = 0
+    nrep, ndisp, _ = load(2, lambda: None)
+    assert ndisp >= 4, ndisp
+    assert srun[1] <= MASK_MAX, srun[1]
+    print("  ok v12 carico a raffica (app collegata): %d PEEK da 32 giuste, %d display; interrupt bloccati al massimo %d istruzioni"
+          % (nrep, ndisp, srun[1]))
+    # race: the OS puts a MIDI clock byte (F8) into the queue from an interrupt, right after we unblock interrupts.
+    #   Every other fire, at the k-th unblock of that fire (k = 1..6 in turn: after the room check, between pieces, after
+    #   the end), so every spot of a copy gets hit. (Real HW: a clock byte every ~15 ms, a copy takes microseconds.)
+    cnt = [0, 0, -1, 0, 0]                # unblocks this fire, F8 put, FRAMES of this fire, fire count, k
+    def os_clock():
+        f_ = h.ram_r32(FRAMES)
+        if f_ != cnt[2]: cnt[2] = f_; cnt[0] = 0; cnt[3] += 1
+        cnt[0] += 1
+        if cnt[3] % 2 or cnt[0] != (cnt[3] // 2) % 6 + 1: return
+        wr_ = h.ram_r32(TXWR); rd_ = h.ram_r32(TXRD)
+        if ((rd_ - wr_ - 1) & 0x7F) == 0: return                          # queue full: the OS would wait
+        h.ram_w8(wr_, 0xF8); h.ram_w32(TXWR, TXQ if wr_ == TXQ_END else wr_ + 1); cnt[1] += 1
+    hook[0] = os_clock; sk0 = h.ram_r32(SKIP)
+    nrep, ndisp, nf8 = load(2, lambda: None)
+    hook[0] = None; fire_t(100)
+    for b_ in got: nf8 += b_ == 0xF8
+    del got[:]
+    assert nf8 == cnt[1] and cnt[1] > 50, (nf8, cnt)
+    print("  ok v12 gara con l'OS: %d byte F8 dell'OS fra i pezzi, tutti fuori dai pacchetti; %d PEEK giuste (ripetute intere)"
+          % (cnt[1], nrep))
+    e.step = step0
     if os.environ.get('O5_FIXTURE'):
         import json; json.dump([[0xF0] + p + [0xF7] for p in ALL], open(os.environ['O5_FIXTURE'], 'w'))
         print("  fixture: %d pacchetti -> %s" % (len(ALL), os.environ['O5_FIXTURE']))
-    print("VALIDATO: MIDI Screen v11 (schermo remoto + telecomando MIDI IN + viste + pipe USB) -> MIDISCR.WAV")
+    print("VALIDATO: MIDI Screen v%d (" % VER + "schermo remoto + telecomando MIDI IN + viste + pipe USB) -> MIDISCR.WAV")

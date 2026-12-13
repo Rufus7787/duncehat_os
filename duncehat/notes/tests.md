@@ -181,3 +181,38 @@ Advanced mode is parked behind `--daw`. Start normally first (read-only):
 - Live pad recording got 2 SysEx events (REC pressed on the unit: the app notices only at the next LED read).
   Plan for the real fix (OS never sees F0 7D): project doc claude/next-invisible-link.md.
 
+- 2026-12-13 ~14:30: **A-D test** (Sequence 27, 160.8 bpm, LIVE EDIT off): A app closed clean / B MPC MODE clean /
+  C SEQ + TRACK follow off: clear crackle while loading, slight after / D all on: audible crackle.
+  -> not Open500 itself, not request traffic in general: bursts of back-to-back PEEKs (loading, watch tick).
+- 2026-12-13 ~15:00: **tools/burst_probe.py** (read-only, app closed, Sequence 27 playing, 15 s per phase):
+  idle 0 req/s, MPC OUT 8% of the line: clean / ping 185 req/s, 43%: clean / peek1 125 req/s, 39%: clean /
+  peek32 35 req/s, 85%: clear crackle / paced (peek32 at 14.5 req/s) 40%: slight / seq32 85%: clear crackle.
+  -> number of requests is NOT the cost (185/s clean). Big replies are: 70-byte PEEK replies crackle, also at the
+  same line load (40%) where 6-byte replies are clean. Which memory is read doesn't matter (peek32 = seq32).
+  Suspects: (a) MIDI Screen copies a reply into the OS TX queue with interrupts blocked, uncached: long block per
+  big reply; (b) the 128 B TX queue is often too full for the OS's own MIDI OUT notes and the OS waits for room.
+- 2026-12-13 ~15:20: **burst_probe --sweep** (back-to-back PEEKs, Sequence 27 playing): peek4 52% line, peek8 62%,
+  peek12 70%, peek16 74%, peek24 80% (54 B replies): all clean / peek32 85% (70 B replies): crackle.
+  -> line load up to 80% is fine; the limit is reply size between 54 and 70 B. Fits the firmware finding: OS MIDI OUT
+  put-byte 0x884BFFEA busy-waits while the 128 B TX queue is full (70 B reply + 38 B LCD packet leaves ~20 B).
+  Details: project doc claude/crackle-findings-2026-12-13.md.
+- 2026-12-13 15:34: **tools/track_learn.py** (track 1 of Sequence 27): track record **+0x25 = MIDI channel** (0 = OFF,
+  1..16) and **+0x24 = track type** (0 = DRUM, 1 = MIDI). Track 1 had MIDI channel OFF. To check: does any track of
+  Sequence 27 send to MIDI OUT at all (track_learn.py --all)? If none, the crackle is not the OS waiting for room for
+  sequencer notes, but more likely MIDI Screen's long interrupts-off copy of big packets (or OS clock out).
+- 2026-12-13 15:41: track_learn.py --all on Sequence 27: all 48 tracks DRUM, MIDI channel OFF; MIDI/SYNC Sync OFF, Soft thru
+  OFF. The OS sends nothing to MIDI OUT during the test -> not the OS waiting for room. New lead: MIDI Screen runs once
+  per audio block (fire = 128 frames, ~344/s); a 32-byte PEEK reply is too much work for one fire (24 is fine).
+  Plan: measure work per fire in the emulator, packed-7 PEEK, split over fires if needed (crackle-findings doc).
+- 2026-12-13 ~16:30: **cause found in the emulator** (tools/ms_mask.py): longest stretch with interrupts blocked by MIDI
+  Screen: app closed 317 instr, app connected (views) 463, PEEK 24 463 (all clean on HW), **PEEK 32 575 (crackle)**.
+  Work per fire is NOT it (MPC MODE has fires of 16k instructions and is clean). ms_dinsend copied the whole packet
+  with interrupts blocked. **MIDI Screen v12** (sdk/addons/wav_midiscreen.py): copy in pieces of 16 B, blocked per
+  piece only, write pointer moved at the end, gives up + retries if the OS wrote into the queue meanwhile. Emulator:
+  every stretch <= 168 instr; all v11 tests + 2 new (load: 58 PEEK 32 correct; race with OS F8 bytes: never inside a
+  packet). Built: duncehat/build/MIDISCR.WAV. **HW test to do**: load it, burst_probe --only idle,peek32,seq32 on
+  Sequence 27 = clean? then the app's SEQ + TRACK load.
+- 2026-12-13 16:10: **MIDI Screen v12 on HW ✔** (app status: "MIDI Screen v12"). burst_probe --only idle,peek32,seq32
+  on Sequence 27 playing: peek32 / seq32 34 req/s, 85% of the line: **no crackle** (v11: clear crackle). App SEQ + TRACK:
+  Sequence 27 loads without crackle; playhead (red bar) much less jittery; live editing still works. Old v11 kept as
+  duncehat/build/MIDISCR_old.wav. Crackle hunt closed.
