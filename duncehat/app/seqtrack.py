@@ -7,8 +7,8 @@ switched off until we have tested it together on the hardware (start the app wit
 
 Two parts:
     LiveSeq        the engine: reads the sequence (seqread.SeqReader), watches it for changes, follows the
-                   MPC's playhead, and does the (guarded) mute write. No widgets.
-    SeqTrackPage   the page: track list on the left, the grid (read-only) in the middle.
+                   MPC's playhead, and does the (guarded) writes: mutes, and note edits (velocity so far). No widgets.
+    SeqTrackPage   the page: track list on the left, the grid in the middle (with LIVE EDIT on: velocity lane).
 
 How "live" works, all with small PEEKs that go out only when the link is idle:
     every 1 s      pointer + 32-byte header: another sequence selected, notes added/removed (size changes),
@@ -43,6 +43,7 @@ MUTES_PER_TICK = 2                   # mute bytes read per check (round-robin), 
 class LiveSeq(QObject):
     changed = Signal()            # a new full read is in (self.seq)
     mutes_changed = Signal()
+    notes_written = Signal(list, list)   # note edit done: [event numbers written OK], [event numbers that failed]
     status = Signal(str)          # one line for the page's top bar
     message = Signal(str)         # for the app's status line
     logged = Signal(str)          # something that happened on the MPC because of us (history)
@@ -62,6 +63,7 @@ class LiveSeq(QObject):
         self._n = 0
         self._mute_q = []
         self._mw = None               # mute write in progress
+        self._ew = None               # note (event) write in progress
         self._pp = None               # last play pointer
         self.anchor = None            # (tick, time) of the last event the MPC played
         self.t_watch = QTimer(self)
@@ -132,7 +134,7 @@ class LiveSeq(QObject):
 
     # ---- watching
     def _watch(self):
-        if not (self.active and self.follow) or self.reader.busy or self._step or self._mw:
+        if not (self.active and self.follow) or self.reader.busy or self._step or self._mw or self._ew:
             return
         if self.link.recording:
             self.status.emit("MPC recording · live view paused (our messages would be recorded)")
@@ -152,7 +154,8 @@ class LiveSeq(QObject):
         self.link.peek(S.CURSEQ, 4, "seqw:ptr")
 
     def _poll_play(self):
-        if not (self.active and self.seq and self.link.playing) or self._step or self._mw or not self._idle():
+        if (not (self.active and self.seq and self.link.playing) or self._step or self._mw or self._ew
+                or not self._idle()):
             if not self.link.playing:
                 self.anchor = None
             return
@@ -165,6 +168,9 @@ class LiveSeq(QObject):
         what = tag[5:]
         if what.startswith("mw_"):
             self._mute_step(what, d)
+            return
+        if what.startswith("ew_"):
+            self._edit_step(what, d)
             return
         self._step = None
         if d.get("timeout"):
@@ -258,7 +264,7 @@ class LiveSeq(QObject):
         if L.recording:
             self.message.emit("The MPC is recording: no changes now")
             return False
-        if not self.seq or self._mw or not changes:
+        if not self.seq or self._mw or self._ew or not changes:
             return False
         self._mw = {"todo": sorted(changes.items()), "ok": [], "failed": [], "label": label, "done": done}
         L.peek(S.CURSEQ, 4, "seqw:mw_ptr")
@@ -327,6 +333,131 @@ class LiveSeq(QObject):
             self._mute_next()
 
 
+    # ---- writing: note events (guarded). Velocity now; length / pad / time later use the same path.
+    # One edit = (event number, {field: new value}), fields from seqread.EV_FIELDS ("vel", "len", "note", "tick").
+    # Per job: check once that the same sequence is still selected. Per event: read its 16 bytes and compare them with
+    # what the app read earlier (tick, track, type, note, velocity, length) -> only if they match, POKE just the bytes
+    # that change -> read the 16 bytes back. Anything unexpected: stop, nothing more is written, read everything again.
+    def note_event(self, idx):
+        """The note dict (from the last read) of event number idx, or None."""
+        if not self.seq:
+            return None
+        if self.seq.get("_by_idx") is None:
+            self.seq["_by_idx"] = {n["idx"]: n for n in self.seq["notes"]}
+        return self.seq["_by_idx"].get(idx)
+
+    def write_notes(self, edits, label, done=None):
+        """edits = [(event number, {"vel": 90}), ...]. done(ok, failed) at the end (lists of event numbers).
+        Returns False (and writes nothing) if it can't start now."""
+        L = self.link
+        if not L.allow_writes:
+            self.message.emit("LIVE EDIT is off: switch it on (top right) to change notes on the MPC")
+            return False
+        if L.recording:
+            self.message.emit("The MPC is recording: no changes now")
+            return False
+        if not self.seq or self._mw or self._ew or self.reader.busy:
+            self.message.emit("Busy with the MPC (reading or writing): try again in a moment")
+            return False
+        todo = [(i, dict(ch)) for i, ch in edits if self.note_event(i) is not None and ch]
+        if not todo:
+            return False
+        self._ew = {"todo": todo, "ok": [], "failed": [], "label": label, "done": done}
+        L.peek(S.CURSEQ, 4, "seqw:ew_ptr")
+        return True
+
+    def _ev_addr(self, idx):
+        return self.seq["addr"] + S.EV_OFF + S.EV_SIZE * idx
+
+    def _edit_next(self):
+        ew = self._ew
+        if ew["todo"]:
+            idx = ew["todo"][0][0]
+            self.link.peek(self._ev_addr(idx), S.EV_SIZE, "seqw:ew_get")
+            return
+        self._edit_finish()
+
+    def _edit_finish(self, abort_text=None):
+        ew, self._ew = self._ew, None
+        if abort_text:
+            ew["failed"] += [i for i, _ in ew["todo"]]
+            self.message.emit(abort_text)
+        elif ew["failed"]:
+            self.message.emit(f"The MPC did not keep {len(ew['failed'])} of the note changes: shown as before")
+        if ew["ok"] and ew["label"]:
+            self.logged.emit(ew["label"] + ("" if not ew["failed"] else f" ({len(ew['failed'])} failed)"))
+        self.notes_written.emit(list(ew["ok"]), list(ew["failed"]))
+        if ew["done"]:
+            ew["done"](list(ew["ok"]), list(ew["failed"]))
+        if abort_text:
+            self.read()                                    # the app's picture is out of date: read it again
+
+    @staticmethod
+    def _expected(n):
+        """The bytes we believe event n has (only the fields we know)."""
+        return {"tick": n["tick"], "track": n["track"], "type": S.TYPE_NOTE, "note": n["note"], "vel": n["vel"],
+                "len": n["len"]}
+
+    @staticmethod
+    def _get(b, field):
+        off, size = S.EV_FIELDS[field]
+        return int.from_bytes(b[off:off + size], "little")
+
+    @staticmethod
+    def _put(b, field, value):
+        off, size = S.EV_FIELDS[field]
+        b[off:off + size] = int(value).to_bytes(size, "little")
+
+    def _edit_step(self, what, d):
+        ew = self._ew
+        if not ew:
+            return
+        if d.get("timeout"):
+            self._edit_finish("The MPC didn't answer: some notes may not have changed. Reading the sequence again.")
+            return
+        b = bytearray(d.get("bytes") or [])
+        if what == "ew_ptr":
+            if len(b) < 4 or struct.unpack("<I", bytes(b[:4]))[0] != self.seq["addr"]:
+                self._edit_finish("Another sequence is selected on the MPC: nothing changed, reading it again")
+                return
+            self._edit_next()
+            return
+        idx, ch = ew["todo"][0]
+        n = self.note_event(idx)
+        if what == "ew_get":
+            if len(b) < S.EV_SIZE or any(self._get(b, f) != v for f, v in self._expected(n).items()):
+                self._dbg(f"event {idx} not as expected: {bytes(b).hex(' ')}")
+                self._edit_finish("The sequence changed on the MPC (that note isn't where the app thought): "
+                                  "nothing more written, reading it again")
+                return
+            new = bytearray(b)
+            for f, v in ch.items():
+                self._put(new, f, v)
+            diff = [k for k in range(S.EV_SIZE) if new[k] != b[k]]
+            ew["new"] = new
+            if not diff:                                   # already like that
+                self._edit_done_one(idx, ch, True)
+                return
+            lo, hi = diff[0], diff[-1] + 1                 # POKE only the bytes that change (one block)
+            self.link.poke(self._ev_addr(idx) + lo, new[lo:hi], "seqw:ew_set")
+        elif what == "ew_set":
+            self.link.peek(self._ev_addr(idx), S.EV_SIZE, "seqw:ew_chk")
+        elif what == "ew_chk":
+            self._edit_done_one(idx, ch, bytes(b[:S.EV_SIZE]) == bytes(ew["new"]))
+
+    def _edit_done_one(self, idx, ch, ok):
+        ew = self._ew
+        ew["todo"].pop(0)
+        if ok:
+            n = self.note_event(idx)
+            for f, v in ch.items():                         # the app's copy of the event follows
+                n[f] = v                                    # (field names = the note dict's keys)
+            ew["ok"].append(idx)
+        else:
+            ew["failed"].append(idx)
+        self._edit_next()
+
+
 def build_pattern(seq, link):
     """MPC sequence -> Pattern for the grid (rows = pads of the current program). Returns (pattern, lost notes)."""
     p = Pattern(seq["name"], seq["bars"], seq["tempo"] or 100.0)
@@ -337,20 +468,57 @@ def build_pattern(seq, link):
         if pad is None:
             lost += 1
             continue
-        p.set_note(Note(pad, e["tick"], max(1, e["len"]), e["vel"], track=e["track"], level=e["level"]))
+        p.set_note(Note(pad, e["tick"], max(1, e["len"]), e["vel"], track=e["track"], level=e["level"],
+                        ev=e.get("idx")))
     return p, lost
 
 
 # ------------------------------------------------------------------ the grid, read-only
 class LiveGrid(GridView):
-    """The DAW grid's drawing, without its editing: click a note to see what it is; zoom/scroll as usual;
-    click a pad name to hear it (not while the MPC records)."""
+    """The DAW grid's drawing, with only the edits that go straight into the MPC: click a note to see what it is;
+    zoom/scroll as usual; click a pad name to hear it (not while the MPC records).
+    LIVE EDIT on: drag in the velocity lane -> on release `vel_edited` [(note, old velocity)], the page writes them."""
     picked = Signal(object)          # Note or None
     pad_picked = Signal(int)         # a pad name in the left column was clicked
+    vel_edited = Signal(list)        # [(Note, old velocity), ...] after a velocity drag
+    refused = Signal(str)            # an edit that can't happen now (LIVE EDIT off, recording, busy)
+    busy = False                     # set by the page while a write job runs
+
+    def _vel_targets(self, t):
+        """Notes under the mouse in the velocity lane: only what you can see (hide muted, focused track) and only
+        notes that came from the MPC; the selected ones first (like the DAW grid)."""
+        tol = max(4 / self.ppt, 3)
+        near = [n for n in self.visible_notes() if abs(n.tick - t) <= tol and n.ev is not None
+                and (self.focus_track is None or n.track == self.focus_track)]
+        if self.sel:
+            sel = [n for n in near if n.id in self.sel]
+            return sel or near
+        return near
+
+    def _vel_paint(self, pos):
+        v = self.vel_rect()
+        vel = int(max(1, min(127, round((v.bottom() - 3 - pos.y()) / (v.height() - 10) * 127))))
+        for n in self._vel_targets(self.tick_of(pos.x())):
+            n.vel = vel
+            self.drag["touched"].add(n.id)
+        self.message.emit(f"velocity {vel}")
 
     def mousePressEvent(self, e):
         pos = e.position()
         g = self.grid_rect()
+        if self.vel_rect().contains(pos) and e.button() == Qt.LeftButton:
+            if not self.link.allow_writes:
+                self.refused.emit("Velocity: switch LIVE EDIT on (top right) to change notes on the MPC")
+            elif self.link.recording:
+                self.refused.emit("The MPC is recording: no changes now")
+            elif self.busy:
+                self.refused.emit("Still writing the last change to the MPC: try again in a moment")
+            else:
+                self.drag = {"mode": "vel", "before": {n.id: n.vel for n in self.pat.notes.values()},
+                             "touched": set()}
+                self._vel_paint(pos)
+                self.update()
+            return
         if pos.x() < HEADER_W and g.top() < pos.y() < g.bottom():
             pad = self.pad_of(pos.y())
             if 0 <= pad < 48:
@@ -364,12 +532,23 @@ class LiveGrid(GridView):
         self.update()
 
     def mouseReleaseEvent(self, e):
-        if self.drag and self.drag.get("mode") == "audition":
+        d, self.drag = self.drag, None
+        if d and d.get("mode") == "audition":
+            self.drag = d
             super().mouseReleaseEvent(e)
-        self.drag = None
+            self.drag = None
+        elif d and d.get("mode") == "vel":
+            notes = self.pat.notes
+            edits = [(notes[i], d["before"][i]) for i in d["touched"] if i in notes and notes[i].vel != d["before"][i]]
+            if edits:
+                self.vel_edited.emit(edits)
+            self.update()
 
     def mouseMoveEvent(self, e):
-        if not self.drag:
+        if self.drag and self.drag.get("mode") == "vel":
+            self._vel_paint(e.position())
+            self.update()
+        elif not self.drag:
             super().mouseMoveEvent(e)                # hover highlight
             self.setCursor(Qt.PointingHandCursor if self.hover_note else Qt.ArrowCursor)
 
@@ -453,7 +632,6 @@ class SeqTrackPage(QWidget):
         self.holder = Project()                  # the grid wants a project; this one is never saved
         self.grid = LiveGrid(self.holder, link)
         self.grid.show_names = True
-        self.grid.vel_hint = "as recorded\n(read-only)"
         self.rows = {}
 
         # top bar
@@ -585,6 +763,8 @@ class SeqTrackPage(QWidget):
         L.logged.connect(self.logged)
         self.grid.picked.connect(self._pick_note)
         self.grid.pad_picked.connect(self.pads.select_pad)
+        self.grid.vel_edited.connect(self._vel_write)
+        self.grid.refused.connect(self.message)
         P = self.pads.live
         P.logged.connect(self.logged)
         P.message.connect(self.message)
@@ -617,8 +797,8 @@ class SeqTrackPage(QWidget):
         self._writes_label()
         self.pads._enable()
         self.logged.emit("LIVE EDIT on: changes go straight into the MPC" if on else "LIVE EDIT off (view only)")
-        self.message.emit("LIVE EDIT on: mutes and pad settings change the MPC right away (its memory, not the card: "
-                          "SAVE on the MPC to keep them)" if on else "LIVE EDIT off: the app only watches the MPC")
+        self.message.emit("LIVE EDIT on: mutes, pad settings and note velocities change the MPC right away (its memory, "
+                          "not the card: SAVE on the MPC to keep them)" if on else "LIVE EDIT off: the app only watches the MPC")
 
     def _writes_label(self):
         on = self.link.allow_writes
@@ -626,6 +806,8 @@ class SeqTrackPage(QWidget):
         self.writes.setChecked(on)
         self.writes.blockSignals(False)
         self.writes.setText("●  LIVE EDIT: ON" if on else "○  LIVE EDIT: OFF")
+        self.grid.vel_hint = "drag bars up/down:\nwrites to the MPC" if on else "read-only\n(LIVE EDIT off)"
+        self.grid.update()
         self.writes.setStyleSheet(
             f"QPushButton {{ font-weight: bold; color: {C['text_dim']}; }}"
             f"QPushButton:checked {{ color: {C['danger']}; border-color: {C['danger']}; background: #3a1612; }}")
@@ -786,6 +968,38 @@ class SeqTrackPage(QWidget):
                     self.tracks.setCurrentRow(i)
             self.tracks.blockSignals(False)
         self.grid.update()
+
+    # ---- note edits -> the MPC
+    def _vel_write(self, edits):
+        """edits = [(Note, old velocity)] from the velocity lane: already shown in the grid; write them, and put back
+        the ones the MPC didn't take."""
+        g = self.grid
+        if len(edits) == 1:
+            n, old = edits[0]
+            label = (f"Velocity {old} → {n.vel} · Track {n.track:02d} pad {pad_label(n.pad)} at {g.fmt(n.tick)}")
+        else:
+            label = f"Velocity of {len(edits)} notes on the MPC"
+        back = {n.ev: (n, old) for n, old in edits}
+        started = self.live.write_notes([(n.ev, {"vel": n.vel}) for n, _ in edits], label,
+                                        done=lambda ok, failed: self._vel_done(back, ok, failed))
+        if not started:
+            self._vel_done(back, [], list(back))
+            return
+        g.busy = True
+        self.message.emit(f"Writing {len(edits)} velocit{'y' if len(edits) == 1 else 'ies'} to the MPC…")
+
+    def _vel_done(self, back, ok, failed):
+        g = self.grid
+        g.busy = False
+        for idx in failed:
+            n, old = back[idx]
+            n.vel = old                                   # the MPC didn't take it: show what the MPC has
+        if ok and not failed:
+            self.message.emit(f"Velocity written to the MPC ({len(ok)} note{'s' * (len(ok) > 1)})")
+        sel = [n for n, _ in back.values() if n.id in g.sel]
+        if sel:
+            self._pick_note(sel[0])                       # the info line shows the new velocity
+        g.update()
 
     def _pick_note(self, n):
         if n:

@@ -1,0 +1,163 @@
+"""
+test_live_edit.py - SEQ + TRACK live note edits against the VIRTUAL MPC (no hardware, no window).
+
+    python test_live_edit.py
+
+What it does: opens the SEQ + TRACK page offscreen on the virtual MPC, waits for the sequence read, switches LIVE EDIT
+on and drags in the velocity lane with a simulated mouse. Then it checks the virtual MPC's memory:
+    1. one note       -> only that event's velocity byte changed, every other byte of the sequence untouched
+    2. LIVE EDIT off  -> the drag is refused, nothing written
+    3. a note changed behind the app's back (like a step edit on the MPC) -> the write stops, nothing written,
+       the app reads the sequence again and the screen shows what the MPC really has
+"""
+import os
+import sys
+import time
+
+os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+
+from PySide6.QtCore import Qt, QPoint
+from PySide6.QtTest import QTest
+from PySide6.QtWidgets import QApplication
+
+import link as LK
+import seqread as S
+
+app = QApplication(sys.argv)
+
+# keep a handle on the virtual MPC the link creates in its worker thread
+made = []
+_orig_vt = LK.VirtualTransport
+
+
+class SpyTransport(_orig_vt):
+    def __init__(self):
+        super().__init__()
+        made.append(self.mpc)
+
+
+LK.VirtualTransport = SpyTransport
+
+from seqtrack import SeqTrackPage            # noqa: E402  (after the spy, so the page's link uses it)
+
+
+def wait(cond, secs=10.0, what=""):
+    end = time.time() + secs
+    while time.time() < end:
+        app.processEvents()
+        if cond():
+            return
+        time.sleep(0.005)
+    raise AssertionError(f"timeout: {what}")
+
+
+def settle(secs):
+    end = time.time() + secs
+    while time.time() < end:
+        app.processEvents()
+        time.sleep(0.005)
+
+
+L = LK.Link(demo=True)
+page = SeqTrackPage(L)
+page.resize(1400, 800)
+msgs, logs = [], []
+page.message.connect(msgs.append)
+page.logged.connect(logs.append)
+L.start()
+page.show()
+live, grid = page.live, page.grid
+wait(lambda: made and L.connected, what="link up")
+mpc = made[0]
+wait(lambda: live.seq is not None, 15, "sequence read")
+settle(0.3)
+print(f"read: {len(live.seq['notes'])} notes, first note at event {live.seq['notes'][0]['idx']} (event 0 = SysEx)")
+assert live.seq["notes"][0]["idx"] == 1
+
+
+def blk():
+    return bytes(mpc.seq_blk)
+
+
+def lane_point(note, vel):
+    v = grid.vel_rect()
+    x = grid.x_of(note.tick) + 1
+    y = v.bottom() - 3 - vel / 127 * (v.height() - 10)
+    return QPoint(int(round(x)), int(round(y)))
+
+
+def drag_vel(note, vel):
+    p = lane_point(note, vel)
+    QTest.mousePress(grid, Qt.LeftButton, Qt.NoModifier, p)
+    QTest.mouseMove(grid, p)
+    QTest.mouseRelease(grid, Qt.LeftButton, Qt.NoModifier, p)
+
+
+def ev_bytes(b, idx):
+    o = S.EV_OFF + S.EV_SIZE * idx
+    return b[o:o + S.EV_SIZE]
+
+
+# pick the long note on track 4: alone at its tick (no other note within the lane's tolerance)
+grid.ppt = 1.0
+grid.scroll_x = 0
+target = next(n for n in grid.pat.notes.values() if n.track == 4)
+grid.sel = {target.id}
+grid.update()
+
+# ---- 2. LIVE EDIT off: refused, nothing written
+before = blk()
+L.allow_writes = False
+drag_vel(target, 40)
+settle(0.5)
+assert blk() == before, "wrote with LIVE EDIT off"
+assert any("LIVE EDIT" in m for m in msgs), msgs[-3:]
+assert target.vel == 100
+print("ok  LIVE EDIT off: drag refused, MPC untouched")
+
+# ---- 1. one note: only its velocity byte changes
+page._set_live(True)
+drag_vel(target, 64)
+want = target.vel
+assert want != 100 and abs(want - 64) <= 2, want
+wait(lambda: not grid.busy and any(l.startswith("Velocity") for l in logs), 10, "velocity write")
+after = blk()
+diff = [i for i in range(len(after)) if after[i] != before[i]]
+o = S.EV_OFF + S.EV_SIZE * target.ev + S.EV_FIELDS["vel"][0]
+assert diff == [o], (diff, o)
+assert after[o] == want
+assert live.note_event(target.ev)["vel"] == want
+print(f"ok  one note: only byte +0x{o:X} (event {target.ev} velocity) changed, 100 -> {want}; history: {logs[-1]!r}")
+
+# ---- 3. the note changed on the MPC behind the app's back: stop, write nothing, read again
+k = S.EV_OFF + S.EV_SIZE * target.ev + S.EV_FIELDS["len"][0]
+mpc.seq_blk[k] = (mpc.seq_blk[k] + 5) & 0xFF                 # "step edit on the MPC": length changed in place
+before = blk()
+n_logs = len(logs)
+drag_vel(target, 20)
+wait(lambda: not grid.busy and not live.reader.busy and live.seq is not None and
+     any("changed on the MPC" in m for m in msgs), 15, "abort + re-read")
+settle(0.5)
+assert blk() == before, "wrote although the event didn't match"
+assert len(logs) == n_logs, logs[n_logs:]
+t2 = next(n for n in grid.pat.notes.values() if n.track == 4)
+assert t2.vel == want and t2.length == (300 + 5), (t2.vel, t2.length)
+print("ok  note changed on the MPC: nothing written, sequence read again, grid shows the MPC's values")
+
+# ---- 4. several notes in one drag: nothing selected, the lane takes every visible note under the mouse
+kick = next(n for n in grid.pat.notes.values() if n.track == 1 and n.tick == 0)
+grid.sel = set()
+before = blk()
+drag_vel(kick, 90)                    # at tick 0: kick, hat and the 12-LEVELS note share the tick -> all three
+wait(lambda: not grid.busy, 10, "multi write")
+settle(0.3)
+after = blk()
+changed_events = sorted({(i - S.EV_OFF) // S.EV_SIZE for i in range(len(after)) if after[i] != before[i]})
+at0 = sorted(n.ev for n in grid.pat.notes.values() if n.tick == 0)
+assert changed_events == at0, (changed_events, at0)
+assert all(after[S.EV_OFF + S.EV_SIZE * e + 7] == kick.vel for e in at0)
+print(f"ok  one drag over tick 0: events {at0} written (only their velocity bytes); history: {logs[-1]!r}")
+
+L.stop()
+print("ALL OK")

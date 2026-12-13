@@ -32,6 +32,8 @@ EV_SIZE, END = 16, 0x7FFFFFFF
 TYPE_NOTE = 0x90
 MUTE_BIT = 0x80
 PEEK_MAX = 32
+# Where the fields sit inside one 16-byte note event (see EVENT_FMT): live note edits write only these bytes.
+EV_FIELDS = {"tick": (0, 4), "track": (4, 1), "type": (5, 1), "note": (6, 1), "vel": (7, 1), "len": (8, 2)}
 
 # u32 tick, u8 track, u8 type, u8 note, u8 vel, u16 length, u8 extra, u8 level (12 LEVELS), 4 bytes unknown
 EVENT_FMT = "<IBBBBHBB4s"
@@ -75,7 +77,8 @@ def parse_events(raw):
         if typ != TYPE_NOTE:
             skipped += 1
             continue
-        notes.append({"tick": tick, "track": track, "note": note, "vel": vel, "len": length, "level": level})
+        notes.append({"tick": tick, "track": track, "note": note, "vel": vel, "len": length, "level": level,
+                      "idx": off // EV_SIZE})          # event number: address = block + EV_OFF + EV_SIZE * idx
     return notes, skipped
 
 

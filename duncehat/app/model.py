@@ -20,16 +20,18 @@ _ids = itertools.count(1)
 
 
 class Note:
-    """track = the MPC track it came from (0 = made in the app); level = the MPC's 12 LEVELS byte (0 = none)."""
-    __slots__ = ("id", "pad", "tick", "length", "vel", "track", "level")
+    """track = the MPC track it came from (0 = made in the app); level = the MPC's 12 LEVELS byte (0 = none).
+    moved() makes a NEW note, so it gets no `ev`: it isn't that event on the MPC (yet)."""
+    __slots__ = ("id", "pad", "tick", "length", "vel", "track", "level", "ev")
 
-    def __init__(self, pad, tick, length, vel=100, nid=None, track=0, level=0):
+    def __init__(self, pad, tick, length, vel=100, nid=None, track=0, level=0, ev=None):
         self.id = nid or next(_ids)
         self.pad, self.tick, self.length, self.vel = int(pad), int(tick), max(1, int(length)), int(vel)
         self.track, self.level = int(track), int(level)
+        self.ev = ev                  # SEQ + TRACK: event number in the MPC's sequence (None = not from the MPC)
 
     def copy(self):
-        return Note(self.pad, self.tick, self.length, self.vel, self.id, self.track, self.level)
+        return Note(self.pad, self.tick, self.length, self.vel, self.id, self.track, self.level, self.ev)
 
     def moved(self, pad=None, tick=None, length=None, vel=None):
         """A NEW note (new id) like this one, with some fields changed: copies keep their MPC track and level."""

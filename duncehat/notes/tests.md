@@ -216,3 +216,14 @@ Advanced mode is parked behind `--daw`. Start normally first (read-only):
   on Sequence 27 playing: peek32 / seq32 34 req/s, 85% of the line: **no crackle** (v11: clear crackle). App SEQ + TRACK:
   Sequence 27 loads without crackle; playhead (red bar) much less jittery; live editing still works. Old v11 kept as
   duncehat/build/MIDISCR_old.wav. Crackle hunt closed.
+- 2026-12-13 ~17:00: **live grid editing v1, step 1: velocity** (seqtrack.py LiveSeq.write_notes + LiveGrid velocity lane).
+  Each note knows its event number (seqread 'idx', Note.ev). LIVE EDIT on: drag in the velocity lane (visible notes,
+  focused track only, selected first) -> on release per note: check pointer -> read the 16-byte event, compare with
+  the app's copy -> POKE only the velocity byte (+7) -> read back. Mismatch = stop + re-read. Virtual MPC
+  (app/test_live_edit.py, offscreen): ALL OK (one byte changes; refused with LIVE EDIT off; changed-on-MPC = nothing
+  written; multi-note drag). **HW test to do.**
+- 2026-12-13 17:58: **velocity lane on HW ✔** (Sequence33, track 27, pad A11, Velocity -> level 100): dragged one note
+  127 -> 1 while playing: history 'Velocity 127 -> 1 · Track 27 pad A11 ...', that note no longer sounds. All notes were
+  127 (recorded with FULL LEVEL). PADS 'Velocity -> level' = how much a pad reacts to velocity (0 = always full).
+- 2026-12-13 18:01: **multi-note velocity drags on HW ✔** (Sequence33, ~20 drags of 2-7 notes in a row, all written);
+  the MPC kept the velocities after closing the app (= really in the MPC's memory).
