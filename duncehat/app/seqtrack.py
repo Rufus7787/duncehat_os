@@ -23,16 +23,21 @@ import time
 
 from PySide6.QtCore import Qt, QObject, QTimer, Signal
 from PySide6.QtWidgets import (QWidget, QVBoxLayout, QHBoxLayout, QLabel, QPushButton, QCheckBox, QListWidget,
-                               QListWidgetItem, QSplitter, QScrollBar)
+                               QListWidgetItem, QSplitter, QScrollBar, QApplication)
 
 import seqread as S
 from grid import GridView, pad_label, HEADER_W
 from model import Note, Pattern, Project, PPQ
 from theme import C
+from progedit import PadPanel
 
 PLAYPTR = 0x8847CBD0          # address of the next event the MPC's sequencer will play
 MUTE_OFF = 0x29               # in a track record: bit 7 = muted (confirmed on HW 2026-12-12)
-WATCH_MS, MUTE_EVERY, PLAY_MS = 1000, 4, 150
+# Traffic budget (2026-12-13: Rufus heard crackling on the MPC with SEQ + TRACK open; the app was sending ~17
+# requests/s while playing vs 4 in MPC mode, and the MPC has to answer every one). While the MPC plays we ask less.
+WATCH_MS, PLAY_MS = 1000, 400        # watch tick; play pointer (the playhead is interpolated in between)
+WATCH_EVERY_PLAYING = 3              # while playing: header check only every 3rd tick
+MUTES_PER_TICK = 2                   # mute bytes read per check (round-robin), never all tracks in one burst
 
 
 class LiveSeq(QObject):
@@ -135,6 +140,9 @@ class LiveSeq(QObject):
         if not self._idle():
             self._dbg("watch skipped: link busy")
             return
+        self._tick = getattr(self, "_tick", 0) + 1
+        if self.link.playing and self.seq and self._tick % WATCH_EVERY_PLAYING:
+            return                                # playing: check less often (see traffic budget)
         if self.seq is None and not getattr(self, "_tried", False):
             self._tried = True            # first visit: read straight away
             self.read()
@@ -192,10 +200,14 @@ class LiveSeq(QObject):
                 self._dbg("header changed -> read: " + " ".join(f"+{i:02X}:{o:02X}>{n:02X}" for i, (o, n)
                                                                in enumerate(zip(self.seq["head_raw"], b)) if o != n))
                 self.read()                       # notes added/removed, bars, tempo or name changed
-            elif self._n % MUTE_EVERY == 0:
-                self._mute_q = sorted(self.seq["tracks"])
-                self._mute_changed = False
-                self._next_mute()
+            else:                                 # a few mute bytes per check, round-robin over the tracks
+                tracks = sorted(self.seq["tracks"])
+                if tracks:
+                    k = getattr(self, "_mute_rr", 0) % len(tracks)
+                    self._mute_q = (tracks[k:] + tracks[:k])[:MUTES_PER_TICK]
+                    self._mute_rr = k + MUTES_PER_TICK
+                    self._mute_changed = False
+                    self._next_mute()
         elif what.startswith("mute"):
             t = int(what[4:])
             tr = self.seq["tracks"].get(t) if self.seq else None
@@ -233,21 +245,46 @@ class LiveSeq(QObject):
 
     # ---- writing: mute / unmute (guarded)
     def set_mute(self, t, on):
-        """Read-modify-write of ONE byte in the track record, with checks before and after:
-        same sequence still selected -> read the byte -> change only bit 7 -> POKE -> read back."""
+        return self.set_mutes({t: on})
+
+    def set_mutes(self, changes, label=None, done=None):
+        """Mute/unmute one or more tracks: check once that the same sequence is still selected, then per track:
+        read the byte -> change only bit 7 -> POKE -> read back. changes = {track: muted}. done(ok) is called at
+        the end (solo uses it). One history line: `label`, or "Track 05 muted on the MPC" for a single track."""
         L = self.link
         if not L.allow_writes:
-            self.message.emit("LIVE EDIT is off: switch it on (top right) to mute/unmute on the MPC")
+            self.message.emit("LIVE EDIT is off: switch it on (top right) to change mutes on the MPC")
             return False
         if L.recording:
             self.message.emit("The MPC is recording: no changes now")
             return False
-        if not self.seq or self._mw:
+        if not self.seq or self._mw or not changes:
             return False
-        a = self.seq["addr"] + S.TRACK_OFF + S.TRACK_SIZE * t + MUTE_OFF
-        self._mw = {"track": t, "on": on, "addr": a}
+        self._mw = {"todo": sorted(changes.items()), "ok": [], "failed": [], "label": label, "done": done}
         L.peek(S.CURSEQ, 4, "seqw:mw_ptr")
         return True
+
+    def _mute_next(self):
+        mw = self._mw
+        if mw["todo"]:
+            t, on = mw["todo"][0]
+            mw["addr"] = self.seq["addr"] + S.TRACK_OFF + S.TRACK_SIZE * t + MUTE_OFF
+            self.link.peek(mw["addr"], 1, "seqw:mw_get")
+            return
+        self._mw = None                           # all done
+        for t, on in mw["ok"]:
+            self.seq["tracks"][t]["muted"] = on
+        self.mutes_changed.emit()
+        if mw["failed"]:
+            self.message.emit("The MPC did not keep the mute change for track(s) "
+                              + ", ".join(f"{t:02d}" for t in mw["failed"]))
+        if mw["label"]:
+            self.logged.emit(mw["label"])
+        elif len(mw["ok"]) == 1:
+            t, on = mw["ok"][0]
+            self.logged.emit(f"Track {t:02d} {'muted' if on else 'unmuted'} on the MPC")
+        if mw["done"]:
+            mw["done"](not mw["failed"])
 
     def _mute_step(self, what, d):
         mw = self._mw
@@ -256,37 +293,38 @@ class LiveSeq(QObject):
         L = self.link
         if d.get("timeout"):
             self._mw = None
-            self.message.emit("The MPC didn't answer: mute not changed (check on the MPC)")
+            self.message.emit("The MPC didn't answer: mutes may be half changed (check TRACK MUTE on the MPC)")
+            self.read()
+            if mw["done"]:
+                mw["done"](False)
             return
         b = bytes(d.get("bytes") or [])
+        t, on = mw["todo"][0] if mw["todo"] else (None, None)
         if what == "mw_ptr":
             if len(b) < 4 or struct.unpack("<I", b[:4])[0] != self.seq["addr"]:
                 self._mw = None
                 self.message.emit("Another sequence is selected on the MPC: reading it again, nothing changed")
                 self.read()
+                if mw["done"]:
+                    mw["done"](False)
                 return
-            L.peek(mw["addr"], 1, "seqw:mw_get")
+            self._mute_next()
         elif what == "mw_get":
             old = b[0]
-            new = (old | S.MUTE_BIT) if mw["on"] else (old & ~S.MUTE_BIT & 0xFF)
+            new = (old | S.MUTE_BIT) if on else (old & ~S.MUTE_BIT & 0xFF)
             mw["new"] = new
-            if new == old:
-                self._mw = None
-                self.seq["tracks"][mw["track"]]["muted"] = mw["on"]
-                self.mutes_changed.emit()
+            if new == old:                        # already like that
+                mw["todo"].pop(0)
+                mw["ok"].append((t, on))
+                self._mute_next()
                 return
             L.poke(mw["addr"], [new], "seqw:mw_set")
         elif what == "mw_set":
             L.peek(mw["addr"], 1, "seqw:mw_chk")
         elif what == "mw_chk":
-            self._mw = None
-            t, on = mw["track"], mw["on"]
-            if b and b[0] == mw["new"]:
-                self.seq["tracks"][t]["muted"] = on
-                self.mutes_changed.emit()
-                self.logged.emit(f"Track {t:02d} {'muted' if on else 'unmuted'} on the MPC")
-            else:
-                self.message.emit(f"Track {t:02d}: the MPC did not keep the change (read back {b.hex()})")
+            mw["todo"].pop(0)
+            (mw["ok"] if b and b[0] == mw["new"] else mw["failed"]).append((t, on) if b and b[0] == mw["new"] else t)
+            self._mute_next()
 
 
 def build_pattern(seq, link):
@@ -308,11 +346,15 @@ class LiveGrid(GridView):
     """The DAW grid's drawing, without its editing: click a note to see what it is; zoom/scroll as usual;
     click a pad name to hear it (not while the MPC records)."""
     picked = Signal(object)          # Note or None
+    pad_picked = Signal(int)         # a pad name in the left column was clicked
 
     def mousePressEvent(self, e):
         pos = e.position()
         g = self.grid_rect()
         if pos.x() < HEADER_W and g.top() < pos.y() < g.bottom():
+            pad = self.pad_of(pos.y())
+            if 0 <= pad < 48:
+                self.pad_picked.emit(pad)
             if not self.link.recording:
                 super().mousePressEvent(e)       # audition the pad
             return
@@ -340,7 +382,7 @@ class LiveGrid(GridView):
 
 # ------------------------------------------------------------------ track list
 class TrackRow(QWidget):
-    def __init__(self, num, track, count, on_mute):
+    def __init__(self, num, track, count, on_mute, on_solo):
         super().__init__()
         self.num = num
         lay = QHBoxLayout(self)
@@ -361,6 +403,14 @@ class TrackRow(QWidget):
         self.mute.setFixedSize(26, 22)
         self.mute.setToolTip("Mute / unmute this track on the MPC")
         self.mute.clicked.connect(lambda on: on_mute(num, on))
+        self.solo = QPushButton("S")
+        self.solo.setCheckable(True)
+        self.solo.setFixedSize(26, 22)
+        self.solo.setToolTip("Solo: only this track plays (the others are muted on the MPC until solo is off).\n"
+                             "Ctrl+click: add / remove this track from the solo.\n"
+                             "Careful: SAVE on the MPC while solo is on saves the solo mutes.")
+        self.solo.clicked.connect(lambda _on: on_solo(num, bool(QApplication.keyboardModifiers()
+                                                                 & (Qt.ControlModifier | Qt.ShiftModifier))))
         col = QVBoxLayout()
         col.setSpacing(0)
         col.addWidget(self.name)
@@ -369,9 +419,10 @@ class TrackRow(QWidget):
         lay.addLayout(col, 1)
         lay.addWidget(self.cnt)
         lay.addWidget(self.mute)
+        lay.addWidget(self.solo)
         self.update_from(track)
 
-    def update_from(self, track):
+    def update_from(self, track, soloed=False, solo_on=False):
         self.name.setText(track["name"] or f"Track{self.num:02d}")
         self.prog.setText(track["program"])
         self.mute.blockSignals(True)
@@ -381,6 +432,13 @@ class TrackRow(QWidget):
                                 "QPushButton:checked { background: #3a1612; color: %s; border-color: %s; }"
                                 % (C["danger"], C["danger"]))
         self.name.setStyleSheet("font-weight: bold;" + (f" color: {C['text_dim']};" if track["muted"] else ""))
+        self.solo.blockSignals(True)
+        self.solo.setChecked(soloed)
+        self.solo.blockSignals(False)
+        self.solo.setStyleSheet("QPushButton { padding: 0; font-weight: bold; }"
+                                "QPushButton:checked { background: #2e2a10; color: %s; border-color: %s; }"
+                                % (C["accent"], C["accent"]))
+        self.mute.setEnabled(not solo_on)           # while solo is on, M would fight with it
 
 
 # ------------------------------------------------------------------ the page
@@ -419,12 +477,16 @@ class SeqTrackPage(QWidget):
         self.writes.setCheckable(True)
         self.writes.setMinimumWidth(130)
         self.writes.toggled.connect(self._set_live)
+        self.pads_btn = QPushButton("PADS")
+        self.pads_btn.setCheckable(True)
+        self.pads_btn.setChecked(True)
+        self.pads_btn.setToolTip("Show / hide the pad panel (sound settings of the current program, live)")
         fit = QPushButton("Fit")
         fit.clicked.connect(self.grid.fit)
         for w in (h, self.title, self.state):
             bar.addWidget(w)
         bar.addStretch(1)
-        for w in (self.writes, self.follow, again, fit):
+        for w in (self.writes, self.follow, again, self.pads_btn, fit):
             bar.addWidget(w)
         top = QWidget()
         top.setLayout(bar)
@@ -444,10 +506,29 @@ class SeqTrackPage(QWidget):
         th.addStretch(1)
         th.addWidget(self.all_btn)
         ll.addLayout(th)
+        opts = QHBoxLayout()
+        self.hide_cb = QCheckBox("hide muted")
+        self.hide_cb.setToolTip("Hide muted tracks here and their notes in the grid (the MPC doesn't change)")
+        self.hide_cb.toggled.connect(self._hide_muted)
+        self.solo_lbl = QLabel("")
+        self.solo_lbl.setStyleSheet(f"color: {C['accent']}; font-weight: bold;")
+        self.solo_off = QPushButton("solo off")
+        self.solo_off.setToolTip("Stop the solo: every track gets its own mute back")
+        self.solo_off.clicked.connect(lambda: self._apply_solo(set()))
+        self.solo_off.setVisible(False)
+        opts.addWidget(self.hide_cb)
+        opts.addStretch(1)
+        ll.addLayout(opts)
+        solo_row = QHBoxLayout()
+        solo_row.addWidget(self.solo_lbl, 1)
+        solo_row.addWidget(self.solo_off)
+        ll.addLayout(solo_row)
+        self.solo = {}                 # sequence name -> {"saved": {track: muted before solo}, "on": {soloed}}
         self.tracks = QListWidget()
         self.tracks.currentItemChanged.connect(self._row_picked)
         ll.addWidget(self.tracks, 1)
-        hint = QLabel("Click a track to highlight it.\nDashed notes = muted track.\nL1…L12 = 12 LEVELS note.")
+        hint = QLabel("Click a track to highlight it.\nM = mute · S = solo (Ctrl+click: more tracks)\n"
+                      "Dashed notes = muted track · L1…L12 = 12 LEVELS")
         hint.setStyleSheet(f"color: {C['text_dim']};")
         ll.addWidget(hint)
         left.setMinimumWidth(230)
@@ -473,9 +554,21 @@ class SeqTrackPage(QWidget):
         self.info.setStyleSheet(f"background: {C['chrome']}; color: {C['text_dim']}; padding: 4px 10px;")
         ml.addWidget(self.info)
 
+        # the PAD panel under the grid (drag the divider to resize; PADS button in the top bar hides it)
+        self.pads = PadPanel(link)
+        self.pads.setObjectName("padpanel")
+        self.pads.setAttribute(Qt.WA_StyledBackground, True)
+        self.pads.setStyleSheet(f"#padpanel {{ background: {C['chrome']}; }} #padpanel QLabel {{ background: transparent; }}")
+        vsplit = QSplitter(Qt.Vertical)
+        vsplit.addWidget(mid)
+        vsplit.addWidget(self.pads)
+        vsplit.setStretchFactor(0, 1)
+        vsplit.setSizes([560, 285])
+        self.pads_btn.toggled.connect(self.pads.setVisible)
+
         split = QSplitter(Qt.Horizontal)
         split.addWidget(left)
-        split.addWidget(mid)
+        split.addWidget(vsplit)
         split.setStretchFactor(1, 1)
         split.setSizes([260, 1100])
         lay = QVBoxLayout(self)
@@ -491,6 +584,10 @@ class SeqTrackPage(QWidget):
         L.message.connect(self.message)
         L.logged.connect(self.logged)
         self.grid.picked.connect(self._pick_note)
+        self.grid.pad_picked.connect(self.pads.select_pad)
+        P = self.pads.live
+        P.logged.connect(self.logged)
+        P.message.connect(self.message)
         link.state_changed.connect(self._note_map_check)
         self._map_seen = None
         self.anim = QTimer(self)
@@ -502,10 +599,14 @@ class SeqTrackPage(QWidget):
     # ---- visibility: only watch the MPC while this page is shown
     def showEvent(self, e):
         self.live.active = True
+        self.pads.set_active(True)
+        self.link.set_led_interval(500)          # LEDs matter less here: half the LED reads (traffic budget)
         super().showEvent(e)
 
     def hideEvent(self, e):
         self.live.active = False
+        self.pads.set_active(False)
+        self.link.set_led_interval(250)
         super().hideEvent(e)
 
     def _set_live(self, on):
@@ -514,9 +615,10 @@ class SeqTrackPage(QWidget):
             return
         self.link.allow_writes = on
         self._writes_label()
+        self.pads._enable()
         self.logged.emit("LIVE EDIT on: changes go straight into the MPC" if on else "LIVE EDIT off (view only)")
-        self.message.emit("LIVE EDIT on: M buttons change the MPC right away (its memory, not the card: save on the "
-                          "MPC to keep them)" if on else "LIVE EDIT off: the app only watches the MPC")
+        self.message.emit("LIVE EDIT on: mutes and pad settings change the MPC right away (its memory, not the card: "
+                          "SAVE on the MPC to keep them)" if on else "LIVE EDIT off: the app only watches the MPC")
 
     def _writes_label(self):
         on = self.link.allow_writes
@@ -573,7 +675,7 @@ class SeqTrackPage(QWidget):
         for n in p.notes.values():
             count[n.track] = count.get(n.track, 0) + 1
         for num in sorted(p.tracks):
-            row = TrackRow(num, p.tracks[num], count.get(num, 0), self._mute_clicked)
+            row = TrackRow(num, p.tracks[num], count.get(num, 0), self._mute_clicked, self._solo_clicked)
             it = QListWidgetItem()
             it.setData(Qt.UserRole, num)
             it.setSizeHint(row.sizeHint())
@@ -582,12 +684,88 @@ class SeqTrackPage(QWidget):
             self.rows[num] = row
         self.tracks.blockSignals(False)
         self.grid.focus_track = None
+        self._mutes()
+
+    def _solo_state(self):
+        seq = self.live.seq
+        return self.solo.get(seq["name"]) if seq else None
 
     def _mutes(self):
+        """Show mutes / solo as the MPC has them now; hide muted rows if asked."""
         p = self.holder.pattern
-        for num, row in self.rows.items():
-            row.update_from(p.tracks[num])
+        st = self._solo_state()
+        on = st["on"] if st else set()
+        for i in range(self.tracks.count()):
+            it = self.tracks.item(i)
+            num = it.data(Qt.UserRole)
+            self.rows[num].update_from(p.tracks[num], num in on, bool(st))
+            it.setHidden(self.hide_cb.isChecked() and p.tracks[num]["muted"])
+        self.solo_lbl.setText(("SOLO " + " ".join(f"{t:02d}" for t in sorted(on))) if st else "")
+        self.solo_off.setVisible(bool(st))
         self.grid.update()
+
+    def _hide_muted(self, on):
+        self.grid.hide_muted = on
+        self._mutes()
+
+    # ---- solo, built from the mute bits (the MPC's own solo only lives on its TRACK MUTE page)
+    def _solo_clicked(self, num, add):
+        """Click: solo only this track (click it again: solo off). Ctrl/Shift+click: add/remove it."""
+        st = self._solo_state()
+        current = set(st["on"]) if st else set()
+        if getattr(self, "_solo_pending", None) is not None:
+            current = set(self._solo_pending)     # build on the choice that is still waiting
+        if add:
+            new = current ^ {num}
+        else:
+            new = set() if current == {num} else {num}
+        if not self._apply_solo(new):
+            self._mutes()                         # refused: put the S buttons back
+
+    def _apply_solo(self, new):
+        """new = the tracks that should play (empty = solo off). Like the MPC's solo: the mutes from before the
+        solo are remembered, and solo off puts exactly those back."""
+        seq = self.live.seq
+        if not seq:
+            return False
+        if not self.link.allow_writes:
+            self.message.emit("LIVE EDIT is off: switch it on (top right) to solo on the MPC")
+            return False
+        if self.live._mw:                         # still writing the previous change: do this one right after
+            self._solo_pending = set(new)
+            self.solo_lbl.setText(("SOLO " + " ".join(f"{t:02d}" for t in sorted(new)) + " …") if new else "…")
+            return True
+        tracks, key = seq["tracks"], seq["name"]
+        st = self.solo.get(key)
+        if not new and not st:
+            return True
+        if new and not st:
+            st = {"saved": {t: tr["muted"] for t, tr in tracks.items()}, "on": set()}
+        target = {t: (t not in new) for t in tracks} if new else {t: st["saved"].get(t, tracks[t]["muted"])
+                                                                  for t in tracks}
+        changes = {t: m for t, m in target.items() if tracks[t]["muted"] != m}
+        label = ("Solo " + ", ".join(f"track {t:02d}" for t in sorted(new))) if new else \
+            "Solo off: mutes restored"
+
+        def done(ok):
+            if new:
+                st["on"] = set(new)
+                self.solo[key] = st
+            else:
+                self.solo.pop(key, None)
+            self._mutes()
+            nxt, self._solo_pending = getattr(self, "_solo_pending", None), None
+            if nxt is not None and nxt != set(new):
+                self._apply_solo(nxt)
+
+        if not changes:
+            done(True)
+            self.logged.emit(label)
+            return True
+        if not self.live.set_mutes(changes, label, done):
+            return False
+        self.message.emit(f"{label} · {len(changes)} track(s) changing on the MPC…")
+        return True
 
     def _mute_clicked(self, num, on):
         if not self.live.set_mute(num, on):
@@ -610,6 +788,8 @@ class SeqTrackPage(QWidget):
         self.grid.update()
 
     def _pick_note(self, n):
+        if n:
+            self.pads.select_pad(n.pad)          # its pad's sound settings in the panel
         if not n:
             self.info.setText("Click a note to see what it is.")
             return

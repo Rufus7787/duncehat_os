@@ -155,3 +155,29 @@ Advanced mode is parked behind `--daw`. Start normally first (read-only):
   First live write into the MPC's sequence memory confirmed: track record +0x29 bit 7 is the real mute state
   (the OS keeps no second copy).
 
+## 2026-12-12 late: PADS panel (live program edits) — results (Rufus)
+1. Filter freq slider while playing: sound changes live ✔
+2. Pan: moves the pad left/right ✔
+3. Voice Poly -> Mono: works ✔
+4. Layer tune: L1/L2 switch works; no layered samples to hear it yet (test later)
+5. The MPC's own PROGRAM screen shows the new value only after leaving and re-entering the page ✘
+   (MPC mode updates live because it presses the MPC's own buttons; the panel writes memory directly and the
+   OS doesn't know it has to redraw. Fix idea: make the OS redraw the page after a write.)
+6. Change on the MPC -> panel follows ✔
+7. History: one entry per drag (the last value), most changes listed
+- Trap found: the panel edits the program SELECTED on the MPC; listening to a track with another program = no
+  audible change. To do: show/warn which program the panel edits vs. the track's program, or follow the track.
+- **Crackling on the MPC with SEQ + TRACK open** (bad while dragging pad sliders, slight with LIVE EDIT off):
+  the app sent ~17 requests/s while playing (MPC MODE: 4). Traffic budget added: playhead 400 ms (interpolated),
+  sequence check every 3 s while playing, mutes 2 per check round-robin (no 22-PEEK burst), pad re-read 8 s while
+  playing / 3 s stopped, LED poll 500 ms in SEQ + TRACK. Measured on the virtual MPC: playing 16.8 -> ~7 req/s,
+  stopped 10.5 -> ~8. To retest: is the crackle gone? (the bottom-right counters show the traffic)
+- 2026-12-13 01:27: **crackle still present after the traffic budget** (~7 req/s while playing). Sounds like a
+  "too low sample rate" crackle, from the MPC itself. Quantity alone doesn't explain it. Isolation test to do
+  (same sequence, ~20 s each): A app closed (Open500 loaded) / B app in MPC MODE / C SEQ + TRACK with follow MPC off
+  / D SEQ + TRACK everything on. A crackles -> Open500/MIDI Screen itself; A clean + B crackles -> any request
+  traffic (MIDI Screen's request handling, add-on work); B clean + C/D crackle -> a specific SEQ + TRACK part
+  (playhead / pad panel / mute checks: switch off one by one).
+- Live pad recording got 2 SysEx events (REC pressed on the unit: the app notices only at the next LED read).
+  Plan for the real fix (OS never sees F0 7D): project doc claude/next-invisible-link.md.
+

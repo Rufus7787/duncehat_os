@@ -52,6 +52,19 @@ class VirtualMPC:
         self.seq_addr = seqread.ARENA_LO + 0x1B120
         self.seq_blk = bytearray(seqread.demo_block(P.DEFAULT_NOTES))
         self.play_t0 = None
+        # program #0 in "RAM", laid out like the real one (progedit.py / tools/prog_probe.py)
+        prog = bytearray(P.PROG_STRIDE)
+        for p, name in enumerate(PADS):
+            o = 0x18 + p * 0xA4
+            prog[o:o + 16] = name.encode()[:16].ljust(16, b"\0")
+            prog[o + 0x11] = 100                                   # layer 1 level
+            prog[o + 0x66], prog[o + 0x67], prog[o + 0x6B], prog[o + 0x72] = 0, 5, 100, 100
+        prog[P.PAD_TO_NOTE:P.PAD_TO_NOTE + 48] = bytes(P.DEFAULT_NOTES[:48])
+        prog[4:20] = b"Demo_Kit".ljust(16, b"\0")
+        for p in range(48):
+            prog[0x18 + p * 0xA4 + 0x71] = 1                      # filter type: lowpass
+            prog[0x18 + p * 0xA4 + 0x90] = 50                     # pan: centre
+        self.prog = prog
 
     # ---------------------------------------------------------------- io
     def take_output(self):
@@ -83,6 +96,8 @@ class VirtualMPC:
                     v = (nib[2 * k] << 4) | nib[2 * k + 1]
                     if self.seq_addr <= addr + k < self.seq_addr + len(self.seq_blk):
                         self.seq_blk[addr + k - self.seq_addr] = v      # writes into the sequence (mute...)
+                    elif P.PROG_BASE <= addr + k < P.PROG_BASE + len(self.prog):
+                        self.prog[addr + k - P.PROG_BASE] = v           # writes into program #0 (pad panel)
                     else:
                         self.mem[addr + k] = v
                 if addr == P.INPUT_OBJ + P.IN_CANCEL_ON:
@@ -139,10 +154,11 @@ class VirtualMPC:
             for i in blink:
                 b[8 + i // 3] |= b[i % 3]
             return b[:n]
-        base = P.PROG_BASE + P.PAD_TO_NOTE
-        if base <= addr < base + 48:
-            off = addr - base
-            return P.DEFAULT_NOTES[off:off + n]
+        if addr == P.PROG_IDX:
+            return [0, 0][:n]
+        if P.PROG_BASE <= addr < P.PROG_BASE + len(self.prog):
+            off = addr - P.PROG_BASE
+            return list(self.prog[off:off + n]) + [0] * max(0, off + n - len(self.prog))
         return [0] * n
 
     def publish_views(self):

@@ -38,13 +38,13 @@ PAD_TO_NOTE, NOTE_TO_PAD, TAIL = 0x1ED8, 0x1F08, 0x1F88
 # What each byte means. "!" = confirmed on Rufus' MPC500 (prog_learn.md, 2026-12-12); "?" = guess.
 # The MPC1000 .PGM docs put the pad settings ONE byte earlier than the MPC500 really has them: every confirmed pad
 # setting is at doc offset + 1, so the remaining guesses below are shifted by +1 too.
-LAYER_FIELDS = {0x10: "?", 0x11: "sample level (0-100) !", 0x12: "range low?", 0x13: "range high?",
+LAYER_FIELDS = {0x10: "?", 0x11: "sample level (0-100) !", 0x13: "?",
                 0x14: "tune (s16, cents: -2400 = -24 semitones) !", 0x15: "tune (high byte) !",
-                0x16: "play mode? (one shot / note on)"}
-PAD_FIELDS = {0x62: "voice overlap?", 0x63: "mute group?", 0x66: "attack !", 0x67: "decay !", 0x68: "decay mode?",
-              0x6B: "velocity -> level? ! (changed by 'velocity')", 0x71: "filter type?", 0x72: "filter freq !",
-              0x73: "filter resonance !", 0x78: "filter vel->freq?", 0x8F: "mixer level?", 0x90: "pan?",
-              0x91: "output?", 0x92: "FX send?", 0x93: "FX send level?"}
+                0x16: "play mode (0 one shot, 1 note on) !"}
+PAD_FIELDS = {0x62: "voice (0 poly, 1 mono) !", 0x63: "mute group (0 off) !", 0x66: "attack !", 0x67: "decay !",
+              0x68: "decay mode (0 end, 1 start) !", 0x6B: "velocity -> level depth !",
+              0x71: "filter type (1 lowpass, 3 highpass) !", 0x72: "filter freq !", 0x73: "filter resonance !",
+              0x78: "filter vel->freq?", 0x8F: "pad level? (mixer)", 0x90: "pan (0 left, 50 centre) !"}
 
 
 def pad_name(p):
@@ -54,7 +54,7 @@ def pad_name(p):
 def where(off):
     """Byte offset in the program -> human description."""
     if off < HEAD:
-        return f"header +0x{off:02X}"
+        return f"header +0x{off:02X}" + (" (program name !)" if 4 <= off < 20 else "")
     if off < PAD_TO_NOTE:
         p, r = divmod(off - HEAD, PAD_SIZE)
         if r < 4 * LAYER_SIZE:

@@ -434,6 +434,11 @@ class Link(QObject):
             self._level_release(name)
 
     # ---- LEDs read from the MPC (the button object keeps them as bits)
+    def set_led_interval(self, ms):
+        """How often the LEDs are read (250 ms in MPC MODE, slower where they matter less)."""
+        if self._leds_timer.interval() != ms:
+            self._leds_timer.setInterval(ms)
+
     def _poll_leds(self):
         w = self.worker
         if not (w and self.connected) or w.pending or w.reqs:

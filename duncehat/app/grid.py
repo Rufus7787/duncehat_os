@@ -148,6 +148,7 @@ class GridView(QWidget):
         self.default_vel = 100
         self.show_names = True
         self.focus_track = None        # MPC track to highlight (None = all tracks look the same)
+        self.hide_muted = False        # SEQ + TRACK "hide muted": notes of muted MPC tracks not drawn
         self.vel_hint = "drag bars up/down\n(selected notes first)"
         self.setFocusPolicy(Qt.StrongFocus)
         self.setMouseTracking(True)
@@ -191,8 +192,12 @@ class GridView(QWidget):
     def note_rect(self, n):
         return QRectF(self.x_of(n.tick), self.y_of(n.pad) + 1.5, max(3.0, n.length * self.ppt), self.row_h - 3)
 
+    def visible_notes(self):
+        notes = self.pat.sorted()
+        return [n for n in notes if not self.pat.is_muted(n)] if self.hide_muted else notes
+
     def note_at(self, pos):
-        for n in reversed(self.pat.sorted()):
+        for n in reversed(self.visible_notes()):
             if self.note_rect(n).contains(pos):
                 return n
         return None
@@ -304,7 +309,7 @@ class GridView(QWidget):
                 p.drawLine(QPointF(x, RULER_H), QPointF(x, g.bottom()))
             t += step
         # notes
-        for n in self.pat.sorted():
+        for n in self.visible_notes():
             r = self.note_rect(n)
             if r.right() < HEADER_W or r.left() > self.width() or r.bottom() < RULER_H or r.top() > g.bottom():
                 continue
@@ -425,7 +430,7 @@ class GridView(QWidget):
             x = self.x_of(t)
             p.setPen(QPen(QColor("#2a2a30"), 1))
             p.drawLine(QPointF(x, v.top()), QPointF(x, v.bottom()))
-        for n in self.pat.sorted():
+        for n in self.visible_notes():
             x = self.x_of(n.tick)
             if x < HEADER_W - 4 or x > self.width():
                 continue
