@@ -236,3 +236,13 @@ Advanced mode is parked behind `--daw`. Start normally first (read-only):
   bars on screen 1 px ~ 3.5 ticks, so snap (24-tick steps) and free look the same, and Shift-press on a selected note
   toggled the selection. Now: label at the note while dragging ('404 ticks · free' red / 'snap 1/16 · Shift = free'),
   Shift can be pressed/released mid-drag, Shift on an edge doesn't change the selection. test_live_edit.py 9/9 OK.
+- 2026-12-15 ~00:30: **live grid editing steps 3 + 4: move** (pad + small time nudges). LIVE EDIT on: drag a note's
+  middle: up/down = other pad (writes the note byte +6 = that pad's note in the current program), left/right = time
+  (writes the tick +0..3; snaps, Shift = free; straight up/down never changes the time). Time is limited to the ticks
+  of the neighbouring events in memory (all events count: other tracks, SysEx), so the order stays sorted; label
+  'can't pass the next note'. Click without moving = select only. Demo sequence fixed (its SysEx was out of order).
+  Virtual MPC: test_live_edit.py 13/13 OK. **HW test to do.**
+- 2026-12-15 00:18: move on HW: works, but in a busy sequence (Sequence33) a note can only move a few ticks before
+  'can't pass the next note' (the neighbours in memory are notes of ALL tracks, muted/hidden too) -> big time moves
+  need reordering in the MPC: planned as MIDI Screen v13 (add / remove / move commands).
+- 2026-12-15 00:19: **pad move on HW ✔** (drag a note up/down to another pad row: plays the other pad).

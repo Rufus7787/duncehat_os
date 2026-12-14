@@ -11,6 +11,8 @@ on and drags in the velocity lane with a simulated mouse. Then it checks the vir
        the app reads the sequence again and the screen shows what the MPC really has
     4. one lane drag over several notes        5. lane scope: a picked pad row = only that row's notes
     6-8. length: drag a note's right edge (snaps; Shift = free; refused with LIVE EDIT off)
+    9-12. move: click = no write; one pad row down = only the note byte; small nudge = only the tick bytes;
+          dragged far = stops at the next event, memory stays sorted
 """
 import os
 import sys
@@ -75,8 +77,10 @@ wait(lambda: made and L.connected, what="link up")
 mpc = made[0]
 wait(lambda: live.seq is not None, 15, "sequence read")
 settle(0.3)
-print(f"read: {len(live.seq['notes'])} notes, first note at event {live.seq['notes'][0]['idx']} (event 0 = SysEx)")
-assert live.seq["notes"][0]["idx"] == 1
+idxs = [n["idx"] for n in live.seq["notes"]]
+gap = next(i for i in range(len(idxs)) if idxs[i] != i)
+print(f"read: {len(idxs)} notes; event {gap} is the SysEx (skipped), the notes after it count it along")
+assert idxs == [i for i in range(len(idxs) + 1) if i != gap]
 
 
 def blk():
@@ -240,6 +244,79 @@ QTest.keyPress(grid, Qt.Key_Shift)
 QTest.mouseRelease(grid, Qt.LeftButton, Qt.ShiftModifier, QPoint(p0.x() + 13, p0.y()))
 wait(lambda: not grid.busy and live.note_event(t4.ev)["len"] == old + 13, 10, "shift mid-drag write")
 print(f"ok  Shift during the drag: snap +24 -> Shift free +13 -> written {old} -> {old + 13}; selection kept")
+
+# ---- 9. move: a plain click on a note's middle writes nothing
+def mid(note):
+    r = grid.note_rect(note)
+    return QPoint(int(r.left() + min(6, r.width() / 3)), int(r.center().y()))
+
+
+def drag_note(note, dx, dy, mods=Qt.NoModifier):
+    p0 = mid(note)
+    p1 = QPoint(p0.x() + dx, p0.y() + dy)
+    QTest.mousePress(grid, Qt.LeftButton, Qt.NoModifier, p0)   # press plain (Shift+press = add to selection),
+                                                                 # then hold `mods` (Shift = free) while dragging
+    if dx:
+        QTest.mouseMove(grid, QPoint(p0.x() + (5 if dx > 0 else -5), p0.y()))     # start: sideways
+    else:
+        QTest.mouseMove(grid, QPoint(p0.x(), p0.y() + (5 if dy > 0 else -5)))     # start: straight up/down
+    ev = QMouseEvent(QEvent.MouseMove, QPointF(p1), QPointF(grid.mapToGlobal(p1)), Qt.NoButton, Qt.LeftButton, mods)
+    QApplication.sendEvent(grid, ev)
+    QTest.mouseRelease(grid, Qt.LeftButton, mods, p1)
+
+
+def changed_offsets(before, after, note):
+    base = S.EV_OFF + S.EV_SIZE * note.ev
+    return sorted(i - base for i in range(len(after)) if after[i] != before[i])
+
+
+grid.sel = set()
+hat = sorted((n for n in grid.pat.notes.values() if n.track == 2), key=lambda n: n.tick)[3]   # a hat in bar 1
+before = blk()
+QTest.mouseClick(grid, Qt.LeftButton, Qt.NoModifier, mid(hat))
+settle(0.3)
+assert blk() == before
+print("ok  click on a note (no drag): selects, writes nothing")
+
+# ---- 10. move to another pad (one row down): only the note-number byte changes
+old_pad, old_tick = hat.pad, hat.tick
+before = blk()
+drag_note(hat, 0, grid.row_h)
+wait(lambda: not grid.busy and logs[-1].startswith("Move"), 10, "pad move")
+diff = changed_offsets(before, blk(), hat)
+assert hat.pad == old_pad + 1 and hat.tick == old_tick, (hat.pad, hat.tick)
+assert diff == [S.EV_FIELDS["note"][0]], diff
+assert blk()[S.EV_OFF + S.EV_SIZE * hat.ev + 6] == L.note_map[hat.pad]
+print(f"ok  move to the next pad row: only the note byte changed (note {L.note_map[hat.pad]}); {logs[-1]!r}")
+
+# ---- 11. small nudge in time, free (Shift): only the tick bytes change
+lo, hi = live.move_bounds({hat.ev})[hat.ev]
+assert lo < hat.tick < hi, (lo, hat.tick, hi)
+want = min(hi, hat.tick + 2)
+before = blk()
+old = hat.tick
+drag_note(hat, want - old, 0, Qt.ShiftModifier)
+wait(lambda: not grid.busy and live.note_event(hat.ev)["tick"] == want, 10, "time nudge")
+diff = changed_offsets(before, blk(), hat)
+assert set(diff) <= {0, 1, 2, 3} and diff, diff
+print(f"ok  nudge in time with Shift: tick {old} -> {want} (bounds {lo}..{hi}), only the tick bytes changed")
+
+# ---- 12. dragged far: stops at the next event (order in memory kept), label says so
+before = blk()
+hi = live.move_bounds({hat.ev})[hat.ev][1]
+p0 = mid(hat)
+QTest.mousePress(grid, Qt.LeftButton, Qt.NoModifier, p0)
+QTest.mouseMove(grid, QPoint(p0.x() + 5, p0.y()))
+far = QPoint(p0.x() + 300, p0.y())
+QApplication.sendEvent(grid, QMouseEvent(QEvent.MouseMove, QPointF(far), QPointF(grid.mapToGlobal(far)), Qt.NoButton,
+                                         Qt.LeftButton, Qt.ShiftModifier))
+assert grid.drag["blocked"] and "can't pass" in grid._move_text() and hat.tick == hi, (hat.tick, hi)
+grid.grab().save("/tmp/move_blocked.png")
+QTest.mouseRelease(grid, Qt.LeftButton, Qt.ShiftModifier, far)
+wait(lambda: not grid.busy and live.note_event(hat.ev)["tick"] == hi, 10, "blocked move")
+ticks = S.event_ticks(blk()[S.EV_OFF:])
+assert ticks == sorted(ticks), "events out of order!"
+print(f"ok  dragged far: stopped at the next event's tick {hi}, memory still sorted")
 
 # ---- 8. LIVE EDIT off: the edge does nothing
 page._set_live(False)

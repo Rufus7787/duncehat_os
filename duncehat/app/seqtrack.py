@@ -348,6 +348,26 @@ class LiveSeq(QObject):
             self.seq["_by_idx"] = {n["idx"]: n for n in self.seq["notes"]}
         return self.seq["_by_idx"].get(idx)
 
+    def move_bounds(self, evs):
+        """For moving the events `evs` (event numbers) in time WITHOUT changing their order in memory: per event the
+        tick range (lo, hi) it may take = the ticks of the nearest events before and after it that don't move along
+        (every event counts: notes of all tracks, SysEx, other types). Equal ticks are fine (order kept)."""
+        ticks = self.seq["ticks"]
+        end = self.length - 1
+        out = {}
+        for e in evs:
+            j = e - 1
+            while j >= 0 and j in evs:
+                j -= 1
+            lo = ticks[j] if j >= 0 else 0
+            j = e + 1
+            while j < len(ticks) and j in evs:
+                j += 1
+            hi = min(ticks[j], end) if j < len(ticks) else end
+            t = ticks[e]
+            out[e] = (min(lo, t), max(hi, t))           # never a range that pushes the note itself (unsorted data)
+        return out
+
     def write_notes(self, edits, label, done=None):
         """edits = [(event number, {"vel": 90}), ...]. done(ok, failed) at the end (lists of event numbers).
         Returns False (and writes nothing) if it can't start now."""
@@ -454,6 +474,8 @@ class LiveSeq(QObject):
             n = self.note_event(idx)
             for f, v in ch.items():                         # the app's copy of the event follows
                 n[f] = v                                    # (field names = the note dict's keys)
+            if "tick" in ch:
+                self.seq["ticks"][idx] = ch["tick"]         # event tick list (move bounds, playhead)
             ew["ok"].append(idx)
         else:
             ew["failed"].append(idx)
@@ -482,6 +504,8 @@ class LiveGrid(GridView):
     LIVE EDIT on:
         velocity lane     drag bars up/down -> on release `edited` ("vel", [(note, old velocity)])
         note right edge   drag = length (snaps; Shift = free) -> on release `edited` ("len", [(note, old length)])
+        note middle       drag up/down = other pad, left/right = time (snaps; Shift = free), but never past the
+                          events next to it in the MPC's memory -> `edited` ("move", [(note, (old tick, old pad))])
     The page writes them into the MPC (LiveSeq.write_notes) and puts back what the MPC didn't take.
 
     Velocity lane scope (it got crowded with every note of every track on one strip): the lane's own bars are the
@@ -494,6 +518,7 @@ class LiveGrid(GridView):
     busy = False                     # set by the page while a write job runs
     active_pad = None                # velocity lane scope: pad row (None = all pads)
     vel_hint_base = ""               # second line of the lane's label (set by the page: LIVE or read-only)
+    bounds_for = None                # set by the page: {event numbers} -> {event: (lo tick, hi tick)} (LiveSeq)
 
     # ---- velocity lane scope
     def lane_scope(self, n):
@@ -515,16 +540,17 @@ class LiveGrid(GridView):
     def paintEvent(self, e):
         self.vel_hint = f"{self.scope_text()}\n{self.vel_hint_base}"
         super().paintEvent(e)
-        if self.drag and self.drag.get("mode") == "len":     # length drag: a label at the note's end
-            a = self.drag["anchor"]
+        d = self.drag
+        if d and (d.get("mode") == "len" or (d.get("mode") == "move" and d.get("started"))):   # a label at the note
+            a = d["anchor"]
             r = self.note_rect(a)
-            text = f"{a.length} ticks · {self._len_mode()}"
+            text = f"{a.length} ticks · {self._len_mode()}" if d["mode"] == "len" else self._move_text()
             p = QPainter(self)
             p.setFont(ui_font(10, True))
             w = p.fontMetrics().horizontalAdvance(text) + 14
             box = QRectF(min(r.right() + 6, self.width() - w - 4), r.top() - 24, w, 20)
             p.setPen(Qt.NoPen)
-            p.setBrush(QColor(C["danger"] if self.drag.get("free") else C["chrome"]))
+            p.setBrush(QColor(C["danger"] if d.get("free") or d.get("blocked") else C["chrome"]))
             p.drawRoundedRect(box, 4, 4)
             p.setPen(QColor(C["text"]))
             p.drawText(box, Qt.AlignCenter, text)
@@ -586,6 +612,45 @@ class LiveGrid(GridView):
             return "free"
         return f"snap {self.snap_name()} · Shift = free" if self.snap > 1 else "free"
 
+    # ---- moving notes (pad / time)
+    def _move_drag(self, pos, free):
+        d = self.drag
+        d["free"], d["last"] = free, pos
+        if not d["started"]:
+            if abs(pos.x() - d["p0"].x()) < 4 and abs(pos.y() - d["p0"].y()) < 4:
+                return                                  # a click, not a drag (yet)
+            if not self._can_edit("Move"):
+                self.drag = None
+                return
+            d["started"] = True
+            d["bounds"] = self.bounds_for({n.ev for n, _, _ in d["orig"]}) if self.bounds_for else {}
+        a_tick = next(t for n, t, _ in d["orig"] if n is d["anchor"])
+        raw = (pos.x() - d["p0"].x()) / self.ppt
+        d["sideways"] = d.get("sideways") or abs(pos.x() - d["p0"].x()) >= 4
+        if not d["sideways"]:
+            dt = 0                                       # straight up/down: keep the time (no snapping onto the grid)
+        else:
+            dt = int(round(raw)) if free or self.snap <= 1 else self.snap_tick(a_tick + raw) - a_tick
+        lo = max((d["bounds"].get(n.ev, (0, 0))[0] - t for n, t, _ in d["orig"]), default=0)
+        hi = min((d["bounds"].get(n.ev, (0, 0))[1] - t for n, t, _ in d["orig"]), default=0)
+        d["blocked"] = not lo <= dt <= hi
+        dt = max(lo, min(hi, dt))
+        dp = self.pad_of(pos.y()) - self.pad_of(d["p0"].y())
+        dp = max(-min(p for _, _, p in d["orig"]), min(47 - max(p for _, _, p in d["orig"]), dp))
+        for n, t, p in d["orig"]:
+            n.tick, n.pad = t + dt, p + dp
+        if dp != d.get("last_dp"):                       # another pad row: hear it (like the DAW grid)
+            d["last_dp"] = dp
+            if dp and not self.link.recording:
+                pad = d["anchor"].pad
+                self.link.play_pad_note(pad, 90, True)
+                QTimer.singleShot(90, lambda pd=pad: self.link.play_pad_note(pd, 0, False))
+
+    def _move_text(self):
+        d, a = self.drag, self.drag["anchor"]
+        t = f"{self.fmt(a.tick)} · pad {pad_label(a.pad)} · {'free' if d.get('free') else 'snap ' + self.snap_name()}"
+        return t + (" · can't pass the next note" if d.get("blocked") else "")
+
     # ---- mouse
     def mousePressEvent(self, e):
         self.setFocus()
@@ -621,6 +686,12 @@ class LiveGrid(GridView):
             self.drag = {"mode": "len", "p0": pos, "anchor": n, "orig": [(m, m.length) for m in notes],
                          "free": bool(e.modifiers() & Qt.ShiftModifier)}
             self.message.emit(f"length {n.length} ticks · {self._len_mode()}")
+        elif (n and not on_edge and e.button() == Qt.LeftButton and n.ev is not None and self.link.allow_writes
+              and not e.modifiers() & Qt.ShiftModifier):
+            ids = self.sel if n.id in self.sel else {n.id}
+            notes = [m for m in self.pat.notes.values() if m.id in ids and m.ev is not None]
+            self.drag = {"mode": "move", "p0": pos, "anchor": n, "started": False,
+                         "orig": [(m, m.tick, m.pad) for m in notes]}
         self.update()
 
     def mouseReleaseEvent(self, e):
@@ -638,6 +709,10 @@ class LiveGrid(GridView):
             edits = [(n, old) for n, old in d["orig"] if n.length != old]
             if edits:
                 self.edited.emit("len", edits)
+        elif d and d.get("mode") == "move" and d["started"]:
+            edits = [(n, (t, p)) for n, t, p in d["orig"] if (n.tick, n.pad) != (t, p)]
+            if edits:
+                self.edited.emit("move", edits)
         self.update()
 
     def mouseMoveEvent(self, e):
@@ -647,6 +722,9 @@ class LiveGrid(GridView):
             self.update()
         elif m == "len":
             self._len_drag(e.position(), bool(e.modifiers() & Qt.ShiftModifier))
+            self.update()
+        elif m == "move":
+            self._move_drag(e.position(), bool(e.modifiers() & Qt.ShiftModifier))
             self.update()
         elif not self.drag:
             super().mouseMoveEvent(e)                # hover highlight
@@ -660,9 +738,10 @@ class LiveGrid(GridView):
         pass
 
     def _shift_changed(self, e):
-        if self.drag and self.drag.get("mode") == "len" and e.key() == Qt.Key_Shift:
-            d = self.drag                                   # same mouse spot, other mode
-            self._len_drag(d.get("last", d["p0"]), e.type() == QEvent.KeyPress)
+        d = self.drag
+        if d and e.key() == Qt.Key_Shift and (d.get("mode") == "len" or (d.get("mode") == "move" and d["started"])):
+            free = e.type() == QEvent.KeyPress              # same mouse spot, other mode
+            (self._len_drag if d["mode"] == "len" else self._move_drag)(d.get("last", d["p0"]), free)
             self.update()
             return True
         return False
@@ -888,6 +967,7 @@ class SeqTrackPage(QWidget):
         self.grid.picked.connect(self._pick_note)
         self.grid.pad_picked.connect(self.pads.select_pad)
         self.grid.edited.connect(self._write_notes)
+        self.grid.bounds_for = lambda evs: self.live.move_bounds(evs)
         self.grid.refused.connect(self.message)
         P = self.pads.live
         P.logged.connect(self.logged)
@@ -1094,36 +1174,61 @@ class SeqTrackPage(QWidget):
         self.grid.update()
 
     # ---- note edits -> the MPC
-    # field -> (Note attribute, name for messages)
-    FIELDS = {"vel": ("vel", "Velocity"), "len": ("length", "Length")}
+    NAMES = {"vel": "Velocity", "len": "Length", "move": "Move"}
 
-    def _write_notes(self, field, edits):
-        """edits = [(Note, old value)] from the grid (velocity lane or note edge), already shown; write them into the
-        MPC, and put back the ones the MPC didn't take."""
-        attr, name = self.FIELDS[field]
+    def _changes(self, kind, n, old):
+        """What to write for one edited note: {event field: new value}."""
+        if kind == "vel":
+            return {"vel": n.vel}
+        if kind == "len":
+            return {"len": n.length}
+        ch = {}                                           # move: time and/or pad (= the pad's note number)
+        if n.tick != old[0]:
+            ch["tick"] = n.tick
+        if n.pad != old[1]:
+            ch["note"] = self.link.note_map[n.pad]
+        return ch
+
+    @staticmethod
+    def _restore(kind, n, old):
+        if kind == "vel":
+            n.vel = old
+        elif kind == "len":
+            n.length = old
+        else:
+            n.tick, n.pad = old
+
+    def _write_notes(self, kind, edits):
+        """edits = [(Note, old value)] from the grid (velocity lane, note edge, note move), already shown; write them
+        into the MPC, and put back the ones the MPC didn't take. old = (tick, pad) for a move."""
+        name = self.NAMES[kind]
         g = self.grid
         if len(edits) == 1:
             n, old = edits[0]
-            label = f"{name} {old} → {getattr(n, attr)} · Track {n.track:02d} pad {pad_label(n.pad)} at {g.fmt(n.tick)}"
+            where = f"Track {n.track:02d} pad {pad_label(n.pad)} at {g.fmt(n.tick)}"
+            if kind == "move":
+                label = f"Move · Track {n.track:02d} pad {pad_label(old[1])} {g.fmt(old[0])} → pad {pad_label(n.pad)} {g.fmt(n.tick)}"
+            else:
+                label = f"{name} {old} → {n.vel if kind == 'vel' else n.length} · {where}"
         else:
-            label = f"{name} of {len(edits)} notes on the MPC"
+            label = f"{name} of {len(edits)} notes on the MPC" if kind != "move" else f"Move {len(edits)} notes on the MPC"
         back = {n.ev: (n, old) for n, old in edits}
-        started = self.live.write_notes([(n.ev, {field: getattr(n, attr)}) for n, _ in edits], label,
-                                        done=lambda ok, failed: self._write_done(attr, name, back, ok, failed))
+        started = self.live.write_notes([(n.ev, self._changes(kind, n, old)) for n, old in edits], label,
+                                        done=lambda ok, failed: self._write_done(kind, back, ok, failed))
         if not started:
-            self._write_done(attr, name, back, [], list(back))
+            self._write_done(kind, back, [], list(back))
             return
         g.busy = True
         self.message.emit(f"Writing {name.lower()} of {len(edits)} note{'s' * (len(edits) > 1)} to the MPC…")
 
-    def _write_done(self, attr, name, back, ok, failed):
+    def _write_done(self, kind, back, ok, failed):
         g = self.grid
         g.busy = False
         for idx in failed:
             n, old = back[idx]
-            setattr(n, attr, old)                         # the MPC didn't take it: show what the MPC has
+            self._restore(kind, n, old)                   # the MPC didn't take it: show what the MPC has
         if ok and not failed:
-            self.message.emit(f"{name} written to the MPC ({len(ok)} note{'s' * (len(ok) > 1)})")
+            self.message.emit(f"{self.NAMES[kind]} written to the MPC ({len(ok)} note{'s' * (len(ok) > 1)})")
         sel = [n for n, _ in back.values() if n.id in g.sel]
         if sel:
             self._pick_note(sel[0])                       # the info line shows the new value

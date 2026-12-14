@@ -237,8 +237,11 @@ def demo_block(note_for_pad):
         ev.append((k * 32, 3, perc, 127, 24, 136 + 10 * k))
     ev.append((288, 4, note_for_pad[10], 100, 300, 0))
     ev.sort(key=lambda e: e[0])
-    body = b"".join(struct.pack(EVENT_FMT, t, tr, TYPE_NOTE, n, v, ln, 0, lv, bytes(4)) for t, tr, n, v, ln, lv in ev)
-    body = struct.pack("<IBB10s", 100, 20, 0xF0, bytes([0xF0, 0x7D, 0x12, 0x01]) + bytes(6)) + body   # junk SysEx
+    raw = [struct.pack(EVENT_FMT, t, tr, TYPE_NOTE, n, v, ln, 0, lv, bytes(4)) for t, tr, n, v, ln, lv in ev]
+    # junk SysEx at tick 100, in its place by time like on the real MPC (events are always sorted by tick)
+    at = next(i for i, e in enumerate(ev) if e[0] > 100)
+    raw.insert(at, struct.pack("<IBB10s", 100, 20, 0xF0, bytes([0xF0, 0x7D, 0x12, 0x01]) + bytes(6)))
+    body = b"".join(raw)
     body += struct.pack("<I12x", END)
     hdr = bytearray(EV_OFF)
     hdr[NAME_OFF:NAME_OFF + 16] = b"DemoSeq01".ljust(16, b"\0")
