@@ -227,3 +227,12 @@ Advanced mode is parked behind `--daw`. Start normally first (read-only):
   127 (recorded with FULL LEVEL). PADS 'Velocity -> level' = how much a pad reacts to velocity (0 = always full).
 - 2026-12-13 18:01: **multi-note velocity drags on HW ✔** (Sequence33, ~20 drags of 2-7 notes in a row, all written);
   the MPC kept the velocities after closing the app (= really in the MPC's memory).
+- 2026-12-13 ~18:30: **live grid editing step 2: length** + **velocity lane scope**. LIVE EDIT on: drag a note's right
+  edge (cursor <->) = length (snaps; Shift = free; not past the sequence end; selected notes together), written as the
+  2 length bytes (+8) with the same guarded job. Velocity lane: its own bars = clicked pad row (note or pad name) and
+  focused track; the rest = faint hairlines, not editable; click empty / Esc = all again. Virtual MPC:
+  test_live_edit.py 8/8 OK. **HW test to do.**
+- 2026-12-14 23:50: **length on HW ✔** (Rufus: length changing clearly works). Shift = free 'didn't seem to work': at 8
+  bars on screen 1 px ~ 3.5 ticks, so snap (24-tick steps) and free look the same, and Shift-press on a selected note
+  toggled the selection. Now: label at the note while dragging ('404 ticks · free' red / 'snap 1/16 · Shift = free'),
+  Shift can be pressed/released mid-drag, Shift on an edge doesn't change the selection. test_live_edit.py 9/9 OK.

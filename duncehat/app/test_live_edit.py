@@ -9,6 +9,8 @@ on and drags in the velocity lane with a simulated mouse. Then it checks the vir
     2. LIVE EDIT off  -> the drag is refused, nothing written
     3. a note changed behind the app's back (like a step edit on the MPC) -> the write stops, nothing written,
        the app reads the sequence again and the screen shows what the MPC really has
+    4. one lane drag over several notes        5. lane scope: a picked pad row = only that row's notes
+    6-8. length: drag a note's right edge (snaps; Shift = free; refused with LIVE EDIT off)
 """
 import os
 import sys
@@ -17,7 +19,8 @@ import time
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
-from PySide6.QtCore import Qt, QPoint
+from PySide6.QtCore import Qt, QPoint, QPointF, QEvent
+from PySide6.QtGui import QMouseEvent
 from PySide6.QtTest import QTest
 from PySide6.QtWidgets import QApplication
 
@@ -158,6 +161,94 @@ at0 = sorted(n.ev for n in grid.pat.notes.values() if n.tick == 0)
 assert changed_events == at0, (changed_events, at0)
 assert all(after[S.EV_OFF + S.EV_SIZE * e + 7] == kick.vel for e in at0)
 print(f"ok  one drag over tick 0: events {at0} written (only their velocity bytes); history: {logs[-1]!r}")
+
+# ---- 5. velocity lane scope: a pad row picked -> only that row's notes, even where other notes share the tick
+grid.sel = set()
+grid.set_active_pad(kick.pad)
+assert "pad" in grid.scope_text()
+before = blk()
+drag_vel(kick, 50)
+wait(lambda: not grid.busy, 10, "scoped write")
+settle(0.3)
+after = blk()
+changed_events = sorted({(i - S.EV_OFF) // S.EV_SIZE for i in range(len(after)) if after[i] != before[i]})
+assert changed_events == [kick.ev], (changed_events, kick.ev)
+print(f"ok  lane scope (pad {kick.pad}): only event {kick.ev} written, the other notes at tick 0 untouched")
+grid.set_active_pad(None)
+
+
+def press_edge(note, dx, mods=Qt.NoModifier):
+    r = grid.note_rect(note)
+    p0 = QPoint(int(r.right() - 2), int(r.center().y()))
+    p1 = QPoint(p0.x() + dx, p0.y())
+    QTest.mousePress(grid, Qt.LeftButton, mods, p0)
+    QTest.mouseMove(grid, p1)
+    ev = QMouseEvent(QEvent.MouseMove, QPointF(p1), QPointF(grid.mapToGlobal(p1)), Qt.NoButton, Qt.LeftButton, mods)
+    QApplication.sendEvent(grid, ev)                 # QTest.mouseMove carries no modifiers: send one that does
+    QTest.mouseRelease(grid, Qt.LeftButton, mods, p1)
+
+
+def len_bytes_changed(before, after, note):
+    o = S.EV_OFF + S.EV_SIZE * note.ev + S.EV_FIELDS["len"][0]
+    diff = [i for i in range(len(after)) if after[i] != before[i]]
+    return diff, o, int.from_bytes(after[o:o + 2], "little")
+
+
+# ---- 6. length: drag the right edge (snaps to 1/16 = 24 ticks)
+t4 = next(n for n in grid.pat.notes.values() if n.track == 4)
+grid.sel = set()
+grid.ppt, grid.scroll_x = 1.0, 0                     # the re-read in test 3 refitted the zoom: 1 px = 1 tick again
+grid.update()
+settle(0.1)
+old = t4.length
+before = blk()
+press_edge(t4, 100)                                   # ppt 1.0: +100 ticks -> snapped to +96
+wait(lambda: not grid.busy and logs and logs[-1].startswith("Length"), 10, "length write")
+diff, o, val = len_bytes_changed(before, blk(), t4)
+assert val == old + 96 == t4.length, (val, old, t4.length)
+assert set(diff) <= {o, o + 1} and diff, (diff, o)
+print(f"ok  length: right edge +100 px -> {old} -> {val} (snapped +96), only the 2 length bytes changed; {logs[-1]!r}")
+
+# ---- 7. Shift = free (no snap)
+old = t4.length
+before = blk()
+press_edge(t4, -10, Qt.ShiftModifier)
+wait(lambda: not grid.busy and t4.length == old - 10 and live.note_event(t4.ev)["len"] == old - 10, 10, "free length")
+diff, o, val = len_bytes_changed(before, blk(), t4)
+assert val == old - 10 and set(diff) <= {o, o + 1}, (val, diff)
+print(f"ok  length with Shift: {old} -> {val} (free, -10)")
+
+# ---- 7b. Shift pressed DURING the drag (mouse not moving): label says free, length follows without snapping
+grid.sel = {t4.id}                                    # selected + Shift on the edge must NOT deselect it
+r = grid.note_rect(t4)
+p0 = QPoint(int(r.right() - 2), int(r.center().y()))
+QTest.mousePress(grid, Qt.LeftButton, Qt.ShiftModifier, p0)
+assert t4.id in grid.sel and grid.drag and grid.drag["free"], (grid.sel, grid.drag)
+assert grid._len_mode() == "free"
+QTest.mouseRelease(grid, Qt.LeftButton, Qt.ShiftModifier, p0)
+old = t4.length
+QTest.mousePress(grid, Qt.LeftButton, Qt.NoModifier, p0)
+assert grid._len_mode().startswith("snap 1/16")
+QTest.mouseMove(grid, QPoint(p0.x() + 13, p0.y()))
+assert t4.length == old + 24, (t4.length, old)          # snapped: +13 px -> +24
+QTest.keyPress(grid, Qt.Key_Shift)                      # now hold Shift without moving
+img = grid.grab(); img.save("/tmp/len_free.png")
+assert grid._len_mode() == "free" and t4.length == old + 13, (grid._len_mode(), t4.length, old)
+QTest.keyRelease(grid, Qt.Key_Shift)
+assert t4.length == old + 24
+QTest.keyPress(grid, Qt.Key_Shift)
+QTest.mouseRelease(grid, Qt.LeftButton, Qt.ShiftModifier, QPoint(p0.x() + 13, p0.y()))
+wait(lambda: not grid.busy and live.note_event(t4.ev)["len"] == old + 13, 10, "shift mid-drag write")
+print(f"ok  Shift during the drag: snap +24 -> Shift free +13 -> written {old} -> {old + 13}; selection kept")
+
+# ---- 8. LIVE EDIT off: the edge does nothing
+page._set_live(False)
+before = blk()
+old = t4.length
+press_edge(t4, 60)
+settle(0.5)
+assert blk() == before and t4.length == old
+print("ok  length with LIVE EDIT off: nothing changes")
 
 L.stop()
 print("ALL OK")

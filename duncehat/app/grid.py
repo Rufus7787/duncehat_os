@@ -196,6 +196,10 @@ class GridView(QWidget):
         notes = self.pat.sorted()
         return [n for n in notes if not self.pat.is_muted(n)] if self.hide_muted else notes
 
+    def lane_scope(self, n):
+        """Is note n one of the velocity lane's own bars? Here: all of them. (SEQ + TRACK narrows it down.)"""
+        return True
+
     def note_at(self, pos):
         for n in reversed(self.visible_notes()):
             if self.note_rect(n).contains(pos):
@@ -430,7 +434,16 @@ class GridView(QWidget):
             x = self.x_of(t)
             p.setPen(QPen(QColor("#2a2a30"), 1))
             p.drawLine(QPointF(x, v.top()), QPointF(x, v.bottom()))
-        for n in self.visible_notes():
+        notes = self.visible_notes()
+        ghosts = [n for n in notes if not self.lane_scope(n)]
+        for n in ghosts:                       # out of scope (SEQ + TRACK): a faint hairline, just for orientation
+            x = self.x_of(n.tick)
+            if HEADER_W - 4 <= x <= self.width():
+                col = QColor(BANK_COLS[n.pad // 12])
+                col.setAlpha(24)
+                p.setPen(QPen(col, 1))
+                p.drawLine(QPointF(x + 1.5, v.bottom() - 3), QPointF(x + 1.5, v.bottom() - 3 - (v.height() - 10) * n.vel / 127))
+        for n in (n for n in notes if self.lane_scope(n)):
             x = self.x_of(n.tick)
             if x < HEADER_W - 4 or x > self.width():
                 continue
@@ -438,7 +451,7 @@ class GridView(QWidget):
             sel = n.id in self.sel
             col = QColor(BANK_COLS[n.pad // 12])
             if (self.sel and not sel) or (self.focus_track is not None and n.track != self.focus_track):
-                col.setAlpha(45)
+                col.setAlpha(95)
             elif self.pat.is_muted(n):
                 col.setAlpha(110)
             p.setPen(QPen(col, 2.4))
