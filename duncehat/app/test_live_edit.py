@@ -110,6 +110,10 @@ def ev_bytes(b, idx):
     return b[o:o + S.EV_SIZE]
 
 
+# The page starts focused on the MPC's current track (track 1 here): un-focus so the lane shows every track.
+assert grid.focus_track == mpc.track == 1, grid.focus_track
+page._focus(None)
+
 # pick the long note on track 4: alone at its tick (no other note within the lane's tolerance)
 grid.ppt = 1.0
 grid.scroll_x = 0
@@ -511,6 +515,104 @@ press_edge(t4, 60)
 settle(0.5)
 assert blk() == before and t4.length == old
 print("ok  length with LIVE EDIT off: nothing changes")
+
+# ---- 24. track changed on the MPC: the app badges and focuses it; a track without notes only gets a message
+listed = sorted(page.rows)
+target = next(t for t in listed if t != L.mpc_track)
+mpc.track = target                                    # like turning the DATA wheel on the MAIN screen's track field
+wait(lambda: L.mpc_track == target and grid.focus_track == target, 5, "app follows the MPC's track")
+assert page.rows[target].num_lbl.toolTip() and not any(page.rows[t].num_lbl.toolTip() for t in listed if t != target)
+empty = next(t for t in range(1, 49) if t not in page.rows)
+msgs.clear()
+mpc.track = empty
+wait(lambda: L.mpc_track == empty, 5, "empty track read")
+settle(0.1)
+assert any(f"track {empty:02d}" in m for m in msgs), msgs
+assert not any(r.num_lbl.toolTip() for r in page.rows.values())
+mpc.track = 0                                         # not a real track number: ignored
+settle(1.2)
+assert L.mpc_track == empty
+print(f"ok  MPC track change: list follows (track {target:02d} badged + focused), "
+      f"track {empty:02d} without notes = message, 0 ignored")
+
+# ---- 25. click a track in the app -> the MPC selects it ([TRACK] + DATA wheel, checked step by step)
+def click_row(num):
+    i = next(i for i in range(page.tracks.count()) if page.tracks.item(i).data(Qt.UserRole) == num)
+    if page.tracks.currentRow() == i:                 # already highlighted: a click still selects on the MPC
+        page.tracks.itemClicked.emit(page.tracks.item(i))
+    else:
+        page.tracks.setCurrentRow(i)                  # same signal as a mouse click on another row
+
+
+page.tracks.setCurrentRow(-1)
+mpc.page, mpc.trk_field = "MAIN", 0
+mpc.track = listed[0]
+wait(lambda: L.mpc_track == listed[0] and not page.sel.busy, 5, "start track")
+goal = listed[-1]
+msgs.clear()
+click_row(goal)
+wait(lambda: not page.sel.busy and any("selected" in m for m in msgs), 8, "select on the MPC")
+assert mpc.page == "TRACK" and mpc.track == goal and L.mpc_track == goal, (mpc.page, mpc.track, L.mpc_track)
+assert page.rows[goal].num_lbl.toolTip() and grid.focus_track == goal
+print(f"ok  click track {goal:02d}: MPC pressed [TRACK], wheel {listed[0]:02d} -> {goal:02d}, read back, badge moved")
+
+# cursor on the Pgm field: the wheel must not be touched at all
+mpc.trk_field = 1
+msgs.clear()
+click_row(listed[0])
+wait(lambda: not page.sel.busy and any("not touched" in m for m in msgs), 8, "refused: cursor elsewhere")
+assert mpc.track == goal and mpc.trk_pgm == 0, (mpc.track, mpc.trk_pgm)
+mpc.trk_field = 0
+print("ok  cursor not on the track number after [TRACK]: wheel not touched, program field unchanged")
+
+# the LCD *looks* right but the wheel moves another field: one step, nothing on the track -> one step back, stop
+mpc.trk_field = 1
+real_text = mpc.text
+mpc.text = lambda: (real_text()[0], 19)               # cursor drawn on the track (A1), but really elsewhere
+msgs.clear()
+click_row(listed[0])
+wait(lambda: not page.sel.busy and any("stepped back" in m for m in msgs), 8, "probe guard")
+settle(0.3)
+assert mpc.track == goal and mpc.trk_pgm == 0, (mpc.track, mpc.trk_pgm)
+mpc.text = real_text
+mpc.trk_field = 0
+print("ok  one test step didn't move the track: stepped back (program field +1 -1 = unchanged), stopped")
+
+# recording: refused before anything is sent
+L.rec = True
+msgs.clear()
+click_row(listed[1])
+settle(0.5)
+assert mpc.track == goal and any("recording" in m for m in msgs), msgs
+L.rec = False
+print("ok  while recording: refused, nothing sent")
+
+# two quick clicks: ends on the second one
+msgs.clear()
+click_row(listed[1])
+click_row(listed[2])
+wait(lambda: not page.sel.busy and mpc.track == listed[2], 8, "re-aimed")
+print(f"ok  two quick clicks ({listed[1]:02d}, {listed[2]:02d}): MPC ends on {listed[2]:02d}")
+
+# big jump with the number blanked on the LCD: single clicks in batches, ends exactly there (OS: max 3 per message)
+mpc.trk_blink = True
+msgs.clear()
+page.select_on_mpc(40)                                # a track with no notes is fine to select too
+wait(lambda: not page.sel.busy, 15, "big jump")
+assert mpc.track == 40 and L.mpc_track == 40, (mpc.track, msgs)
+page.select_on_mpc(listed[2])
+wait(lambda: not page.sel.busy, 15, "jump back")
+assert mpc.track == listed[2], (mpc.track, msgs)
+mpc.trk_blink = False
+print(f"ok  jump {listed[2]:02d} -> 40 -> {listed[2]:02d} with the LCD showing 'Tr:D--': exact, single clicks")
+
+# checkbox off: clicking only highlights
+page.sel_cb.setChecked(False)
+click_row(listed[0])
+settle(0.8)
+assert mpc.track == listed[2] and grid.focus_track == listed[0]
+page.sel_cb.setChecked(True)
+print("ok  'click = select on MPC' off: highlight only, MPC untouched")
 
 L.stop()
 print("ALL OK")

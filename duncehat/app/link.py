@@ -205,7 +205,7 @@ class LinkWorker(QThread):
         r.rid = self.rid
         if r.kind == "event":
             body = P.encode_event(r.rid, *r.args)
-        elif r.kind == "wheel":
+        elif r.kind in ("wheel", "wheelstep"):
             body = P.encode_event(r.rid, P.EV_WHEEL, 0, r.args[0])
         elif r.kind == "peek":
             body = P.encode_peek(r.rid, *r.args)
@@ -276,6 +276,7 @@ class Link(QObject):
         # what we know about the MPC
         self.bank = 0
         self.program = None
+        self.mpc_track = None            # the MPC's current track 1..48 (read with the LEDs), None = not read yet
         self.pad_names = [""] * 48
         self.note_map = list(P.DEFAULT_NOTES)
         self.note_map_real = False
@@ -457,6 +458,19 @@ class Link(QObject):
                 return                         # MPC is recording: see `recording`
             self._resync = False
         self._req("peek", (P.INPUT_OBJ + P.IN_LED_MASK, 13), "leds", tries=1, timeout=0.3)
+        # Same moment: which track the MPC is on (2 bytes, cheap). Not during the one-off LED check while recording:
+        # every SysEx we send then can end up in the recording.
+        if not self._quiet:
+            self._req("peek", (P.CUR_TRACK, 2), "track", tries=1, timeout=0.3)
+
+    def _on_track(self, b):
+        """Reply to the track read: a u16, low byte first. Anything outside 1..48 = not a real reading."""
+        if len(b) < 2:
+            return
+        t = b[0] | b[1] << 8                    # two bytes -> one number (little-endian, like the SH3 CPU)
+        if 1 <= t <= 48 and t != self.mpc_track:
+            self.mpc_track = t
+            self.state_changed.emit()
 
     def _on_leds(self, b):
         leds = P.led_bits(b)
@@ -507,6 +521,13 @@ class Link(QObject):
     def wheel(self, delta):
         if delta:
             self._req("wheel", (int(delta),))
+
+    def wheel_steps(self, delta):
+        """Turn the DATA wheel one click at a time, |delta| messages that are never merged. Needed where the OS moves
+        a field by only a few steps per wheel message, whatever number it carries (the TRACK field: 1 -> 7 landed
+        on 6, found on HW 2026-12-15)."""
+        for _ in range(abs(int(delta))):
+            self._req("wheelstep", (1 if delta > 0 else -1,))
 
     def pad(self, i, velocity, on=True, note=True):
         """i = 0..11 in the current bank. Same route as a pad on the panel: the OS pad event (menus, MODE + PAD,
@@ -638,6 +659,10 @@ class Link(QObject):
         if tag == "leds":
             if not d.get("timeout"):
                 self._on_leds(d.get("bytes") or [])
+            return
+        if tag == "track":
+            if not d.get("timeout"):
+                self._on_track(d.get("bytes") or [])
             return
         if d.get("timeout"):
             if tag == "ping":

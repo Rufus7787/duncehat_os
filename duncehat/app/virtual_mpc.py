@@ -39,7 +39,10 @@ class VirtualMPC:
         self.list_pos = 0
         self.shift = False
         self.erase_held = False
-        self.track = 1
+        self.track = 1                   # current track 1..48 (P.CUR_TRACK on the real MPC; MAIN screen shows it)
+        self.trk_field = 0               # TRACK page cursor: 0 = track number, 1 = program (tests set it)
+        self.trk_blink = False           # tests: digits of the track label blanked, like the real LCD mid-blink
+        self.trk_pgm = 0                 # how far the program field was turned (tests: must stay 0)
         self.msg_until = 0
         self.msg = None
         self.last_tick = time.perf_counter()
@@ -212,6 +215,8 @@ class VirtualMPC:
             return b[:n]
         if addr == P.PROG_IDX:
             return [0, 0][:n]
+        if addr == P.CUR_TRACK:                           # u16, low byte first
+            return [self.track & 0xFF, self.track >> 8][:n]
         if P.PROG_BASE <= addr < P.PROG_BASE + len(self.prog):
             off = addr - P.PROG_BASE
             return list(self.prog[off:off + n]) + [0] * max(0, off + n - len(self.prog))
@@ -352,6 +357,12 @@ class VirtualMPC:
                 self.tempo = max(30.0, min(300.0, self.tempo + delta * 0.1 * (10 if self.shift else 1)))
             else:
                 self.seq = max(1, min(99, self.seq + delta))
+        elif self.page == "TRACK":
+            if self.trk_field == 0:
+                # like the real OS: one wheel message moves this field at most a few tracks (HW 2026-12-15)
+                self.track = max(1, min(48, self.track + max(-3, min(3, delta))))
+            else:
+                self.trk_pgm += delta
         else:
             self.list_pos += delta
         self.screen(force=True)
@@ -432,7 +443,13 @@ class VirtualMPC:
         if p == "MIDI/SYNC":
             return "Receive ch: ALL " + "Sync: OFF       ", 12
         if p == "TRACK":
-            return f"Track:{self.track:02d}-Track{self.track:02d}"[:16].ljust(16) + "Pgm: DJ-Hip_Set ", 7
+            # like the real MPC500 (Rufus' LCD 2026-12-15): '001.01 :160.8 A ' / 'Tr:A1-Track01   ', cursor on the
+            # 'A' (19). Tracks = bank letter + 1..12: A1 = 1, B1 = 13, D12 = 48. trk_field 1 = a made-up other field.
+            label = "ABCD"[(self.track - 1) // 12] + str((self.track - 1) % 12 + 1)
+            if self.trk_blink:                           # the real LCD was caught showing 'Tr:B--Track23'
+                label = label[0] + "--"
+            top = f"{self.bar:03d}.{self.beat:02d} :{self.tempo:5.1f} A"[:16].ljust(16)
+            return top + f"Tr:{label}-Track{self.track:02d}"[:16].ljust(16), 19 if self.trk_field == 0 else 8
         if p == "PARAMS":
             return "Track params    " + "MIDI ch:1  Vel:100"[:16], 24
         if p == "STATUS":

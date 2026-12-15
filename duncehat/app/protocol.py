@@ -83,6 +83,10 @@ VIEW_GRID, VIEW_MUTE, VIEW_PADS, VIEW_MIX, VIEW_MEM = 2, 4, 7, 10, 11
 PROG_BASE, PROG_IDX, PROG_STRIDE = 0x8837B5AC, 0x8847C0E2, 0x1F98
 PAD_TO_NOTE = 0x1ED8     # program + this: 48 bytes, pad -> MIDI note
 BANK_ADDR = 0x8849C98C
+# u16: the MPC's current track, 1..48 (Track01 = 1). Found 2026-12-15 (firmware: the code that finds a track's record,
+# track * 0x30 + sequence + 0xFD0, reads it here; tools/track_select_probe.py confirmed it on HW). The OS writes it
+# only at 884DD856 / 884DD946 (copy of the MAIN screen's track field, kept between 1 and 48).
+CUR_TRACK = 0x881D3B88
 
 
 # ------------------------------------------------------------------ number codecs
