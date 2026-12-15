@@ -58,9 +58,44 @@ def parse_header(b):
 def parse_track(b):
     """One 0x30-byte track record -> dict."""
     return {"name": cstr(b[0:16]), "program": cstr(b[0x11:0x21]), "muted": bool(b[0x29] & MUTE_BIT),
+            "raw_name": bytes(b[0:TNAME_LEN]),                # as stored: a rename checks these are still there
             "type": b[0x24] if len(b) > 0x24 else 0,        # 0 DRUM, 1 MIDI (confirmed on HW)
             "chan": b[0x25] if len(b) > 0x25 else 0,        # MIDI channel, 0 = OFF
             "b22": b[0x22] if len(b) > 0x22 else None}      # unknown: program index? (2 on DJ-Hip_Set tracks)
+
+
+# ---- names and tempo, as the MPC stores them (seen in tools/header*.bin, dumps of the real 500, 2026-12-12)
+# Sequence name: block +0x04, at most 10 characters, then a 0 at +0x0E. The bytes after it (+0x0F.. " 1.00") are
+#   left over from the "MPC1000 SEQ 1.00" file text: a rename never touches them.
+# Track name: record +0x00, 16 bytes, padded with 0 (the program name starts at +0x11).
+NAME_MAX = 10                                         # manual: names are up to 10 characters
+SNAME_LEN = NAME_MAX + 1                              # the 10 name bytes + the 0 at +0x0E
+TNAME_LEN = 16
+NAME_CHARS = set("ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789 -_.!#&+()'")
+TEMPO_MIN, TEMPO_MAX = 30.0, 300.0                    # manual: 30.0 - 300.0 BPM
+
+
+def name_problem(text):
+    """Why this can't be an MPC name (text for the user), or None when it's fine."""
+    if not text.strip():
+        return "the name is empty"
+    if len(text) > NAME_MAX:
+        return f"the MPC allows {NAME_MAX} characters ({len(text)} typed)"
+    bad = sorted(set(text) - NAME_CHARS)
+    if bad:
+        return "the MPC can't show " + " ".join(repr(c) for c in bad)
+    return None
+
+
+def name_bytes(text, size):
+    """Name -> the bytes the MPC stores: ASCII, padded with 0 to `size` (so the last byte is always 0)."""
+    return text.encode("ascii")[:NAME_MAX].ljust(size, b"\0")
+
+
+def tempo_bytes(bpm):
+    """BPM -> the u16 'tempo x 10' at block +0x20 (rounded to 0.1, kept inside 30.0 - 300.0)."""
+    v = round(max(TEMPO_MIN, min(TEMPO_MAX, bpm)) * 10)
+    return struct.pack("<H", v)
 
 
 def level_index(v):

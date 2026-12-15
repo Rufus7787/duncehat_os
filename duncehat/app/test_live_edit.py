@@ -889,5 +889,102 @@ in_sync("stacked delete")
 print(f"ok  stacked copies on track {listed[1]:02d}: highlighted -> Ctrl+A and a box pick only track {listed[1]:02d}; "
       f"Delete removed the {len(copies)} copies, track {listed[0]:02d}'s originals untouched")
 
+# ---- 33-39. tempo + names (LiveSeq.write_fields: guarded POKEs in the header / a track record)
+def head_bytes():
+    return blk()[:S.EV_OFF]
+
+
+L.playing = False
+wait(lambda: live._sw is None and live._bw is None and not live.reader.busy, 15, "idle before tempo tests")
+settle(0.3)
+
+# 33. LIVE EDIT off: turning the tempo box is refused and goes back, nothing written
+page._set_live(False)
+before, r0 = head_bytes(), reads()
+old_tempo = live.seq["tempo"]
+page.tempo_box.setValue(old_tempo + 7)
+settle(0.8)
+assert head_bytes() == before and abs(page.tempo_box.value() - old_tempo) < 0.01, page.tempo_box.value()
+assert any("LIVE EDIT is off" in m for m in msgs[-3:]), msgs[-3:]
+page._set_live(True)
+print(f"ok  tempo box with LIVE EDIT off: refused, box back on {old_tempo:.1f}, nothing written")
+
+# 34. tempo: several quick steps = ONE write, 500 ms after the last; only the 2 tempo bytes change; no full re-read
+pokes = []
+_orig_poke = L.poke
+L.poke = lambda addr, data, tag: (pokes.append((addr, list(data))), _orig_poke(addr, data, tag))[1]
+for v in (120.0, 125.5, 128.3):
+    page.tempo_box.setValue(v)
+    settle(0.1)
+wait(lambda: mpc.tempo == 128.3, 5, "tempo in the MPC")
+wait(lambda: live._bw is None, 5, "tempo write done")
+L.poke = _orig_poke
+after = head_bytes()
+diff = [i for i in range(len(before)) if before[i] != after[i]]
+assert diff and set(diff) <= {S.TEMPO_OFF, S.TEMPO_OFF + 1}, diff
+assert len(pokes) == 1 and pokes[0] == (live.seq["addr"] + S.TEMPO_OFF, [1283 & 0xFF, 1283 >> 8]), pokes
+assert reads() == r0, "tempo write caused a full re-read"
+assert live.seq["tempo"] == 128.3 and live.seq["head_raw"] == after[:S.HEAD_LEN]
+assert any("tempo 128.3" in x for x in logs[-2:]), logs[-2:]
+print("ok  tempo 128.3: three quick steps -> one POKE of the 2 tempo bytes (+0x20 = 1283), no re-read, history line")
+
+# 35. tempo turned on the MPC itself: the watch shows it without reading all notes again
+mpc.tempo = 97.5
+wait(lambda: abs(page.tempo_box.value() - 97.5) < 0.01, 8, "tempo from the MPC")
+assert reads() == r0 and live.seq["tempo"] == 97.5
+print("ok  tempo changed on the MPC (97.5): box follows, no re-read")
+
+# 36. rename the sequence: only +0x04..+0x0E change; the ' 1.00' leftover after it stays
+old_name = live.seq["name"]
+mpc.seq_blk[0x0F:0x14] = b" 1.00"                      # like the real MPC's header
+before = head_bytes()
+page._ask_name = lambda title, cur: "Beat 07"
+page._rename_seq()
+wait(lambda: live._bw is None and live.seq["name"] == "Beat 07", 5, "rename seq")
+after = head_bytes()
+assert after[S.NAME_OFF:S.NAME_OFF + S.SNAME_LEN] == b"Beat 07\0\0\0\0", after[4:0x14]
+diff = [i for i in range(len(before)) if before[i] != after[i]]
+assert diff and min(diff) >= S.NAME_OFF and max(diff) < S.NAME_OFF + S.SNAME_LEN, diff
+assert after[0x0F:0x14] == b" 1.00" and page.title.text() == "Beat 07" and reads() == r0
+print(f"ok  sequence '{old_name}' renamed to 'Beat 07': only the name bytes changed, ' 1.00' kept, no re-read")
+
+# 37. names the MPC can't take: refused, nothing written
+before = head_bytes()
+for bad in ("Much2LongName", "Bé@t", "   "):
+    page._ask_name = lambda title, cur, bad=bad: bad
+    page._rename_seq()
+    settle(0.2)
+    assert head_bytes() == before and live._bw is None, bad
+    assert "Can't rename" in msgs[-1], msgs[-1]
+print("ok  names refused: too long, characters the MPC can't show, empty")
+
+# 38. rename a track (right-click in the list): only its 16 name bytes change
+t = sorted(live.seq["tracks"])[0]
+off = S.TRACK_OFF + S.TRACK_SIZE * t
+before = head_bytes()
+page._ask_name = lambda title, cur: "Kick+Snr"
+picked = []
+page._popup = lambda menu, at: picked.append(next(a for a in menu.actions() if "Rename" in a.text()).trigger())
+item = next(page.tracks.item(i) for i in range(page.tracks.count()) if page.tracks.item(i).data(Qt.UserRole) == t)
+page._track_menu(page.tracks.visualItemRect(item).center())
+wait(lambda: live._bw is None and live.seq["tracks"][t]["name"] == "Kick+Snr", 5, "rename track")
+after = head_bytes()
+assert after[off:off + 16] == b"Kick+Snr".ljust(16, b"\0")
+diff = [i for i in range(len(before)) if before[i] != after[i]]
+assert diff and min(diff) >= off and max(diff) < off + 16, diff
+assert page.rows[t].name.text() == "Kick+Snr" and reads() == r0
+print(f"ok  track {t:02d} renamed 'Kick+Snr' (right-click menu): only its 16 name bytes changed, row shows it")
+
+# 39. the track was renamed on the MPC meanwhile: no blind overwrite, the app reads again instead
+mpc.seq_blk[off:off + 16] = b"OnTheMPC".ljust(16, b"\0")
+before = head_bytes()
+page._ask_name = lambda title, cur: "FromApp"
+page._rename_track(t)
+wait(lambda: live._bw is None and reads() > r0 and not live.reader.busy, 20, "re-read after mismatch")
+assert head_bytes() == before, "overwrote a name that changed on the MPC"
+wait(lambda: live.seq["tracks"][t]["name"] == "OnTheMPC", 5, "fresh name")
+assert any("changed on the MPC" in m for m in msgs[-4:]), msgs[-4:]
+print("ok  track renamed on the MPC behind the app's back: nothing written, read again, app shows 'OnTheMPC'")
+
 L.stop()
 print("ALL OK")

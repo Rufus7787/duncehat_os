@@ -26,7 +26,6 @@ class VirtualMPC:
     def __init__(self):
         self.out = []
         self.seq_counter = 0
-        self.tempo = 92.0
         self.seq = 1
         self.bar, self.beat = 1, 1
         self.playing = False
@@ -54,6 +53,7 @@ class VirtualMPC:
         import seqread
         self.seq_addr = seqread.ARENA_LO + 0x1B120
         self.seq_blk = bytearray(seqread.demo_block(P.DEFAULT_NOTES))
+        self.tempo = 92.0                # lives in the sequence header (+0x20, x10), like on the real MPC
         self.play_t0 = None
         # program #0 in "RAM", laid out like the real one (progedit.py / tools/prog_probe.py)
         prog = bytearray(P.PROG_STRIDE)
@@ -192,6 +192,20 @@ class VirtualMPC:
         ticks = seqread.event_ticks(bytes(self.seq_blk[seqread.EV_OFF:]))
         i = next((k for k, t in enumerate(ticks) if t > pos), len(ticks))
         return ev0 + 16 * i
+
+    # The tempo is the sequence's own (header +0x20, tempo x 10): a POKE from the app changes what the virtual MPC
+    # plays and shows, the wheel on its MAIN screen changes the header. (Whether the REAL MPC picks up a POKEd tempo
+    # straight away is what the hardware test has to show.)
+    @property
+    def tempo(self):
+        import struct
+        v = struct.unpack_from("<H", self.seq_blk, 0x20)[0]
+        return v / 10 if 300 <= v <= 3000 else 100.0
+
+    @tempo.setter
+    def tempo(self, bpm):
+        import struct
+        struct.pack_into("<H", self.seq_blk, 0x20, round(bpm * 10))
 
     def peek(self, addr, n):
         import seqread

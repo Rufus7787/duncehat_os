@@ -23,7 +23,8 @@ import time
 
 from PySide6.QtCore import Qt, QObject, QTimer, Signal
 from PySide6.QtWidgets import (QWidget, QVBoxLayout, QHBoxLayout, QLabel, QPushButton, QCheckBox, QListWidget,
-                               QListWidgetItem, QSplitter, QScrollBar, QApplication, QMenu, QMessageBox)
+                               QListWidgetItem, QSplitter, QScrollBar, QApplication, QMenu, QMessageBox,
+                               QDoubleSpinBox, QInputDialog)
 
 import protocol as P
 import seqread as S
@@ -34,6 +35,7 @@ from PySide6.QtCore import QRectF, QPointF, QEvent
 from theme import C, ui_font
 from progedit import PadPanel
 
+TEMPO_WAIT_MS = 500           # tempo box: write this long after the last change (turning = many small steps)
 PLAYPTR = 0x8847CBD0          # address of the next event the MPC's sequencer will play
 MUTE_OFF = 0x29               # in a track record: bit 7 = muted (confirmed on HW 2026-12-12)
 # Traffic budget (2026-12-13: Rufus heard crackling on the MPC with SEQ + TRACK open; the app was sending ~17
@@ -45,6 +47,7 @@ MUTES_PER_TICK = 2                   # mute bytes read per check (round-robin), 
 
 class LiveSeq(QObject):
     changed = Signal()            # a new full read is in (self.seq)
+    header_changed = Signal()     # only name / tempo / a track name changed (no full read needed)
     mutes_changed = Signal()
     notes_written = Signal(list, list)   # note edit done: [event numbers written OK], [event numbers that failed]
     status = Signal(str)          # one line for the page's top bar
@@ -69,6 +72,7 @@ class LiveSeq(QObject):
         self._mw = None               # mute write in progress
         self._ew = None               # note (event) write in progress
         self._sw = None               # add / remove / move job in progress (MIDI Screen v13)
+        self._bw = None               # tempo / name write in progress (write_fields)
         self._pp = None               # last play pointer
         self.anchor = None            # (tick, time) of the last event the MPC played
         self.t_watch = QTimer(self)
@@ -139,7 +143,7 @@ class LiveSeq(QObject):
 
     # ---- watching
     def _watch(self):
-        if not (self.active and self.follow) or self.reader.busy or self._step or self._mw or self._ew or self._sw:
+        if not (self.active and self.follow) or self.reader.busy or self._step or self._mw or self._ew or self._sw or self._bw:
             return
         if self.link.recording:
             self.status.emit("MPC recording · live view paused (our messages would be recorded)")
@@ -159,7 +163,7 @@ class LiveSeq(QObject):
         self.link.peek(S.CURSEQ, 4, "seqw:ptr")
 
     def _poll_play(self):
-        if (not (self.active and self.seq and self.link.playing) or self._step or self._mw or self._ew or self._sw
+        if (not (self.active and self.seq and self.link.playing) or self._step or self._mw or self._ew or self._sw or self._bw
                 or not self._idle()):
             if not self.link.playing:
                 self.anchor = None
@@ -182,6 +186,9 @@ class LiveSeq(QObject):
             return
         if what.startswith("sw_"):
             self._sw_step(what, d)
+            return
+        if what.startswith("bw_"):
+            self._bw_step(what, d)
             return
         self._step = None
         if d.get("timeout"):
@@ -213,6 +220,11 @@ class LiveSeq(QObject):
                 self._dbg("header byte changed, no re-read: " + " ".join(
                     f"+{i:02X}:{o:02X}>{n:02X}" for i, (o, n) in enumerate(zip(self.seq["head_raw"], b)) if o != n))
                 self.seq["head_raw"] = b
+            elif b != self.seq["head_raw"] and all(new[k] == old[k] for k in ("size", "bars")):
+                # Only the name and/or tempo changed (e.g. the tempo turned on the MPC): no need to read all notes.
+                self._dbg(f"name/tempo changed on the MPC: '{old['name']}' {old['tempo']} -> '{new['name']}' "
+                          f"{new['tempo']}, no re-read")
+                self._set_head(b)
             elif b != self.seq["head_raw"]:
                 self._dbg("header changed -> read: " + " ".join(f"+{i:02X}:{o:02X}>{n:02X}" for i, (o, n)
                                                                in enumerate(zip(self.seq["head_raw"], b)) if o != n))
@@ -275,7 +287,7 @@ class LiveSeq(QObject):
         if L.recording:
             self.message.emit("The MPC is recording: no changes now")
             return False
-        if not self.seq or self._mw or self._ew or self._sw or not changes:
+        if not self.seq or self._busy_writing() or not changes:
             return False
         self._mw = {"todo": sorted(changes.items()), "ok": [], "failed": [], "label": label, "done": done}
         L.peek(S.CURSEQ, 4, "seqw:mw_ptr")
@@ -344,6 +356,143 @@ class LiveSeq(QObject):
             self._mute_next()
 
 
+    # ---- writing: tempo and names (guarded, plain POKEs: nothing moves in memory, so also fine while playing)
+    def _busy_writing(self):
+        return bool(self._mw or self._ew or self._sw or self._bw)
+
+    def _set_head(self, b):
+        """New header bytes (our own write, or a tempo/name change seen on the MPC): update what we show."""
+        self.seq["head_raw"] = bytes(b)
+        h = S.parse_header(self.seq["head_raw"])
+        self.seq["name"], self.seq["tempo"] = h["name"], h["tempo"]
+        self.header_changed.emit()
+
+    def set_tempo(self, bpm):
+        """Sequence tempo on the MPC: the u16 'tempo x 10' at block +0x20."""
+        if not self.seq:
+            return False
+        new = S.tempo_bytes(bpm)
+        old = self.seq["head_raw"][S.TEMPO_OFF:S.TEMPO_OFF + 2]
+        if new == old:
+            return True
+        bpm = struct.unpack("<H", new)[0] / 10
+        return self.write_fields([(S.TEMPO_OFF, old, new)], f"{self.seq['name']}: tempo {bpm:.1f} BPM on the MPC")
+
+    def rename_seq(self, name):
+        if not self.seq:
+            return False
+        problem = S.name_problem(name)
+        if problem:
+            self.message.emit(f"Can't rename the sequence: {problem}")
+            return False
+        old = self.seq["head_raw"][S.NAME_OFF:S.NAME_OFF + S.SNAME_LEN]
+        new = S.name_bytes(name, S.SNAME_LEN)
+        if new == old:
+            return True
+        return self.write_fields([(S.NAME_OFF, old, new)], f"Sequence '{self.seq['name']}' renamed to '{name}' on the MPC")
+
+    def rename_track(self, t, name):
+        tr = self.seq["tracks"].get(t) if self.seq else None
+        if not tr or "raw_name" not in tr:
+            self.message.emit(f"Track {t:02d}: its record wasn't read yet, press ↻ first")
+            return False
+        problem = S.name_problem(name)
+        if problem:
+            self.message.emit(f"Can't rename track {t:02d}: {problem}")
+            return False
+        new = S.name_bytes(name, S.TNAME_LEN)
+        if new == tr["raw_name"]:
+            return True
+        off = S.TRACK_OFF + S.TRACK_SIZE * t
+
+        def apply():
+            tr["raw_name"], tr["name"] = new, S.cstr(new)
+        return self.write_fields([(off, tr["raw_name"], new)],
+                                 f"Track {t:02d} '{tr['name']}' renamed to '{name}' on the MPC", after=apply)
+
+    def write_fields(self, items, label, done=None, after=None):
+        """Guarded byte writes in the current sequence block. items = [(offset in the block, bytes the app expects
+        there now, new bytes)], each at most 32 bytes. Check once that the same sequence is still selected, then per
+        item: PEEK -> must equal the expected bytes (else: stop, read again) -> POKE only if different -> PEEK back.
+        after() runs when everything stuck (to update the app's copy); done(ok) at the end."""
+        L = self.link
+        if not L.allow_writes:
+            self.message.emit("LIVE EDIT is off: switch it on (top right) to change the MPC")
+            return False
+        if L.recording:
+            self.message.emit("The MPC is recording: no changes now")
+            return False
+        if not self.seq or self._busy_writing() or self.reader.busy:
+            self.message.emit("Busy with another change on the MPC: try again in a moment")
+            return False
+        for off, old, new in items:
+            assert len(old) == len(new) <= S.PEEK_MAX and off + len(new) <= S.EV_OFF, (off, old, new)
+        self._bw = {"todo": [(off, bytes(old), bytes(new)) for off, old, new in items], "label": label,
+                    "done": done, "after": after}
+        L.peek(S.CURSEQ, 4, "seqw:bw_ptr")
+        return True
+
+    def _bw_next(self):
+        bw = self._bw
+        if bw["todo"]:
+            off, old, _new = bw["todo"][0]
+            self.link.peek(self.seq["addr"] + off, len(old), "seqw:bw_get")
+            return
+        self._bw = None
+        if bw["after"]:
+            bw["after"]()
+        self.logged.emit(bw["label"])
+        self.header_changed.emit()
+        if bw["done"]:
+            bw["done"](True)
+
+    def _bw_stop(self, text, reread=True):
+        bw, self._bw = self._bw, None
+        self.message.emit(text)
+        if reread:
+            self.read()
+        if bw["done"]:
+            bw["done"](False)
+
+    def _bw_step(self, what, d):
+        bw = self._bw
+        if not bw:
+            return
+        if d.get("timeout"):
+            self._bw_stop("The MPC didn't answer: the change may or may not be in. Reading the sequence again")
+            return
+        b = bytes(d.get("bytes") or [])
+        if what == "bw_ptr":
+            if len(b) < 4 or struct.unpack("<I", b[:4])[0] != self.seq["addr"]:
+                self._bw_stop("Another sequence is selected on the MPC: reading it again, nothing changed")
+                return
+            self._bw_next()
+            return
+        off, old, new = bw["todo"][0]
+        if what == "bw_get":
+            if b != old:                          # changed on the MPC since we read it: don't overwrite blindly
+                self._bw_stop("That changed on the MPC since the app read it: nothing written, reading again")
+                return
+            if b == new:
+                bw["todo"].pop(0)
+                self._bw_next()
+                return
+            self.link.poke(self.seq["addr"] + off, new, "seqw:bw_set")
+        elif what == "bw_set":
+            self.link.peek(self.seq["addr"] + off, len(new), "seqw:bw_chk")
+        elif what == "bw_chk":
+            if b != new:
+                self._bw_stop("The MPC did not keep the change: reading the sequence again")
+                return
+            if off < S.HEAD_LEN:                  # header bytes: keep the app's copy equal, so the watch stays quiet
+                raw = bytearray(self.seq["head_raw"])
+                raw[off:off + len(new)] = new
+                self.seq["head_raw"] = bytes(raw)
+                h = S.parse_header(self.seq["head_raw"])
+                self.seq["name"], self.seq["tempo"] = h["name"], h["tempo"]
+            bw["todo"].pop(0)
+            self._bw_next()
+
     # ---- writing: note events (guarded). Velocity now; length / pad / time later use the same path.
     # One edit = (event number, {field: new value}), fields from seqread.EV_FIELDS ("vel", "len", "note", "tick").
     # Per job: check once that the same sequence is still selected. Per event: read its 16 bytes and compare them with
@@ -387,7 +536,7 @@ class LiveSeq(QObject):
         if L.recording:
             self.message.emit("The MPC is recording: no changes now")
             return False
-        if not self.seq or self._mw or self._ew or self._sw or self.reader.busy:
+        if not self.seq or self._busy_writing() or self.reader.busy:
             self.message.emit("Busy with the MPC (reading or writing): try again in a moment")
             return False
         todo = [(i, dict(ch)) for i, ch in edits if self.note_event(i) is not None and ch]
@@ -539,7 +688,7 @@ class LiveSeq(QObject):
             L.version = None                     # ask again (maybe v13 was loaded since): the next CAPS round pings
             return (f"Adding / removing notes needs MIDI Screen v{P.NOTES_VERSION} on the MPC (this one says "
                     f"v{have}): load MIDISCR.WAV from duncehat\\build")
-        if not self.seq or self._mw or self._ew or self._sw or self.reader.busy:
+        if not self.seq or self._busy_writing() or self.reader.busy:
             return "Busy with the MPC (reading or writing): try again in a moment"
         return None
 
@@ -1558,8 +1707,30 @@ class SeqTrackPage(QWidget):
         bar.setSpacing(8)
         h = QLabel("SEQUENCE")
         h.setObjectName("h")
-        self.title = QLabel("—")
-        self.title.setStyleSheet("font-size: 15px; font-weight: 900;")
+        self.title = QPushButton("—")             # the sequence name: click = rename on the MPC
+        self.title.setFlat(True)
+        self.title.setCursor(Qt.PointingHandCursor)
+        self.title.setStyleSheet("QPushButton { font-size: 15px; font-weight: 900; border: none; padding: 0 2px; }"
+                                 f"QPushButton:hover {{ color: {C['accent']}; }}")
+        self.title.setToolTip("Rename this sequence on the MPC (max 10 characters; needs LIVE EDIT)")
+        self.title.clicked.connect(self._rename_seq)
+        self.bars_lbl = QLabel("")
+        self.bars_lbl.setStyleSheet("font-size: 15px; font-weight: 900;")
+        self.tempo_box = QDoubleSpinBox()          # the sequence tempo: changes go to the MPC (LIVE EDIT)
+        self.tempo_box.setRange(S.TEMPO_MIN, S.TEMPO_MAX)
+        self.tempo_box.setDecimals(1)
+        self.tempo_box.setSingleStep(0.1)
+        self.tempo_box.setSuffix(" bpm")
+        self.tempo_box.setKeyboardTracking(False)  # typing: only Enter / leaving the box counts
+        self.tempo_box.setFocusPolicy(Qt.StrongFocus)  # the mouse wheel only turns it after a click into it
+        self.tempo_box.setMinimumWidth(100)
+        self.tempo_box.setToolTip("Tempo of this sequence (30.0 - 300.0) on the MPC. Arrows / wheel: 0.1, PgUp/PgDn: 1.\n"
+                                  "Needs LIVE EDIT. Written half a second after you stop turning.")
+        self.tempo_box.valueChanged.connect(self._tempo_turned)
+        self._tempo_timer = QTimer(self)           # write once the turning stops (not one write per 0.1 step)
+        self._tempo_timer.setSingleShot(True)
+        self._tempo_timer.setInterval(TEMPO_WAIT_MS)
+        self._tempo_timer.timeout.connect(self._tempo_write)
         self.state = QLabel("not read yet")
         self.state.setStyleSheet(f"color: {C['text_dim']};")
         self.follow = QCheckBox("follow MPC")
@@ -1579,7 +1750,7 @@ class SeqTrackPage(QWidget):
         self.pads_btn.setToolTip("Show / hide the pad panel (sound settings of the current program, live)")
         fit = QPushButton("Fit")
         fit.clicked.connect(self.grid.fit)
-        for w in (h, self.title, self.state):
+        for w in (h, self.title, self.bars_lbl, self.tempo_box, self.state):
             bar.addWidget(w)
         bar.addStretch(1)
         for w in (self.writes, self.follow, again, self.pads_btn, fit):
@@ -1628,6 +1799,8 @@ class SeqTrackPage(QWidget):
         self.tracks = QListWidget()
         self.tracks.currentItemChanged.connect(self._row_picked)
         self.tracks.itemClicked.connect(self._row_clicked)   # also a click on the row that's already highlighted
+        self.tracks.setContextMenuPolicy(Qt.CustomContextMenu)
+        self.tracks.customContextMenuRequested.connect(self._track_menu)
         ll.addWidget(self.tracks, 1)
         hint = QLabel("Click a track to highlight it.\nM = mute · S = solo (Ctrl+click: more tracks)\n"
                       "Dashed notes = muted track · L1…L12 = 12 LEVELS\n"
@@ -1685,6 +1858,7 @@ class SeqTrackPage(QWidget):
 
         L = self.live
         L.changed.connect(self._rebuild)
+        L.header_changed.connect(self._header)
         L.mutes_changed.connect(self._mutes)
         L.status.connect(self.state.setText)
         L.message.connect(self.message)
@@ -1763,8 +1937,7 @@ class SeqTrackPage(QWidget):
         seq = self.live.seq
         if seq:
             p, lost = build_pattern(seq, self.link, self.maps)
-            tempo = f"{seq['tempo']:.1f} bpm" if seq["tempo"] else "tempo ?"
-            self.title.setText(f"{seq['name']}  ·  {seq['bars']} bars  ·  {tempo}")
+            self._header()
             extra = []
             if lost:
                 extra.append(f"{lost} notes have no pad in their track's program")
@@ -1774,7 +1947,7 @@ class SeqTrackPage(QWidget):
                 self.message.emit(f"{seq['name']}: " + " · ".join(extra))
         else:
             p = Pattern("no sequence", 2, 100.0)
-            self.title.setText("—")
+            self._header()
         self.holder.patterns = [p]
         self.holder.current = 0
         self._map_seen = list(self.link.note_map)
@@ -1789,6 +1962,95 @@ class SeqTrackPage(QWidget):
         self.grid._clamp()
         self.grid.fit()
         self.grid.update()
+
+    # ---- sequence name, tempo, track names (LiveSeq.write_fields)
+    def _header(self):
+        """Show name / bars / tempo as the app's copy has them now (after a read, our write, or an MPC change)."""
+        seq = self.live.seq
+        self._tempo_timer.stop()
+        self.tempo_box.blockSignals(True)
+        if seq:
+            self.title.setText(seq["name"])
+            self.bars_lbl.setText(f"·  {seq['bars']} bars  ·")
+            self.tempo_box.setEnabled(seq["tempo"] is not None)
+            if seq["tempo"] is not None:
+                self.tempo_box.setValue(seq["tempo"])
+            self.holder.pattern.name = seq["name"]
+            if seq["tempo"]:
+                self.holder.pattern.tempo = seq["tempo"]
+        else:
+            self.title.setText("—")
+            self.bars_lbl.setText("")
+            self.tempo_box.setEnabled(False)
+        self.tempo_box.blockSignals(False)
+        for num, row in getattr(self, "rows", {}).items():   # track names (rename)
+            tr = seq["tracks"].get(num) if seq else None
+            if tr:
+                row.name.setText(tr["name"] or f"Track{num:02d}")
+
+    def _tempo_turned(self, _v):
+        if not self.link.allow_writes:
+            self.message.emit("LIVE EDIT is off: switch it on (top right) to change the tempo on the MPC")
+            self._header()                         # back to what the MPC has
+            return
+        self._tempo_timer.start()
+
+    def _tempo_write(self):
+        seq = self.live.seq
+        if not seq or seq["tempo"] is None:
+            return
+        want = round(self.tempo_box.value(), 1)
+        if abs(want - seq["tempo"]) < 0.05:
+            return
+        if self.live._busy_writing() or self.live.reader.busy:
+            self._tempo_timer.start()              # something else is being written: try again a bit later
+            return
+        if not self.live.set_tempo(want):
+            self._header()
+        else:
+            self.message.emit(f"Tempo {want:.1f} BPM → MPC")
+
+    def _ask_name(self, title, current):
+        """Ask for a name (tests replace this). None = cancelled."""
+        text, ok = QInputDialog.getText(self, title, f"New name (max {S.NAME_MAX} characters):", text=current)
+        return text if ok else None
+
+    def _rename_seq(self):
+        seq = self.live.seq
+        if not seq:
+            return
+        if not self.link.allow_writes:
+            self.message.emit("LIVE EDIT is off: switch it on (top right) to rename on the MPC")
+            return
+        name = self._ask_name("Rename sequence", seq["name"])
+        if name is not None and name.strip() != seq["name"]:
+            self.live.rename_seq(name.strip())
+
+    def _track_menu(self, pos):
+        it = self.tracks.itemAt(pos)
+        seq = self.live.seq
+        if not it or not seq:
+            return
+        num = it.data(Qt.UserRole)
+        menu = QMenu(self)
+        act = menu.addAction(f"Rename track {num:02d}…")
+        act.triggered.connect(lambda: self._rename_track(num))
+        self._popup(menu, self.tracks.viewport().mapToGlobal(pos))
+
+    def _popup(self, menu, at):
+        """Open a menu (tests replace this to pick an action)."""
+        menu.exec(at)
+
+    def _rename_track(self, num):
+        tr = self.live.seq["tracks"].get(num) if self.live.seq else None
+        if not tr:
+            return
+        if not self.link.allow_writes:
+            self.message.emit("LIVE EDIT is off: switch it on (top right) to rename on the MPC")
+            return
+        name = self._ask_name(f"Rename track {num:02d}", tr["name"])
+        if name is not None and name.strip() != tr["name"]:
+            self.live.rename_track(num, name.strip())
 
     # ---- each track's own program (ProgMaps)
     def _note_for(self, track, pad):
