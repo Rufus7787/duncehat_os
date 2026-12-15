@@ -84,7 +84,7 @@ class VirtualMPC:
                 self.on_event(P.num7(body, 3, 2), P.num7(body, 5, 2), P.num7(body, 7, 5))
                 self.sysex([P.OPEN500, P.EVENT_R, rid])
             elif cmd == P.PING:
-                self.sysex([P.OPEN500, P.PONG, rid, 11])
+                self.sysex([P.OPEN500, P.PONG, rid, P.NOTES_VERSION])
             elif cmd == P.CAPS:
                 b = [P.OPEN500, P.CAPS_R, rid, 1, 3, 7, 1, 10, 1, 11, 1]
                 self.sysex(b + [P.chk(b, 1, len(b))])
@@ -103,6 +103,10 @@ class VirtualMPC:
                 if addr == P.INPUT_OBJ + P.IN_CANCEL_ON:
                     self.menu_keys_off = True
                 self.sysex([P.OPEN500, P.POKE_R, rid])
+            elif cmd in (P.NOTE_ADD, P.NOTE_DEL, P.NOTE_MOVE):
+                st, idx = self.note_cmd(cmd, body)
+                b = [P.OPEN500, cmd + 1, rid, st] + P.enc7(idx, 3)
+                self.sysex(b + [P.chk(b, 1, len(b))])
             elif cmd == P.PEEK:
                 addr, n = P.num7(body, 3, 5), body[8]
                 data = self.peek(addr, n)
@@ -111,6 +115,58 @@ class VirtualMPC:
                     b += [v >> 4, v & 15]
                 self.sysex(b)
         # MIDI notes from the app play the sound only; the screen is driven by the pad event
+
+    def note_cmd(self, cmd, body):
+        """MIDI Screen v13 NOTE_ADD / NOTE_DEL / NOTE_MOVE on the pretend sequence -> (status, event number).
+        Same checks and same order of events as the real add-on (sdk/addons/wav_midiscreen.py, note_subs)."""
+        import struct
+        import seqread as S
+        length = {P.NOTE_ADD: 41, P.NOTE_DEL: 44, P.NOTE_MOVE: 49}[cmd] - 1      # body = 7D cmd id ... chk (no F0/F7)
+        if len(body) != length + 1 or P.chk(body, 1, length) != body[length]:
+            return P.NOTE_BAD, 0
+        if self.playing:
+            return P.NOTE_PLAYING, 0
+        if P.num7(body, 3, 5) != self.seq_addr:
+            return P.NOTE_NOT_CURRENT, 0
+        at = 8 if cmd == P.NOTE_ADD else 11
+        ev = bytes((body[at + 2 * k] << 4) | body[at + 2 * k + 1] for k in range(16))
+        blk = self.seq_blk
+        bars = struct.unpack_from("<H", blk, S.BARS_OFF)[0]
+        end = struct.unpack_from("<I", blk, S.BART_OFF + 4 * bars)[0] & 0xFFFFFF
+        n = (len(blk) - S.EV_OFF) // 16 - 1
+        evs = [bytes(blk[S.EV_OFF + 16 * i:S.EV_OFF + 16 * i + 16]) for i in range(n)]
+        tick = lambda e: struct.unpack_from("<I", e)[0]
+
+        def place(t):
+            j = 0
+            while j < len(evs) and tick(evs[j]) <= t:
+                j += 1
+            return j
+        if cmd == P.NOTE_ADD:
+            if tick(ev) >= end:
+                return P.NOTE_BAD, 0
+            j = place(tick(ev))
+            evs.insert(j, ev)
+        else:
+            i = P.num7(body, 8, 3)
+            if i >= n:
+                return P.NOTE_BAD, 0
+            if evs[i] != ev:
+                return P.NOTE_CHANGED, i
+            if cmd == P.NOTE_DEL:
+                evs.pop(i)
+                j = i
+            else:
+                t = P.num7(body, 43, 5)
+                if t >= end:
+                    return P.NOTE_BAD, i
+                e = evs.pop(i)
+                j = place(t)
+                evs.insert(j, struct.pack("<I", t) + e[4:])
+        new = bytearray(blk[:S.EV_OFF]) + b"".join(evs) + blk[-16:]
+        struct.pack_into("<I", new, 0, len(new))
+        self.seq_blk = new
+        return P.NOTE_OK, j
 
     def _play_ptr(self):
         import seqread

@@ -25,6 +25,7 @@
 #     12 PEEK  F0 7D 12 id addr5x7 n(<=32) F7                  -> F0 7D 13 id n <2n nibble> F7
 #     14 POKE  F0 7D 14 id addr5x7 n <2n nibble> F7            -> F0 7D 15 id F7
 #     16 EVENT F0 7D 16 id type2x7 code2x7 data5x7 F7          -> post_event dell'OS (tasti 2/3, rotella 6, pad 0x38...) -> 17 id
+#     1A/1C/1E NOTE_ADD / NOTE_DEL / NOTE_MOVE (v13, duncehat): see the v13 block below (only with the MPC stopped)
 #   Una risposta alla volta (il Mac aspetta prima di mandare la richiesta dopo); parte appena c'e' posto nella coda TX.
 # Display: copia dell'OS LCD_OBJ+0x28 (32 byte: codici CGRAM 0..7, ASCII, >= 0x80 -> 0x7F).
 import sys, os, struct
@@ -62,7 +63,7 @@ MBSEQ, CPART, CACT, CN, CHOPF = [pg.alloc_slot() for _ in range(5)]   # tagli: s
 pg.defaults[MBSEQ] = -1
 LASTCUR, PSEQ = pg.alloc_slot(), pg.alloc_slot(default=-1)   # cursore mandato, contatore ascolto mandato
 RXQ, RXQ_END, RXWR = 0x8848CBF8, 0x8848CC77, 0x881C067C
-VER = 12                  # v12 (duncehat fork): TX copy in pieces, see ms_dinsend
+VER = 13                  # v13 (duncehat fork): NOTE_ADD / NOTE_DEL / NOTE_MOVE, see note_subs (v12: TX copy in pieces)
 DIN_CHUNK = 16            # bytes copied per blocked stretch (v11: the whole packet, up to 70 B)
 # v8 (2026-10-16) VISTE (docs/PROTOCOL.md §4.2): ogni vista viva della cassetta B+VBOX_OFF (battito < VALIVE) e' mandata
 #   quando il suo seq cambia e ogni VKEEP:  F0 7D 30 vista ver seq parte nparti <packed7 di <= VPART_B byte> chk F7
@@ -110,6 +111,30 @@ for _s in [SYSC, SUBF] + list(range(PADB, MEMB + MEM_LEN + 3 & ~3, 4)):
 LAST = [pg.alloc_slot() for _ in range(8)][0]          # ultimo display mandato (32 byte)
 BUF = [pg.alloc_slot() for _ in range(16)][0]          # pacchetto in costruzione (64 byte: CHOP fino a 57)
 PEAKS = [pg.alloc_slot() for _ in range(NCOL // 4)][0]
+# v13 (duncehat, 2026-12-15) NOTES: add / remove / move one event of the CURRENT sequence, only while the MPC is stopped.
+#   Same memory moves as Grid Seq (wav_grid.py gd_insert / gd_remove, proven on HW). Every request carries the
+#   sequence block address the app read, a chk (XOR of the bytes from cmd on, & 0x7F) and, for DEL/MOVE, the 16 bytes
+#   the app expects at that event: anything different -> nothing is written.
+#     1A NOTE_ADD  F0 7D 1A id seq5x7 <event 32 nibbles> chk F7                 insert before the first event with a
+#                                                                                 later tick (equal ticks: after them)
+#     1C NOTE_DEL  F0 7D 1C id seq5x7 idx3x7 <expected 32 nibbles> chk F7       remove event idx
+#     1E NOTE_MOVE F0 7D 1E id seq5x7 idx3x7 <expected 32 nibbles> tick5x7 chk F7  give event idx a new tick and put it
+#                                                                                 where that tick belongs (only the
+#                                                                                 events in between move; block size same)
+#   reply F0 7D cmd+1 id status idx3x7 chk F7: status 0 ok (idx = where the event is now), 1 seq is not the current
+#   sequence, 2 arena full, 3 bad request (length, chk, idx, tick >= end of sequence), 4 event != expected, 5 playing
+#   (PLAY LED on). Play pointer 0x8847CBD0 follows the shifted events. Interrupts are blocked while memory moves:
+#   fine while stopped (an ADD/DEL shifts everything up to the end of the arena: see the test for the count).
+CURSEQ, PLAYPTR = 0x8847CBC8, 0x8847CBD0
+EV_OFF, BARS_OFF, BART_OFF, EV_END = 0x1C10, 0x1C, 0x30, 0x7FFFFFFF
+ARENA_LO, ARENA_HI = 0x881DB59C, 0x881DB59C + 0x1A0000
+INPUT_OBJ = 0x88483FDC
+LED_MASK0, LED_PLAY_ON = INPUT_OBJ + 0xB5, INPUT_OBJ + 0xB8 + 3     # PLAY = LED 9: mask[9 % 3], on-byte[9 // 3]
+NOTE_ADD, NOTE_DEL, NOTE_MOVE = 0x1A, 0x1C, 0x1E
+NOTE_LEN = {NOTE_ADD: 41, NOTE_DEL: 44, NOTE_MOVE: 49}             # RXN (7D cmd id ... chk)
+ST_OK, ST_SEQ, ST_FULL, ST_BAD, ST_DIFF, ST_PLAY = range(6)
+EVB = [pg.alloc_slot() for _ in range(4)][0]           # the 16 event bytes of a NOTE request, decoded from nibbles
+for _s in range(EVB, EVB + 16, 4): pg.defaults.pop(_s, None)
 
 def call(m, lbl): m.a.movl_pool(lbl, 2); m.a.jsr(2); m.a.nop()
 
@@ -200,6 +225,142 @@ def sys_subs(m):
     a.deflabel(arj); a.mov_imm(3, 0); a.bra_lbl(aok); a.nop()
     a.deflabel(anv); a.mov_imm(1, 0)
     a.deflabel(aok); a.movb_st(0, 10); a.add_imm(1, 10)
+    a.movl_pool('ms_chk', 2); a.jmp(2); a.nop()
+    m.pool_jump()
+
+def note_subs(m):
+    """v13: ms_note = NOTE_ADD / NOTE_DEL / NOTE_MOVE (continues ms_cmd's dispatcher: r10 = reply, after F0 7D cmd+1 id).
+    Free here: r0-r9, r11-r14 (the caller of ms_cmd saved r8, r9, r11). Ends at ms_chk like ms_act."""
+    a = m.a
+    def rx_v(off, nb, rd):                                       # rd = 7-bit number from RXBUF+off (LSB first); r0-r2
+        a.mov_imm(0, 0)
+        for i in reversed(range(nb)):
+            a.shll2(0); a.shll2(0); a.shll2(0); a.shll(0); m.imm32(RXBUF + off + i, 1); a.movb_ld(1, 2); a.extu_b(2, 2); a.or_rr(2, 0)
+        if rd: a.mov_rm_rn(0, rd)
+    def block_irq(): a.stc_sr(13); a.mov_rm_rn(13, 0); a.or_imm(0xF0); a.ldc_sr(0)      # old SR in r13
+    def arena_end(fail):                                         # r5 = the size-0 block that ends the arena; r0, r3
+        m.imm32(ARENA_LO, 5); m.imm32(ARENA_HI, 3)
+        el = m.newlabel('nel'); ee = m.newlabel('nee'); a.deflabel(el)
+        a.movl_ld(5, 0); a.tst_rr(0, 0); a.bt_lbl(ee); a.add_rr(0, 5); a.cmphs(3, 5); a.bf_lbl(el)
+        a.bra_lbl(fail); a.nop()
+        a.deflabel(ee)
+    def put_evb():                                               # 16 bytes EVB -> r5; r0, r1
+        m.imm32(EVB, 1)
+        for k in range(0, 16, 4): a.movl_ld_disp(1, k, 0); a.movl_st_disp(0, k, 5)
+    e_bad, e_seq, e_full, e_diff, e_play, rep_ = [m.newlabel(x) for x in ('nbad', 'nseq', 'nful', 'ndif', 'nply', 'nrep')]
+    n_add, n_dm, n_mv = m.newlabel('nadd'), m.newlabel('ndm'), m.newlabel('nmv')
+
+    a.deflabel('ms_note')
+    a.mov_imm(0, 9)                                                                       # r9 = idx for the reply
+    k1 = m.newlabel('nk'); k2 = m.newlabel('nk')
+    a.mov_imm(NOTE_LEN[NOTE_ADD], 6); a.mov_imm(8, 5); a.mov_imm(NOTE_ADD, 0); a.cmpeq(0, 13); a.bt_lbl(k1)
+    a.mov_imm(NOTE_LEN[NOTE_DEL], 6); a.mov_imm(11, 5); a.mov_imm(NOTE_DEL, 0); a.cmpeq(0, 13); a.bt_lbl(k1)
+    a.mov_imm(NOTE_LEN[NOTE_MOVE], 6)
+    a.deflabel(k1)                                                                        # r6 = length, r5 = nibbles at
+    ld(m, RXN, 0); a.cmpeq(6, 0); m.bf_far(e_bad)
+    m.imm32(RXBUF + 1, 1); m.imm32(RXBUF - 1, 2); a.add_rr(6, 2); a.mov_imm(0, 3)         # chk = XOR RXBUF[1 .. L-2]
+    cl = m.newlabel('ncl'); ce = m.newlabel('nce'); a.deflabel(cl); a.cmpeq(2, 1); a.bt_lbl(ce)
+    a.movb_ld(1, 0); a.extu_b(0, 0); a.xor_rr(0, 3); a.add_imm(1, 1); a.bra_lbl(cl); a.nop()
+    a.deflabel(ce); a.movb_ld(2, 4); a.extu_b(4, 4); a.mov_rm_rn(3, 0); a.and_imm(0x7F); a.cmpeq(4, 0); m.bf_far(e_bad)
+    m.imm32(LED_MASK0, 1); a.movb_ld(1, 0); m.imm32(LED_PLAY_ON, 1); a.movb_ld(1, 2); a.and_rr(2, 0); a.extu_b(0, 0)
+    a.tst_rr(0, 0); m.bf_far(e_play)                                                      # PLAY LED on: refuse
+    m.pool_jump()
+    rx_v(3, 5, 8)                                                                         # r8 = sequence block
+    m.imm32(CURSEQ, 1); a.movl_ld(1, 0); a.cmpeq(8, 0); m.bf_far(e_seq)
+    m.imm32(ARENA_LO, 1); a.cmphs(1, 8); m.bf_far(e_seq); m.imm32(ARENA_HI, 1); a.cmphs(1, 8); m.bt_far(e_seq)
+    m.imm32(RXBUF, 3); a.add_rr(5, 3); m.imm32(EVB, 4); a.mov_imm(16, 7)                  # nibbles -> EVB
+    dl = m.newlabel('ndl'); a.deflabel(dl)
+    a.movb_ld(3, 0); a.add_imm(1, 3); a.shll2(0); a.shll2(0); a.movb_ld(3, 1); a.add_imm(1, 3); a.or_rr(1, 0)
+    a.movb_st(0, 4); a.add_imm(1, 4); a.dt(7); a.bf_lbl(dl)
+    a.mov_rm_rn(8, 1); a.add_imm(BARS_OFF, 1); a.movw_ld(1, 0); a.extu_w(0, 0)            # r6 = end tick of the sequence
+    a.shll2(0); a.add_rr(8, 0); a.add_imm(BART_OFF, 0); a.movl_ld(0, 6); m.imm32(0xFFFFFF, 1); a.and_rr(1, 6)
+    m.imm32(EV_OFF, 7); a.add_rr(8, 7)                                                    # r7 = first event
+    a.mov_imm(NOTE_ADD, 0); a.cmpeq(0, 13); m.bf_far(n_dm)
+    m.pool_jump()
+
+    # ---- ADD ----
+    a.deflabel(n_add)
+    m.imm32(EVB, 1); a.movl_ld(1, 12); a.cmphs(6, 12); m.bt_far(e_bad)                   # r12 = tick (< end tick)
+    arena_end(e_full)
+    a.mov_rm_rn(5, 0); a.add_imm(20, 0); m.imm32(ARENA_HI, 1); a.cmphs(1, 0); m.bt_far(e_full)
+    a.mov_rm_rn(7, 11); m.imm32(EV_END, 4)                                                # r11 = insert here
+    pl = m.newlabel('npl'); px = m.newlabel('npx'); a.deflabel(pl)
+    a.movl_ld(11, 0); a.cmpeq(4, 0); a.bt_lbl(px); a.cmpgt(12, 0); a.bt_lbl(px); a.add_imm(16, 11); a.bra_lbl(pl); a.nop()
+    a.deflabel(px)
+    a.mov_rm_rn(11, 9); a.sub(7, 9); a.shlr2(9); a.shlr2(9)                               # idx
+    a.mov_rm_rn(5, 6)                                                                     # (r6 no longer needed)
+    block_irq()
+    a.mov_rm_rn(6, 1); a.add_imm(4, 1); a.mov_rm_rn(1, 2); a.add_imm(16, 2)              # move [r11, end+4) up 16
+    ml = m.newlabel('nml'); mx = m.newlabel('nmx'); a.deflabel(ml)
+    a.cmphs(1, 11); a.bt_lbl(mx); a.add_imm(-4, 1); a.add_imm(-4, 2); a.movl_ld(1, 0); a.movl_st(0, 2); a.bra_lbl(ml); a.nop()
+    a.deflabel(mx)
+    a.mov_rm_rn(11, 5); put_evb()
+    a.movl_ld(8, 0); a.add_imm(16, 0); a.movl_st(0, 8)                                    # block size += 16
+    m.imm32(PLAYPTR, 1); a.movl_ld(1, 0); a.cmphs(11, 0); pp = m.newlabel('npp'); a.bf_lbl(pp); a.add_imm(16, 0); a.movl_st(0, 1)
+    a.deflabel(pp); a.ldc_sr(13)
+    a.mov_imm(ST_OK, 14); a.bra_lbl(rep_); a.nop()
+    m.pool_jump()
+
+    # ---- DEL / MOVE: idx, then the event must still be what the app saw ----
+    a.deflabel(n_dm)
+    rx_v(8, 3, 9)
+    a.movl_ld(8, 0); m.imm32(EV_OFF, 1); a.sub(1, 0); a.shlr2(0); a.shlr2(0); a.add_imm(-1, 0)   # events (without END)
+    a.cmphs(0, 9); m.bt_far(e_bad)
+    a.mov_rm_rn(9, 11); a.shll2(11); a.shll2(11); a.add_rr(7, 11)                         # r11 = event idx
+    m.imm32(EVB, 1)
+    for k in range(0, 16, 4): a.movl_ld_disp(1, k, 0); a.movl_ld_disp(11, k, 2); a.cmpeq(2, 0); m.bf_far(e_diff)
+    a.mov_imm(NOTE_DEL, 0); a.cmpeq(0, 13); m.bf_far(n_mv)
+    m.pool_jump()
+    arena_end(e_bad)
+    block_irq()
+    a.mov_rm_rn(11, 2); a.mov_rm_rn(11, 1); a.add_imm(16, 1); a.mov_rm_rn(5, 3); a.add_imm(4, 3)   # move (idx, end+4) down
+    rl = m.newlabel('nrl'); rx = m.newlabel('nrx'); a.deflabel(rl)
+    a.cmphs(3, 1); a.bt_lbl(rx); a.movl_ld(1, 0); a.movl_st(0, 2); a.add_imm(4, 1); a.add_imm(4, 2); a.bra_lbl(rl); a.nop()
+    a.deflabel(rx)
+    a.movl_ld(8, 0); a.add_imm(-16, 0); a.movl_st(0, 8)
+    m.imm32(PLAYPTR, 1); a.movl_ld(1, 0); a.cmphi(11, 0); rp = m.newlabel('nrp'); a.bf_lbl(rp); a.add_imm(-16, 0); a.movl_st(0, 1)
+    a.deflabel(rp); a.ldc_sr(13)
+    a.mov_imm(ST_OK, 14); a.bra_lbl(rep_); a.nop()
+    m.pool_jump()
+
+    # ---- MOVE: new tick, new place among the other events ----
+    a.deflabel(n_mv)
+    rx_v(43, 5, 12); a.cmphs(6, 12); m.bt_far(e_bad)
+    a.mov_rm_rn(7, 1); a.mov_imm(0, 4); m.imm32(EV_END, 3)                                # r4 = new idx
+    sl = m.newlabel('nsl'); sn = m.newlabel('nsn'); sx = m.newlabel('nsx'); a.deflabel(sl)
+    a.cmpeq(11, 1); a.bt_lbl(sn)
+    a.movl_ld(1, 0); a.cmpeq(3, 0); a.bt_lbl(sx); a.cmpgt(12, 0); a.bt_lbl(sx); a.add_imm(1, 4)
+    a.deflabel(sn); a.add_imm(16, 1); a.bra_lbl(sl); a.nop()
+    a.deflabel(sx)
+    a.mov_rm_rn(4, 5); a.shll2(5); a.shll2(5); a.add_rr(7, 5)                             # r5 = new place
+    m.imm32(EVB, 1); a.movl_st(12, 1)                                                     # event with its new tick
+    block_irq()
+    later = m.newlabel('nlt'); wr = m.newlabel('nwr')
+    a.cmphi(11, 5); a.bt_lbl(later); a.cmpeq(11, 5); a.bt_lbl(wr)
+    a.mov_rm_rn(11, 1); a.mov_rm_rn(11, 2); a.add_imm(16, 2)                              # earlier: [new, old) up 16
+    el2 = m.newlabel('nel2'); ee2 = m.newlabel('nee2'); a.deflabel(el2)
+    a.cmphi(5, 1); a.bf_lbl(ee2); a.add_imm(-4, 1); a.add_imm(-4, 2); a.movl_ld(1, 0); a.movl_st(0, 2); a.bra_lbl(el2); a.nop()
+    a.deflabel(ee2)
+    m.imm32(PLAYPTR, 3); a.movl_ld(3, 0); a.cmphs(5, 0); a.bf_lbl(wr); a.cmphs(0, 11); a.bf_lbl(wr)   # new <= P <= old
+    a.add_imm(16, 0); a.movl_st(0, 3); a.bra_lbl(wr); a.nop()
+    a.deflabel(later)
+    a.mov_rm_rn(11, 2); a.mov_rm_rn(11, 1); a.add_imm(16, 1)                              # later: (old, new] down 16
+    ll = m.newlabel('nll'); lx = m.newlabel('nlx'); a.deflabel(ll)
+    a.cmphi(2, 5); a.bf_lbl(lx); a.movl_ld(1, 0); a.movl_st(0, 2); a.add_imm(4, 1); a.add_imm(4, 2); a.bra_lbl(ll); a.nop()
+    a.deflabel(lx)
+    m.imm32(PLAYPTR, 3); a.movl_ld(3, 0); a.cmphi(11, 0); a.bf_lbl(wr); a.cmphs(0, 5); a.bf_lbl(wr)   # old < P <= new
+    a.add_imm(-16, 0); a.movl_st(0, 3)
+    a.deflabel(wr); put_evb(); a.ldc_sr(13)
+    a.mov_rm_rn(4, 9); a.mov_imm(ST_OK, 14); a.bra_lbl(rep_); a.nop()
+    m.pool_jump()
+
+    for lbl, st_ in ((e_bad, ST_BAD), (e_seq, ST_SEQ), (e_full, ST_FULL), (e_diff, ST_DIFF), (e_play, ST_PLAY)):
+        a.deflabel(lbl); a.mov_imm(st_, 14); a.bra_lbl(rep_); a.nop()
+    a.deflabel(rep_)
+    a.movb_st(14, 10); a.add_imm(1, 10)
+    a.mov_rm_rn(9, 1)
+    for _ in range(3):
+        a.mov_rm_rn(1, 0); a.and_imm(0x7F); a.movb_st(0, 10); a.add_imm(1, 10); a.shlr2(1); a.shlr2(1); a.shlr2(1); a.shlr(1)
     a.movl_pool('ms_chk', 2); a.jmp(2); a.nop()
     m.pool_jump()
 
@@ -408,6 +569,11 @@ def inactive_and_subs(m):
     c18 = m.newlabel('c18'); a.mov_imm(0x18, 0); a.cmpeq(0, 13); m.bt_far(c18)
     a.mov_imm(0x40, 0); a.cmpeq(0, 13); n40 = m.newlabel('n40'); a.bf_lbl(n40); a.movl_pool('ms_act', 2); a.jmp(2); a.nop()   # lontano: salto assoluto
     a.deflabel(n40)
+    nnt = m.newlabel('nnt'); ynt = m.newlabel('ynt')                                    # v13: NOTE_ADD / DEL / MOVE
+    for c_ in (NOTE_ADD, NOTE_DEL, NOTE_MOVE): a.mov_imm(c_, 0); a.cmpeq(0, 13); a.bt_lbl(ynt)
+    a.bra_lbl(nnt); a.nop()
+    a.deflabel(ynt); a.movl_pool('ms_note', 2); a.jmp(2); a.nop()
+    a.deflabel(nnt)
     a.mov_imm(0x10, 0); a.cmpeq(0, 13); m.bf_far(cx)
     rp(VER); a.movl_pool(cend, 2); a.jmp(2); a.nop()
     m.pool_jump()
@@ -717,6 +883,7 @@ def inactive_and_subs(m):
     a.deflabel('ms_mx'); a.ldsl_pr(); a.rts(); a.nop()
     m.pool_jump()
     sys_subs(m)
+    note_subs(m)
     a.deflabel('ms_end')
 pg.on_inactive(inactive_and_subs)
 
@@ -1044,6 +1211,109 @@ if __name__ == '__main__':
     assert nf8 == cnt[1] and cnt[1] > 50, (nf8, cnt)
     print("  ok v12 gara con l'OS: %d byte F8 dell'OS fra i pezzi, tutti fuori dai pacchetti; %d PEEK giuste (ripetute intere)"
           % (cnt[1], nrep))
+    # ---- v13 (duncehat) tests: NOTE_ADD / NOTE_DEL / NOTE_MOVE on a fake arena (current sequence + one after it) ----
+    from testseq import make_seq
+    SEQA, SEQB = make_seq(), make_seq(bars=4, track=2)
+    def arena_put(blocks):
+        img = b''.join(blocks) + bytes(4); buf, off = e._region(ARENA_LO); buf[off:off + len(img)] = img
+    def arena_ok(blocks):
+        img = b''.join(blocks) + bytes(4); buf, off = e._region(ARENA_LO); return bytes(buf[off:off + len(img)]) == img
+    def evs_of(blk): return [blk[EV_OFF + 16 * i:EV_OFF + 16 * i + 16] for i in range((len(blk) - EV_OFF) // 16 - 1)]
+    def blk_with(blk, evs):
+        b_ = bytearray(blk[:EV_OFF]) + b''.join(evs) + blk[-16:]; struct.pack_into('<I', b_, 0, len(b_)); return bytes(b_)
+    def tick(x): return struct.unpack('<I', x[:4])[0]
+    def evaddr(i): return ARENA_LO + EV_OFF + 16 * i
+    def nib(bs): return sum(([x >> 4, x & 15] for x in bs), [])
+    def nreq(cmd, rid, body, bad_chk=False):
+        msg = [0x7D, cmd, rid] + body; x = 0
+        for b_ in msg[1:]: x ^= b_
+        return [0xF0] + msg + [(x ^ (1 if bad_chk else 0)) & 0x7F, 0xF7]
+    def nask(cmd, rid, body, bad_chk=False):
+        srun[1] = 0; r = ask(nreq(cmd, rid, body, bad_chk), cmd + 1, nf=12); x = 0
+        for b_ in r[1:-1]: x ^= b_
+        assert r[2] == rid and r[-1] == x & 0x7F and len(r) == 8, r
+        return r[3], r[4] | r[5] << 7 | r[6] << 14, srun[1]
+    def m_add(evs, ev_):
+        j = 0
+        while j < len(evs) and tick(evs[j]) <= tick(ev_): j += 1
+        return evs[:j] + [ev_] + evs[j:], j
+    def m_move(evs, i, t):
+        rest = evs[:i] + evs[i + 1:]; j = 0
+        while j < len(rest) and tick(rest[j]) <= t: j += 1
+        rest.insert(j, struct.pack('<I', t) + evs[i][4:]); return rest, j
+    def m_play(P, i, j):
+        if j > i and evaddr(i) < P <= evaddr(j): return P - 16
+        if j < i and evaddr(j) <= P <= evaddr(i): return P + 16
+        return P
+    SQ = v(ARENA_LO, 5)
+    h.ram_w8(LED_MASK0, 0x02); h.ram_w8(LED_PLAY_ON, 0)                     # PLAY LED (9): mask[0] = 0x02, off
+    arena_put([SEQA, SEQB]); h.ram_w32(CURSEQ, ARENA_LO); P0 = evaddr(10); h.ram_w32(PLAYPTR, P0)
+    E0 = evs_of(SEQA); nb = len(SEQA) + len(SEQB)
+    # ADD before the play pointer, DEL it again: back to the start, byte for byte
+    new = struct.pack('<IBBBBH6x', 100, 1, 0x90, 60, 99, 24); E1, j = m_add(E0, new); assert j < 10, j
+    st_, idx, irq_add = nask(NOTE_ADD, 50, SQ + nib(new))
+    assert (st_, idx) == (0, j) and arena_ok([blk_with(SEQA, E1), SEQB]) and h.ram_r32(PLAYPTR) == P0 + 16, (st_, idx, j)
+    st_, idx, irq_del = nask(NOTE_DEL, 51, SQ + v(j, 3) + nib(new))
+    assert (st_, idx) == (0, j) and arena_ok([SEQA, SEQB]) and h.ram_r32(PLAYPTR) == P0, (st_, idx)
+    # ADD after the play pointer (pointer stays), at the very end, and on a tick shared with other events (goes after them)
+    for t_, rid in ((2000, 52), (3071, 53), (tick(E0[20]), 54)):
+        E = evs_of(e._region(ARENA_LO)[0][e._region(ARENA_LO)[1]:][:struct.unpack('<I', bytes(e._region(ARENA_LO)[0][e._region(ARENA_LO)[1]:][:4]))[0]])
+        new = struct.pack('<IBBBBH6x', t_, 1, 0x90, 61, 90, 12); E2, j = m_add(E, new); P = h.ram_r32(PLAYPTR)
+        st_, idx, _ = nask(NOTE_ADD, rid, SQ + nib(new))
+        assert (st_, idx) == (0, j) and arena_ok([blk_with(SEQA, E2), SEQB]), (t_, st_, idx, j)
+        assert h.ram_r32(PLAYPTR) == (P + 16 if evaddr(j) <= P else P), t_
+    print("  ok v13 NOTE_ADD / NOTE_DEL: event in the right place (equal ticks: after them), block size +-16, the next")
+    print("     sequence moves along, play pointer follows; ADD then DEL = arena byte for byte as before")
+    # MOVE: later, earlier, same place; the play pointer at several spots
+    arena_put([SEQA, SEQB]); E = list(E0)
+    same = next(i for i in range(1, len(E) - 1) if tick(E[i - 1]) < tick(E[i]) and tick(E[i]) + 1 < tick(E[i + 1]))
+    seen = set()
+    for i, t_, pi, rid in ((same, tick(E0[same]) + 1, same, 66), (3, 1000, 10, 60), (3, 1000, 2, 61), (40, 5, 20, 62),
+                           (40, 5, 41, 63), (60, 3000, 60, 64), (100, 0, 0, 65), (0, 3071, 50, 67)):
+        P = evaddr(pi); h.ram_w32(PLAYPTR, P); E2, j = m_move(E, i, t_)
+        st_, idx, irq_mv = nask(NOTE_MOVE, rid, SQ + v(i, 3) + nib(E[i]) + v(t_, 5))
+        assert (st_, idx) == (0, j) and arena_ok([blk_with(SEQA, E2), SEQB]), (i, t_, st_, idx, j)
+        assert h.ram_r32(PLAYPTR) == m_play(P, i, j), (i, t_, hex(h.ram_r32(PLAYPTR)), hex(m_play(P, i, j)))
+        seen.add((j > i) - (j < i)); E = E2
+    assert seen == {-1, 0, 1}, seen
+    print("  ok v13 NOTE_MOVE: later / earlier / same place, only the events in between move, next sequence untouched,")
+    print("     play pointer follows (8 cases)")
+    # refusals: nothing may change
+    arena_put([SEQA, SEQB]); h.ram_w32(PLAYPTR, P0); n0 = len(E0); good = SQ + v(5, 3) + nib(E0[5])
+    wrong = bytearray(E0[5]); wrong[7] ^= 1
+    for name, cmd, body, want, extra in (
+            ("other sequence", NOTE_DEL, v(ARENA_LO + 16, 5) + v(5, 3) + nib(E0[5]), ST_SEQ, None),
+            ("event changed", NOTE_DEL, SQ + v(5, 3) + nib(wrong), ST_DIFF, None),
+            ("event changed (move)", NOTE_MOVE, SQ + v(5, 3) + nib(wrong) + v(500, 5), ST_DIFF, None),
+            ("bad chk", NOTE_DEL, good, ST_BAD, 'chk'),
+            ("idx = count", NOTE_DEL, SQ + v(n0, 3) + nib(E0[5]), ST_BAD, None),
+            ("short request", NOTE_ADD, SQ + nib(E0[5])[:-1], ST_BAD, None),
+            ("tick = end", NOTE_ADD, SQ + nib(struct.pack('<I', 3072) + E0[5][4:]), ST_BAD, None),
+            ("move to end", NOTE_MOVE, good + v(3072, 5), ST_BAD, None),
+            ("playing (add)", NOTE_ADD, SQ + nib(E0[5]), ST_PLAY, 'play'),
+            ("playing (del)", NOTE_DEL, good, ST_PLAY, 'play'),
+            ("playing (move)", NOTE_MOVE, good + v(9, 5), ST_PLAY, 'play'),
+            ("no sequence", NOTE_DEL, good, ST_SEQ, 'noseq'),
+            ("arena full", NOTE_ADD, SQ + nib(E0[5]), ST_FULL, 'full')):
+        if extra == 'play': h.ram_w8(LED_PLAY_ON, 0x02)
+        if extra == 'noseq': h.ram_w32(CURSEQ, 0)
+        if extra == 'full':                                            # make the next sequence reach the arena's top
+            fb = ARENA_LO + len(SEQA); h.ram_w32(fb, ARENA_HI - 16 - fb); h.ram_w32(ARENA_HI - 16, 0)
+        st_, _, _ = nask(cmd, 70, body, bad_chk=extra == 'chk')
+        h.ram_w8(LED_PLAY_ON, 0); h.ram_w32(CURSEQ, ARENA_LO)
+        if extra == 'full': h.ram_w32(ARENA_LO + len(SEQA), len(SEQB))
+        assert st_ == want and arena_ok([SEQA, SEQB]) and h.ram_r32(PLAYPTR) == P0, (name, st_, want)
+    print("  ok v13 refused without writing: other sequence 1, arena full 2, bad request 3 (chk, length, idx, tick at")
+    print("     the end), event changed 4, PLAY LED on 5")
+    # interrupts blocked: ADD/DEL move everything up to the end of the arena -> measure with 256 KB of sequences after it
+    big = struct.pack('<I', 256 * 1024) + bytes(256 * 1024 - 4)
+    arena_put([SEQA, SEQB, big]); new = struct.pack('<IBBBBH6x', 100, 1, 0x90, 60, 99, 24)
+    st_, j, irq_big = nask(NOTE_ADD, 80, SQ + nib(new)); assert st_ == 0
+    st_, _, irq_bigd = nask(NOTE_DEL, 81, SQ + v(j, 3) + nib(new)); assert st_ == 0 and arena_ok([SEQA, SEQB, big])
+    kb = (len(SEQA) + len(SEQB) + len(big)) / 1024
+    print("  ok v13 interrupts blocked (MPC stopped): ADD %d / DEL %d instr. with %d KB after it (~%d per KB);"
+          % (irq_big, irq_bigd, kb, irq_big / kb))
+    print("     small arena (%d KB): ADD %d, DEL %d, MOVE up to %d" % (nb // 1024, irq_add, irq_del, irq_mv))
     e.step = step0
     if os.environ.get('O5_FIXTURE'):
         import json; json.dump([[0xF0] + p + [0xF7] for p in ALL], open(os.environ['O5_FIXTURE'], 'w'))

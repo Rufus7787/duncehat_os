@@ -12,7 +12,11 @@ on and drags in the velocity lane with a simulated mouse. Then it checks the vir
     4. one lane drag over several notes        5. lane scope: a picked pad row = only that row's notes
     6-8. length: drag a note's right edge (snaps; Shift = free; refused with LIVE EDIT off)
     9-12. move: click = no write; one pad row down = only the note byte; small nudge = only the tick bytes;
-          dragged far = stops at the next event, memory stays sorted
+          dragged far WHILE PLAYING = stops at the next event, memory stays sorted
+    13-21. MIDI Screen v13 (MPC stopped): dragged far = the MPC reorders (NOTE_MOVE), also with another pad;
+          double-click empty = add (picked track), double-click note = remove (memory back byte for byte),
+          Del on a selection, Ctrl+C / click / Ctrl+V = paste; refused: playing (app side and MPC side), changed
+          behind the app's back, old MIDI Screen. After every step the app's copy = a fresh read of the memory.
 """
 import os
 import sys
@@ -301,7 +305,8 @@ diff = changed_offsets(before, blk(), hat)
 assert set(diff) <= {0, 1, 2, 3} and diff, diff
 print(f"ok  nudge in time with Shift: tick {old} -> {want} (bounds {lo}..{hi}), only the tick bytes changed")
 
-# ---- 12. dragged far: stops at the next event (order in memory kept), label says so
+# ---- 12. dragged far while the MPC PLAYS: stops at the next event (order in memory kept), label says so
+L.playing = mpc.playing = True
 before = blk()
 hi = live.move_bounds({hat.ev})[hat.ev][1]
 p0 = mid(hat)
@@ -316,7 +321,187 @@ QTest.mouseRelease(grid, Qt.LeftButton, Qt.ShiftModifier, far)
 wait(lambda: not grid.busy and live.note_event(hat.ev)["tick"] == hi, 10, "blocked move")
 ticks = S.event_ticks(blk()[S.EV_OFF:])
 assert ticks == sorted(ticks), "events out of order!"
-print(f"ok  dragged far: stopped at the next event's tick {hi}, memory still sorted")
+L.playing = mpc.playing = False
+settle(0.6)                                       # (the LED poll sees the stop too)
+print(f"ok  dragged far while playing: stopped at the next event's tick {hi}, memory still sorted")
+
+
+# ---- v13: add / remove / reorder (the virtual MPC answers NOTE_ADD / NOTE_DEL / NOTE_MOVE like MIDI Screen v13)
+def in_sync(what):
+    """The app's copy of the sequence = what a fresh read of the MPC's memory gives."""
+    b = blk()
+    notes, _ = S.parse_events(b[S.EV_OFF:])
+    mine = sorted(({k: n[k] for k in ("tick", "track", "note", "vel", "len", "idx")} for n in live.seq["notes"]),
+                  key=lambda n: n["idx"])
+    fresh = [{k: n[k] for k in ("tick", "track", "note", "vel", "len", "idx")} for n in notes]
+    assert mine == fresh, (what, [(a, c) for a, c in zip(mine, fresh) if a != c][:3], len(mine), len(fresh))
+    assert live.seq["ticks"] == S.event_ticks(b[S.EV_OFF:]), what
+    assert live.seq["head_raw"][:4] == b[:4], (what, "block size")
+    ticks = S.event_ticks(b[S.EV_OFF:])
+    assert ticks == sorted(ticks), (what, "events out of order!")
+    app_notes = sorted((n.ev, n.tick, n.track, n.vel, n.length) for n in grid.pat.notes.values())
+    assert app_notes == sorted((n["idx"], n["tick"], n["track"], n["vel"], n["len"]) for n in notes
+                               if L.pad_for_note(n["note"]) is not None), (what, "grid")
+
+
+def n_events():
+    return S.parse_header(blk()[:S.HEAD_LEN])["events"]
+
+
+def reads():
+    return live.reader.gen
+
+
+assert L.version == 13, L.version
+in_sync("start")
+r0 = reads()
+
+# ---- 13. dragged far while stopped: the MPC reorders (NOTE_MOVE)
+hat = sorted((n for n in grid.pat.notes.values() if n.track == 2), key=lambda n: n.tick)[2]
+old_tick, n0 = hat.tick, n_events()
+lo, hi = live.move_bounds({hat.ev})[hat.ev]
+drag_note(hat, int(200 * grid.ppt), 0, Qt.ShiftModifier)
+wait(lambda: not grid.busy and logs[-1].startswith("Move"), 10, "reorder move")
+moved = [n for n in grid.pat.notes.values() if n.id in grid.sel]
+assert len(moved) == 1 and moved[0].tick == old_tick + 200 and moved[0].tick > hi, (moved, old_tick, hi)
+assert n_events() == n0 and reads() == r0
+in_sync("move far")
+print(f"ok  dragged far, MPC stopped: tick {old_tick} -> {old_tick + 200} past the neighbour ({hi}); the MPC "
+      f"reordered, app copy = memory, no re-read")
+
+# ---- 14. far + another pad in one drag
+hat = moved[0]
+old_pad = hat.pad
+drag_note(hat, -int(150 * grid.ppt), grid.row_h, Qt.ShiftModifier)
+wait(lambda: not grid.busy and logs[-1].startswith("Move"), 10, "reorder + pad")
+moved = [n for n in grid.pat.notes.values() if n.id in grid.sel][0]
+assert moved.pad == old_pad + 1 and moved.tick == old_tick + 50, (moved.pad, moved.tick)
+assert blk()[S.EV_OFF + S.EV_SIZE * moved.ev + 6] == L.note_map[moved.pad]
+in_sync("move far + pad")
+print(f"ok  far + one pad row down: note byte written, then NOTE_MOVE; {logs[-1]!r}")
+
+# ---- 15. double-click an empty spot: add a note on the picked track
+page._focus(2)
+grid.snap = 24
+pad = 20
+grid.scroll_y = pad * grid.row_h - 60                 # bring row 20 into view (the pad panel takes space)
+grid._clamp()
+grid.update()
+t_click = 2 * 96 + 10                                 # bar 1, beat 3 + a bit -> snaps back to beat 3
+pt = QPoint(int(grid.x_of(t_click)), int(grid.y_of(pad) + grid.row_h / 2))
+assert grid.note_at(QPointF(pt)) is None
+before, n0 = blk(), n_events()
+QTest.mouseDClick(grid, Qt.LeftButton, Qt.NoModifier, pt)
+wait(lambda: not grid.busy and logs[-1].startswith("Add"), 10, "add")
+assert n_events() == n0 + 1
+new = [n for n in grid.pat.notes.values() if n.id in grid.sel]
+assert len(new) == 1 and (new[0].tick, new[0].pad, new[0].track, new[0].length) == (192, pad, 2, 24), new
+e = S.parse_events(ev_bytes(blk(), new[0].ev) + bytes(16))[0][0]
+assert (e["tick"], e["track"], e["note"], e["len"]) == (192, 2, L.note_map[pad], 24), e
+in_sync("add")
+print(f"ok  double-click empty spot: note added (track 02, pad {pad + 1}, tick 192 = snapped, length 24, "
+      f"velocity {e['vel']}); {logs[-1]!r}")
+
+# ---- 16. double-click that note: removed, memory back byte for byte
+QTest.mouseDClick(grid, Qt.LeftButton, Qt.NoModifier, mid(new[0]))
+wait(lambda: not grid.busy and logs[-1].startswith("Remove"), 10, "remove")
+assert blk() == before and n_events() == n0
+in_sync("remove")
+print("ok  double-click the note: removed, memory exactly as before the add")
+
+# ---- 17. Del on a selection of 2 notes
+kicks = sorted((n for n in grid.pat.notes.values() if n.track == 1), key=lambda n: n.tick)[:2]
+grid.sel = {n.id for n in kicks}
+n0 = n_events()
+grid.setFocus()
+QTest.keyClick(grid, Qt.Key_Delete)
+wait(lambda: not grid.busy and logs[-1].startswith("Remove 2"), 10, "delete key")
+assert n_events() == n0 - 2
+in_sync("delete 2")
+print(f"ok  Del with 2 selected notes: both removed; {logs[-1]!r}")
+
+# ---- 18. box select (drag on an empty spot), then copy / paste: Ctrl+C, click an empty spot in bar 2, Ctrl+V
+grid.scroll_y = 0                                     # back to the top rows (test 15 scrolled down)
+grid._clamp()
+grid.update()
+t2 = [n for n in grid.pat.notes.values() if n.track == 2]
+row = max({n.pad for n in t2}, key=lambda p_: sum(n.pad == p_ for n in t2))      # the hat row
+src = sorted((n for n in t2 if n.pad == row and n.tick < 192), key=lambda n: n.tick)[:3]
+others = [n for n in grid.pat.notes.values() if n.pad == row and src[0].tick <= n.tick <= src[-1].tick]
+assert sorted(n.id for n in others) == sorted(n.id for n in src), "test needs a row with only these 3 notes there"
+b0 = QPoint(max(int(grid.x_of(src[0].tick) - 3), int(grid.grid_rect().left()) + 1), int(grid.y_of(row) - 2))
+b1 = QPoint(int(grid.x_of(src[-1].tick) + 4), int(grid.y_of(row) + grid.row_h - 6))
+assert grid.note_at(QPointF(b0)) is None
+grid.sel = set()
+before = blk()
+QTest.mousePress(grid, Qt.LeftButton, Qt.NoModifier, b0)
+QTest.mouseMove(grid, QPoint(b0.x() + 6, b0.y() + 2))
+QTest.mouseMove(grid, b1)
+QApplication.sendEvent(grid, QMouseEvent(QEvent.MouseMove, QPointF(b1), QPointF(grid.mapToGlobal(b1)), Qt.NoButton,
+                                         Qt.LeftButton, Qt.NoModifier))
+QTest.mouseRelease(grid, Qt.LeftButton, Qt.NoModifier, b1)
+assert grid.sel == {n.id for n in src}, (len(grid.sel), [n.tick for n in grid.selected()])
+assert blk() == before
+print(f"ok  box select: dragged over {len(src)} hats -> exactly those selected, nothing written")
+QTest.keyClick(grid, Qt.Key_C, Qt.ControlModifier)
+empty = next(p_ for p_ in range(1, 12) if not any(n.pad == p_ for n in grid.pat.notes.values()))
+spot = QPoint(int(grid.x_of(384 + 5)), int(grid.y_of(empty) + grid.row_h / 2))   # empty row, bar 2 (snaps to 384)
+QTest.mouseClick(grid, Qt.LeftButton, Qt.NoModifier, spot)
+assert grid.cursor_tick == 384, grid.cursor_tick
+n0 = n_events()
+QTest.keyClick(grid, Qt.Key_V, Qt.ControlModifier)
+wait(lambda: not grid.busy and logs[-1].startswith(f"Paste {len(src)}"), 10, "paste")
+assert n_events() == n0 + len(src)
+pasted = sorted((n for n in grid.pat.notes.values() if n.id in grid.sel), key=lambda n: n.tick)
+t0 = src[0].tick
+assert [(n.tick, n.pad, n.vel, n.length, n.track) for n in pasted] == \
+       [(384 + s_.tick - t0, s_.pad, s_.vel, s_.length, 2) for s_ in src], pasted
+in_sync("paste")
+grid.grab().save("/tmp/pasted.png")
+print(f"ok  Ctrl+C, click bar 2, Ctrl+V: {len(src)} notes at 384 + their spacing, selected; {logs[-1]!r}")
+
+# ---- 19. refused while playing: the app says so (nothing sent), and the MPC says so too (LED behind)
+before = blk()
+L.playing = mpc.playing = True
+msgs.clear()
+QTest.mouseDClick(grid, Qt.LeftButton, Qt.NoModifier, pt)
+settle(0.3)
+assert blk() == before and any("Stop the MPC first" in m for m in msgs), msgs[-3:]
+L.playing = False                                     # app thinks it stopped; the MPC still plays
+msgs.clear()
+QTest.mouseDClick(grid, Qt.LeftButton, Qt.NoModifier, pt)
+wait(lambda: not grid.busy and any("Not done" in m for m in msgs), 10, "MPC refuses")
+assert blk() == before and any("playing" in m for m in msgs), msgs
+mpc.playing = False
+settle(0.7)
+in_sync("refused while playing")
+print("ok  while playing: refused by the app; and when the app missed it, refused by the MPC (status 5), "
+      "nothing changed")
+
+# ---- 20. a note changed on the MPC behind the app's back: remove is refused before anything is sent
+grid.scroll_y = 0                                     # the hat rows again
+grid._clamp()
+victim = next(n for n in grid.pat.notes.values() if n.ev == pasted[1].ev)
+o = S.EV_OFF + S.EV_SIZE * victim.ev + 7
+mpc.seq_blk[o] ^= 0x01                                # like a step edit of its velocity on the MPC
+before = blk()
+r0 = reads()
+msgs.clear()
+QTest.mouseDClick(grid, Qt.LeftButton, Qt.NoModifier, mid(victim))
+wait(lambda: reads() > r0 and live.seq and not live.reader.busy and not grid.busy, 20, "changed -> re-read")
+assert blk() == before and any("changed on the MPC" in m for m in msgs), msgs
+in_sync("changed behind the app")
+print("ok  note changed on the MPC: nothing removed, the app read the sequence again")
+
+# ---- 21. old MIDI Screen: refused with a hint
+L.version = 12
+msgs.clear()
+before = blk()
+QTest.mouseDClick(grid, Qt.LeftButton, Qt.NoModifier, pt)
+settle(0.3)
+assert blk() == before and any("v13" in m for m in msgs), msgs
+wait(lambda: L.version == 13, 10, "ping again")
+print("ok  MIDI Screen v12: refused ('needs MIDI Screen v13'), version asked again")
 
 # ---- 8. LIVE EDIT off: the edge does nothing
 page._set_live(False)

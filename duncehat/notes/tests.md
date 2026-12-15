@@ -246,3 +246,13 @@ Advanced mode is parked behind `--daw`. Start normally first (read-only):
   'can't pass the next note' (the neighbours in memory are notes of ALL tracks, muted/hidden too) -> big time moves
   need reordering in the MPC: planned as MIDI Screen v13 (add / remove / move commands).
 - 2026-12-15 00:19: **pad move on HW ✔** (drag a note up/down to another pad row: plays the other pad).
+- 2026-12-15 ~01:30: **MIDI Screen v13: NOTE_ADD / NOTE_DEL / NOTE_MOVE** (sdk/addons/wav_midiscreen.py `note_subs`,
+  card file duncehat/build/MIDISCR.WAV, v12 kept as MIDISCR_v12.WAV). Only while the MPC is stopped (PLAY LED off;
+  status 5 otherwise). Same memory moves as Grid Seq (gd_insert / gd_remove); every request carries the sequence
+  address, a chk and (DEL/MOVE) the 16 bytes the app expects. Emulator suite (wav_midiscreen.py): all OK, incl. ADD +
+  DEL = arena byte for byte, MOVE later / earlier / same place, play pointer, refusals 1-5. Interrupts blocked
+  ~2000 instructions per KB moved (ADD/DEL shift everything up to the arena end; fine while stopped).
+  App (seqtrack.py LiveSeq.edit_structure + LiveGrid): MPC stopped + LIVE EDIT: double-click empty = add (picked
+  track, snapped, velocity of the last clicked note, length = snap), double-click note / Del = remove, drag far =
+  NOTE_MOVE (passes other notes; while playing still bounded), Ctrl+C / click a spot / Ctrl+V = paste. The app's copy
+  follows every change (no re-read). Virtual MPC answers v13. test_live_edit.py 22/22 OK. **HW test to do.**

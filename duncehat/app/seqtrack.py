@@ -25,11 +25,12 @@ from PySide6.QtCore import Qt, QObject, QTimer, Signal
 from PySide6.QtWidgets import (QWidget, QVBoxLayout, QHBoxLayout, QLabel, QPushButton, QCheckBox, QListWidget,
                                QListWidgetItem, QSplitter, QScrollBar, QApplication)
 
+import protocol as P
 import seqread as S
 from grid import GridView, pad_label, HEADER_W
 from model import Note, Pattern, Project, PPQ
-from PySide6.QtGui import QPainter, QColor
-from PySide6.QtCore import QRectF, QEvent
+from PySide6.QtGui import QPainter, QColor, QPen
+from PySide6.QtCore import QRectF, QPointF, QEvent
 from theme import C, ui_font
 from progedit import PadPanel
 
@@ -66,6 +67,7 @@ class LiveSeq(QObject):
         self._mute_q = []
         self._mw = None               # mute write in progress
         self._ew = None               # note (event) write in progress
+        self._sw = None               # add / remove / move job in progress (MIDI Screen v13)
         self._pp = None               # last play pointer
         self.anchor = None            # (tick, time) of the last event the MPC played
         self.t_watch = QTimer(self)
@@ -136,7 +138,7 @@ class LiveSeq(QObject):
 
     # ---- watching
     def _watch(self):
-        if not (self.active and self.follow) or self.reader.busy or self._step or self._mw or self._ew:
+        if not (self.active and self.follow) or self.reader.busy or self._step or self._mw or self._ew or self._sw:
             return
         if self.link.recording:
             self.status.emit("MPC recording · live view paused (our messages would be recorded)")
@@ -156,7 +158,7 @@ class LiveSeq(QObject):
         self.link.peek(S.CURSEQ, 4, "seqw:ptr")
 
     def _poll_play(self):
-        if (not (self.active and self.seq and self.link.playing) or self._step or self._mw or self._ew
+        if (not (self.active and self.seq and self.link.playing) or self._step or self._mw or self._ew or self._sw
                 or not self._idle()):
             if not self.link.playing:
                 self.anchor = None
@@ -173,6 +175,9 @@ class LiveSeq(QObject):
             return
         if what.startswith("ew_"):
             self._edit_step(what, d)
+            return
+        if what.startswith("sw_"):
+            self._sw_step(what, d)
             return
         self._step = None
         if d.get("timeout"):
@@ -266,7 +271,7 @@ class LiveSeq(QObject):
         if L.recording:
             self.message.emit("The MPC is recording: no changes now")
             return False
-        if not self.seq or self._mw or self._ew or not changes:
+        if not self.seq or self._mw or self._ew or self._sw or not changes:
             return False
         self._mw = {"todo": sorted(changes.items()), "ok": [], "failed": [], "label": label, "done": done}
         L.peek(S.CURSEQ, 4, "seqw:mw_ptr")
@@ -378,7 +383,7 @@ class LiveSeq(QObject):
         if L.recording:
             self.message.emit("The MPC is recording: no changes now")
             return False
-        if not self.seq or self._mw or self._ew or self.reader.busy:
+        if not self.seq or self._mw or self._ew or self._sw or self.reader.busy:
             self.message.emit("Busy with the MPC (reading or writing): try again in a moment")
             return False
         todo = [(i, dict(ch)) for i, ch in edits if self.note_event(i) is not None and ch]
@@ -481,6 +486,204 @@ class LiveSeq(QObject):
             ew["failed"].append(idx)
         self._edit_next()
 
+    # ---- writing: add / remove notes, and moves past other events (MIDI Screen v13, only while the MPC is stopped)
+    # These change the ORDER of the events in the MPC's memory, which a POKE can't do safely: MIDI Screen v13 shifts
+    # the memory itself (NOTE_ADD / NOTE_DEL / NOTE_MOVE) and checks everything again on its side. Per job: check the
+    # pointer once. Per op:
+    #   add    NOTE_ADD with the 16 new bytes
+    #   del    read the event, compare with the app's copy -> NOTE_DEL with exactly the 16 bytes we read
+    #   move   read the event, compare -> (other pad: POKE the note byte, read it back) -> NOTE_MOVE with the new tick
+    # After each OK the app's copy follows (the event numbers after that spot shift by one), so there is no 13 s
+    # re-read. If the MPC put the event somewhere else than the app expected, the app reads everything again.
+    # op dicts: {"op": "add", "tick", "track", "note", "vel", "len"} / {"op": "del", "n": note dict} /
+    #           {"op": "move", "n": note dict, "tick": new tick, "note": new note number}
+    def can_edit_structure(self):
+        """None when add / remove / move can run now, otherwise the reason (one line for the status bar)."""
+        L = self.link
+        if not L.allow_writes:
+            return "LIVE EDIT is off: switch it on (top right) to change notes on the MPC"
+        if L.recording:
+            return "The MPC is recording: no changes now"
+        if L.playing:
+            return "Stop the MPC first: adding, removing and moving notes past others only works while it's stopped"
+        if (L.version or 0) < P.NOTES_VERSION:
+            have = L.version
+            L.version = None                     # ask again (maybe v13 was loaded since): the next CAPS round pings
+            return (f"Adding / removing notes needs MIDI Screen v{P.NOTES_VERSION} on the MPC (this one says "
+                    f"v{have}): load MIDISCR.WAV from duncehat\\build")
+        if not self.seq or self._mw or self._ew or self._sw or self.reader.busy:
+            return "Busy with the MPC (reading or writing): try again in a moment"
+        return None
+
+    def edit_structure(self, ops, label, done=None):
+        """Run add / del / move ops in order. done(ok ops, failed ops) at the end. False = refused (says why)."""
+        why = self.can_edit_structure()
+        if why:
+            self.message.emit(why)
+            return False
+        if not ops:
+            return False
+        self._sw = {"todo": [dict(o) for o in ops], "ok": [], "failed": [], "label": label, "done": done,
+                    "desync": False}
+        self.link.peek(S.CURSEQ, 4, "seqw:sw_ptr")
+        return True
+
+    def _sw_next(self):
+        sw = self._sw
+        if not sw["todo"]:
+            self._sw_finish()
+            return
+        op = sw["todo"][0]
+        if op["op"] == "add":
+            op["bytes"] = S.event_bytes(op["tick"], op["track"], op["note"], op["vel"], op["len"])
+            self.link.note_add(self.seq["addr"], op["bytes"], "seqw:sw_add")
+            return
+        n = op["n"]
+        if self.note_event(n["idx"]) is not n:         # not in the app's copy any more (removed earlier in this job)
+            sw["todo"].pop(0)
+            sw["failed"].append(op)
+            self._sw_next()
+            return
+        self.link.peek(self._ev_addr(n["idx"]), S.EV_SIZE, "seqw:sw_get")
+
+    def _sw_send(self, op):
+        n, addr = op["n"], self.seq["addr"]
+        if op["op"] == "del":
+            self.link.note_del(addr, n["idx"], op["expected"], "seqw:sw_del")
+        elif op["tick"] == n["tick"]:                  # only the pad changed: done already
+            self._sw["todo"].pop(0)
+            self._sw["ok"].append(op)
+            self._sw_next()
+        else:
+            self.link.note_move(addr, n["idx"], op["expected"], op["tick"], "seqw:sw_move")
+
+    def _sw_finish(self, abort_text=None, reread=True):
+        sw, self._sw = self._sw, None
+        if abort_text:
+            sw["failed"] += sw["todo"]
+            self.message.emit(abort_text)
+        if sw["ok"] and sw["label"]:
+            self.logged.emit(sw["label"] + ("" if not sw["failed"] else f" ({len(sw['failed'])} not done)"))
+        if self.seq:
+            self.status.emit(self.live_text())
+        if sw["done"]:
+            sw["done"](list(sw["ok"]), list(sw["failed"]))
+        if (abort_text and reread) or sw["desync"]:
+            if sw["desync"]:
+                self._dbg("the MPC put an event somewhere else than the app expected -> read again")
+            self.read()
+
+    def _sw_step(self, what, d):
+        sw = self._sw
+        if not sw:
+            return
+        if d.get("timeout"):
+            self._sw_finish("The MPC didn't answer: the change may or may not have happened. Reading the sequence again.")
+            return
+        op = sw["todo"][0] if sw["todo"] else None
+        b = bytes(d.get("bytes") or [])
+        if what == "sw_ptr":
+            if len(b) < 4 or struct.unpack("<I", b[:4])[0] != self.seq["addr"]:
+                self._sw_finish("Another sequence is selected on the MPC: nothing changed, reading it again")
+                return
+            self._sw_next()
+        elif what == "sw_get":
+            n = op["n"]
+            if len(b) < S.EV_SIZE or any(self._get(b, f) != v for f, v in self._expected(n).items()):
+                self._dbg(f"event {n['idx']} not as expected: {b.hex(' ')}")
+                self._sw_finish("The sequence changed on the MPC (that note isn't where the app thought): "
+                                "nothing more changed, reading it again")
+                return
+            op["expected"] = b[:S.EV_SIZE]
+            if op["op"] == "move" and op.get("note") is not None and op["note"] != n["note"]:
+                new = bytearray(op["expected"])
+                new[S.EV_FIELDS["note"][0]] = op["note"]
+                op["new"] = bytes(new)
+                self.link.poke(self._ev_addr(n["idx"]) + S.EV_FIELDS["note"][0], [op["note"]], "seqw:sw_note")
+                return
+            self._sw_send(op)
+        elif what == "sw_note":
+            self.link.peek(self._ev_addr(op["n"]["idx"]), S.EV_SIZE, "seqw:sw_nchk")
+        elif what == "sw_nchk":
+            if b[:S.EV_SIZE] != op["new"]:
+                self._sw_finish("The MPC did not keep the new pad of a moved note: reading the sequence again")
+                return
+            op["n"]["note"] = op["note"]
+            op["expected"] = op["new"]
+            self._sw_send(op)
+        else:                                           # reply to NOTE_ADD / NOTE_DEL / NOTE_MOVE
+            st = d.get("status")
+            if st != P.NOTE_OK:
+                reread = st in (P.NOTE_NOT_CURRENT, P.NOTE_CHANGED)
+                self._sw_finish(f"Not done: {P.NOTE_STATUS.get(st, f'status {st}')}"
+                                + (" · reading the sequence again" if reread else ""), reread=reread)
+                return
+            if what == "sw_add":
+                self._local_add(op, d["idx"])
+            elif what == "sw_del":
+                self._local_del(op["n"])
+            elif what == "sw_move":
+                self._local_move(op["n"], d["idx"], op["tick"])
+            sw["todo"].pop(0)
+            sw["ok"].append(op)
+            self._sw_next()
+
+    # the app's copy follows the MPC (same rules as the MPC: a new tick goes after the events with the same tick)
+    def _place(self, tick, skip=None):
+        j = 0
+        for i, t in enumerate(self.seq["ticks"]):
+            if i == skip:
+                continue
+            if t > tick:
+                break
+            j += 1
+        return j
+
+    def _resized(self, delta):
+        h = bytearray(self.seq["head_raw"])
+        struct.pack_into("<I", h, 0, struct.unpack_from("<I", h, 0)[0] + delta)   # block size: the watch checks it
+        self.seq["head_raw"] = bytes(h)
+        self.seq["notes"].sort(key=lambda m: m["idx"])
+        self.seq["_by_idx"] = None
+
+    def _local_add(self, op, j):
+        seq = self.seq
+        if self._place(op["tick"]) != j:
+            self._sw["desync"] = True
+        seq["ticks"].insert(j, op["tick"])
+        for m in seq["notes"]:
+            if m["idx"] >= j:
+                m["idx"] += 1
+        op["n"] = {"tick": op["tick"], "track": op["track"], "note": op["note"], "vel": op["vel"], "len": op["len"],
+                   "level": 0, "idx": j}
+        seq["notes"].append(op["n"])
+        self._resized(S.EV_SIZE)
+
+    def _local_del(self, n):
+        seq, i = self.seq, n["idx"]
+        seq["ticks"].pop(i)
+        seq["notes"] = [m for m in seq["notes"] if m is not n]
+        for m in seq["notes"]:
+            if m["idx"] > i:
+                m["idx"] -= 1
+        self._resized(-S.EV_SIZE)
+
+    def _local_move(self, n, j, tick):
+        seq, i = self.seq, n["idx"]
+        if self._place(tick, skip=i) != j:
+            self._sw["desync"] = True
+        seq["ticks"].pop(i)
+        seq["ticks"].insert(j, tick)
+        for m in seq["notes"]:
+            if m is n:
+                continue
+            if i < m["idx"] <= j:
+                m["idx"] -= 1
+            elif j <= m["idx"] < i:
+                m["idx"] += 1
+        n["idx"], n["tick"] = j, tick
+        self._resized(0)
+
 
 def build_pattern(seq, link):
     """MPC sequence -> Pattern for the grid (rows = pads of the current program). Returns (pattern, lost notes)."""
@@ -504,8 +707,15 @@ class LiveGrid(GridView):
     LIVE EDIT on:
         velocity lane     drag bars up/down -> on release `edited` ("vel", [(note, old velocity)])
         note right edge   drag = length (snaps; Shift = free) -> on release `edited` ("len", [(note, old length)])
-        note middle       drag up/down = other pad, left/right = time (snaps; Shift = free), but never past the
-                          events next to it in the MPC's memory -> `edited` ("move", [(note, (old tick, old pad))])
+        note middle       drag up/down = other pad, left/right = time (snaps; Shift = free) -> `edited` ("move",
+                          [(note, (old tick, old pad))]). While the MPC plays (or MIDI Screen < v13): never past the
+                          events next to it in the MPC's memory. Stopped + v13: anywhere (the MPC reorders).
+    MIDI Screen v13, MPC stopped (the page does the writing, LiveSeq.edit_structure):
+        double-click empty spot   add a note there (pad row, snapped) on the picked track -> `add_requested`
+        double-click a note       remove it; Del / Backspace = remove the selected notes -> `delete_requested`
+        click an empty spot       puts the paste marker there (dashed line)
+        drag on an empty spot     box select (Shift = add to the selection); works any time, LIVE EDIT or not
+        Ctrl+C / Ctrl+X / Ctrl+V  copy / cut / paste at the marker -> `paste_requested`; Ctrl+A = select all
     The page writes them into the MPC (LiveSeq.write_notes) and puts back what the MPC didn't take.
 
     Velocity lane scope (it got crowded with every note of every track on one strip): the lane's own bars are the
@@ -515,6 +725,11 @@ class LiveGrid(GridView):
     pad_picked = Signal(int)         # a pad name in the left column was clicked
     edited = Signal(str, list)       # field ("vel" / "len"), [(Note, old value), ...] after a drag
     refused = Signal(str)            # an edit that can't happen now (LIVE EDIT off, recording, busy)
+    add_requested = Signal(int, int)     # pad, tick (double-click on an empty spot)
+    delete_requested = Signal(list)      # [Note, ...]
+    paste_requested = Signal(int)        # tick (the paste marker)
+    cursor_tick = None               # paste marker (tick) or None
+    live_clip = []                   # copied notes: [{"dt", "pad", "len", "vel", "track"}]
     busy = False                     # set by the page while a write job runs
     active_pad = None                # velocity lane scope: pad row (None = all pads)
     vel_hint_base = ""               # second line of the lane's label (set by the page: LIVE or read-only)
@@ -540,6 +755,15 @@ class LiveGrid(GridView):
     def paintEvent(self, e):
         self.vel_hint = f"{self.scope_text()}\n{self.vel_hint_base}"
         super().paintEvent(e)
+        if self.cursor_tick is not None:                     # paste marker: dashed line where Ctrl+V pastes
+            g = self.grid_rect()
+            x = self.x_of(self.cursor_tick)
+            if g.left() <= x <= g.right():
+                p = QPainter(self)
+                pen = QPen(QColor(C["accent"]), 1.2, Qt.DashLine)
+                p.setPen(pen)
+                p.drawLine(QPointF(x, g.top()), QPointF(x, g.bottom()))
+                p.end()
         d = self.drag
         if d and (d.get("mode") == "len" or (d.get("mode") == "move" and d.get("started"))):   # a label at the note
             a = d["anchor"]
@@ -623,7 +847,10 @@ class LiveGrid(GridView):
                 self.drag = None
                 return
             d["started"] = True
-            d["bounds"] = self.bounds_for({n.ev for n, _, _ in d["orig"]}) if self.bounds_for else {}
+            # Stopped + MIDI Screen v13: notes may pass others (the MPC reorders them). Otherwise: not past the
+            # neighbouring events in memory (a plain POKE of the tick has to keep the order).
+            d["bounded"] = bool(self.bounds_for) and (self.link.playing or (self.link.version or 0) < P.NOTES_VERSION)
+            d["bounds"] = self.bounds_for({n.ev for n, _, _ in d["orig"]}) if d["bounded"] else {}
         a_tick = next(t for n, t, _ in d["orig"] if n is d["anchor"])
         raw = (pos.x() - d["p0"].x()) / self.ppt
         d["sideways"] = d.get("sideways") or abs(pos.x() - d["p0"].x()) >= 4
@@ -631,8 +858,12 @@ class LiveGrid(GridView):
             dt = 0                                       # straight up/down: keep the time (no snapping onto the grid)
         else:
             dt = int(round(raw)) if free or self.snap <= 1 else self.snap_tick(a_tick + raw) - a_tick
-        lo = max((d["bounds"].get(n.ev, (0, 0))[0] - t for n, t, _ in d["orig"]), default=0)
-        hi = min((d["bounds"].get(n.ev, (0, 0))[1] - t for n, t, _ in d["orig"]), default=0)
+        if d["bounded"]:
+            lo = max((d["bounds"].get(n.ev, (0, 0))[0] - t for n, t, _ in d["orig"]), default=0)
+            hi = min((d["bounds"].get(n.ev, (0, 0))[1] - t for n, t, _ in d["orig"]), default=0)
+        else:                                            # anywhere inside the sequence
+            lo = max((-t for _, t, _ in d["orig"]), default=0)
+            hi = min((self.pat.length - 1 - t for _, t, _ in d["orig"]), default=0)
         d["blocked"] = not lo <= dt <= hi
         dt = max(lo, min(hi, dt))
         dp = self.pad_of(pos.y()) - self.pad_of(d["p0"].y())
@@ -649,7 +880,9 @@ class LiveGrid(GridView):
     def _move_text(self):
         d, a = self.drag, self.drag["anchor"]
         t = f"{self.fmt(a.tick)} · pad {pad_label(a.pad)} · {'free' if d.get('free') else 'snap ' + self.snap_name()}"
-        return t + (" · can't pass the next note" if d.get("blocked") else "")
+        if d.get("blocked") and d.get("bounded"):
+            return t + " · can't pass the next note" + (" (stop the MPC to pass it)" if self.link.playing else "")
+        return t
 
     # ---- mouse
     def mousePressEvent(self, e):
@@ -672,6 +905,7 @@ class LiveGrid(GridView):
                 super().mousePressEvent(e)       # audition the pad
             return
         n = self.note_at(pos) if g.contains(pos) else None
+        before_sel = set(self.sel)
         on_edge = bool(n and e.button() == Qt.LeftButton and n.ev is not None and self.link.allow_writes
                        and self._on_edge(n, pos))
         if n and e.modifiers() & Qt.ShiftModifier and not on_edge:
@@ -679,6 +913,12 @@ class LiveGrid(GridView):
         elif not n or n.id not in self.sel:
             self.sel = {n.id} if n else set()
         self.active_pad = n.pad if n else None
+        if not n and g.contains(pos) and e.button() == Qt.LeftButton:
+            # empty spot: a click puts the paste marker here (on release), a drag draws a selection box
+            shift = bool(e.modifiers() & Qt.ShiftModifier)
+            if shift:
+                self.sel = before_sel
+            self.drag = {"mode": "box", "p0": pos, "p1": pos, "base": before_sel if shift else set(), "moved": False}
         self.picked.emit(n)
         if on_edge and self._can_edit("Length"):
             ids = self.sel if n.id in self.sel else {n.id}
@@ -696,7 +936,15 @@ class LiveGrid(GridView):
 
     def mouseReleaseEvent(self, e):
         d, self.drag = self.drag, None
-        if d and d.get("mode") == "audition":
+        if d and d.get("mode") == "box":
+            if not d["moved"]:                       # a click, not a drag: paste marker here
+                pos = e.position()
+                self.cursor_tick = max(0, min(self.pat.length - 1, self.snap_tick(self.tick_of(pos.x()), "floor")))
+            else:
+                k = len(self.sel)
+                self.message.emit(f"{k} note{'s' * (k != 1)} selected" + (" · Ctrl+C to copy, Del to remove"
+                                                                         if k else ""))
+        elif d and d.get("mode") == "audition":
             self.drag = d
             super().mouseReleaseEvent(e)
             self.drag = None
@@ -717,7 +965,16 @@ class LiveGrid(GridView):
 
     def mouseMoveEvent(self, e):
         m = self.drag.get("mode") if self.drag else None
-        if m == "vel":
+        if m == "box":
+            d, pos = self.drag, e.position()
+            d["p1"] = pos
+            d["moved"] = d["moved"] or abs(pos.x() - d["p0"].x()) >= 4 or abs(pos.y() - d["p0"].y()) >= 4
+            if d["moved"]:
+                r = QRectF(d["p0"], pos).normalized()
+                self.sel = set(d["base"]) | {n.id for n in self.visible_notes()
+                                             if n.ev is not None and r.intersects(self.note_rect(n))}
+            self.update()
+        elif m == "vel":
             self._vel_paint(e.position())
             self.update()
         elif m == "len":
@@ -735,7 +992,20 @@ class LiveGrid(GridView):
                 self.setCursor(Qt.PointingHandCursor if n else Qt.ArrowCursor)
 
     def mouseDoubleClickEvent(self, e):
-        pass
+        """Double-click: on an empty spot = add a note there, on a note = remove it (the page checks the rest)."""
+        pos = e.position()
+        if e.button() != Qt.LeftButton or not self.grid_rect().contains(pos):
+            return
+        self.drag = None
+        n = self.note_at(pos)
+        if n is not None:
+            if n.ev is not None:
+                self.delete_requested.emit([n])
+            return
+        pad = self.pad_of(pos.y())
+        if 0 <= pad < 48:
+            t = max(0, min(self.pat.length - 1, self.snap_tick(self.tick_of(pos.x()), "floor")))
+            self.add_requested.emit(pad, t)
 
     def _shift_changed(self, e):
         d = self.drag
@@ -759,7 +1029,32 @@ class LiveGrid(GridView):
             self.picked.emit(None)
             self.update()
             return
-        e.ignore()
+        if self.drag:
+            e.ignore()
+            return
+        k, ctrl = e.key(), bool(e.modifiers() & Qt.ControlModifier)
+        sel = [n for n in self.selected() if n.ev is not None]
+        if k in (Qt.Key_Delete, Qt.Key_Backspace) and sel:
+            self.delete_requested.emit(sel)
+        elif ctrl and k == Qt.Key_A:
+            self.sel = {n.id for n in self.visible_notes()}
+            self.update()
+        elif ctrl and k in (Qt.Key_C, Qt.Key_X) and sel:
+            t0 = min(n.tick for n in sel)
+            self.live_clip = [{"dt": n.tick - t0, "pad": n.pad, "len": n.length, "vel": n.vel, "track": n.track}
+                              for n in sorted(sel, key=lambda n: n.tick)]
+            self.message.emit(f"{len(sel)} note{'s' * (len(sel) > 1)} copied · click where they go, Ctrl+V")
+            if k == Qt.Key_X:
+                self.delete_requested.emit(sel)
+        elif ctrl and k == Qt.Key_V:
+            if not self.live_clip:
+                self.refused.emit("Nothing copied yet: select notes, Ctrl+C")
+            elif self.cursor_tick is None:
+                self.refused.emit("Click an empty spot first (dashed line): Ctrl+V pastes there")
+            else:
+                self.paste_requested.emit(self.cursor_tick)
+        else:
+            e.ignore()
 
 
 # ------------------------------------------------------------------ track list
@@ -909,7 +1204,10 @@ class SeqTrackPage(QWidget):
         self.tracks.currentItemChanged.connect(self._row_picked)
         ll.addWidget(self.tracks, 1)
         hint = QLabel("Click a track to highlight it.\nM = mute · S = solo (Ctrl+click: more tracks)\n"
-                      "Dashed notes = muted track · L1…L12 = 12 LEVELS")
+                      "Dashed notes = muted track · L1…L12 = 12 LEVELS\n"
+                      "Drag on an empty spot = select (Shift: add)\n"
+                      "MPC stopped + LIVE EDIT: double-click = add note\n(on the picked track) / remove note · Del\n"
+                      "Ctrl+C, click a spot, Ctrl+V = paste there")
         hint.setStyleSheet(f"color: {C['text_dim']};")
         ll.addWidget(hint)
         left.setMinimumWidth(230)
@@ -969,6 +1267,11 @@ class SeqTrackPage(QWidget):
         self.grid.edited.connect(self._write_notes)
         self.grid.bounds_for = lambda evs: self.live.move_bounds(evs)
         self.grid.refused.connect(self.message)
+        self.grid.add_requested.connect(self._add_note)
+        self.grid.delete_requested.connect(self._delete_notes)
+        self.grid.paste_requested.connect(self._paste)
+        self._last_track = None                  # track / velocity of the last clicked note: new notes use them
+        self._last_vel = 127
         P = self.pads.live
         P.logged.connect(self.logged)
         P.message.connect(self.message)
@@ -1212,6 +1515,14 @@ class SeqTrackPage(QWidget):
                 label = f"{name} {old} → {n.vel if kind == 'vel' else n.length} · {where}"
         else:
             label = f"{name} of {len(edits)} notes on the MPC" if kind != "move" else f"Move {len(edits)} notes on the MPC"
+        if kind == "move" and self._needs_reorder(edits):
+            ops = [{"op": "move", "n": self.live.note_event(n.ev), "tick": n.tick, "note": self.link.note_map[n.pad]}
+                   for n, _ in edits]
+            if not self._structure(ops, label, select=True):
+                for n, old in edits:
+                    self._restore(kind, n, old)
+                g.update()
+            return
         back = {n.ev: (n, old) for n, old in edits}
         started = self.live.write_notes([(n.ev, self._changes(kind, n, old)) for n, old in edits], label,
                                         done=lambda ok, failed: self._write_done(kind, back, ok, failed))
@@ -1234,9 +1545,103 @@ class SeqTrackPage(QWidget):
             self._pick_note(sel[0])                       # the info line shows the new value
         g.update()
 
+    # ---- add / remove / reorder (MIDI Screen v13, MPC stopped): LiveSeq.edit_structure
+    def _needs_reorder(self, edits):
+        """Does a move pass other events in the MPC's memory (then the MPC has to reorder: NOTE_MOVE)?"""
+        bounds = self.live.move_bounds({n.ev for n, _ in edits})
+        return any(not bounds[n.ev][0] <= n.tick <= bounds[n.ev][1] for n, _ in edits if n.ev in bounds)
+
+    def _structure(self, ops, label, select=False):
+        ops = [o for o in ops if o["op"] == "add" or o.get("n") is not None]
+        if not ops:
+            return False
+        started = self.live.edit_structure(ops, label, done=lambda ok, failed: self._structure_done(ok, failed, select))
+        if started:
+            self.grid.busy = True
+            self.message.emit(f"{label} · writing to the MPC…")
+        return started
+
+    def _structure_done(self, ok, failed, select):
+        g = self.grid
+        g.busy = False
+        keep = {o["n"]["idx"] for o in ok if select and o["op"] in ("add", "move") and o.get("n")}
+        self._refresh(keep)
+        if ok and not failed:
+            self.message.emit(f"Done on the MPC ({len(ok)} note{'s' * (len(ok) > 1)})")
+
+    def _refresh(self, select_idx=()):
+        """The app's copy changed (add / remove / reorder): draw it again, keep zoom, scroll and the picked track."""
+        seq = self.live.seq
+        if not seq:
+            self._rebuild()
+            return
+        p, _lost = build_pattern(seq, self.link)
+        focus = self.grid.focus_track
+        self.holder.patterns = [p]
+        self.holder.current = 0
+        self._fill_tracks()
+        self._focus(focus)
+        self.grid.sel = {n.id for n in p.notes.values() if n.ev in set(select_idx)}
+        self.grid._clamp()
+        self.grid._sync_bars()
+        self.grid.update()
+
+    def _track_for_new(self):
+        """The track new notes go on: the picked track in the list, else the track of the last clicked note."""
+        seq = self.live.seq
+        for t in (self.grid.focus_track, self._last_track):
+            if t is not None and seq and t in seq["tracks"]:
+                return t
+        return None
+
+    def _add_note(self, pad, tick):
+        g = self.grid
+        track = self._track_for_new()
+        if track is None:
+            self.message.emit("Pick a track first (click it in the track list): the new note goes on that track")
+            return
+        length = max(1, min(g.snap if g.snap > 1 else PPQ // 4, self.live.length - tick))
+        op = {"op": "add", "tick": tick, "track": track, "note": self.link.note_map[pad], "vel": self._last_vel,
+              "len": length}
+        self._structure([op], f"Add · Track {track:02d} pad {pad_label(pad)} at {g.fmt(tick)} · velocity "
+                              f"{self._last_vel}", select=True)
+
+    def _delete_notes(self, notes):
+        g = self.grid
+        notes = [n for n in notes if n.ev is not None and self.live.note_event(n.ev)]
+        if not notes:
+            return
+        if len(notes) == 1:
+            n = notes[0]
+            label = f"Remove · Track {n.track:02d} pad {pad_label(n.pad)} at {g.fmt(n.tick)}"
+        else:
+            label = f"Remove {len(notes)} notes on the MPC"
+        self._structure([{"op": "del", "n": self.live.note_event(n.ev)} for n in notes], label)
+
+    def _paste(self, t0):
+        g = self.grid
+        end = self.live.length
+        fallback = self._track_for_new()
+        ops, skipped = [], 0
+        for c in g.live_clip:
+            t = t0 + c["dt"]
+            track = c["track"] if self.live.seq and c["track"] in self.live.seq["tracks"] else fallback
+            if t >= end or track is None:
+                skipped += 1
+                continue
+            ops.append({"op": "add", "tick": t, "track": track, "note": self.link.note_map[c["pad"]], "vel": c["vel"],
+                        "len": max(1, min(c["len"], end - t))})
+        if not ops:
+            self.message.emit("Nothing to paste there (past the end of the sequence, or pick a track first)")
+            return
+        label = f"Paste {len(ops)} note{'s' * (len(ops) > 1)} at {g.fmt(t0)}"
+        if self._structure(ops, label, select=True) and skipped:
+            self.message.emit(f"{label} · {skipped} left out (past the end / no track)")
+
     def _pick_note(self, n):
         if n:
             self.pads.select_pad(n.pad)          # its pad's sound settings in the panel
+            self._last_track, self._last_vel = n.track, n.vel
         if not n:
             self.info.setText("Click a note to see what it is.")
             return

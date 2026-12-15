@@ -16,6 +16,15 @@ PING, PONG, PEEK, PEEK_R, POKE, POKE_R, EVENT, EVENT_R, CAPS, CAPS_R = range(0x1
 HELLO = 0x20
 VIEW = 0x30
 ACTION, ACTION_R = 0x40, 0x41
+# ---- MIDI Screen v13 (duncehat): add / remove / move one event of the CURRENT sequence, only while the MPC is stopped.
+# Requests carry the sequence address the app read and a chk; DEL / MOVE also carry the 16 bytes the app expects at
+# that event (the MPC compares them before it touches anything). Reply: status + where the event is now (event number).
+NOTE_ADD, NOTE_ADD_R, NOTE_DEL, NOTE_DEL_R, NOTE_MOVE, NOTE_MOVE_R = range(0x1A, 0x20)
+NOTE_OK, NOTE_NOT_CURRENT, NOTE_FULL, NOTE_BAD, NOTE_CHANGED, NOTE_PLAYING = range(6)
+NOTE_STATUS = {NOTE_OK: "ok", NOTE_NOT_CURRENT: "another sequence is selected on the MPC",
+               NOTE_FULL: "the MPC's sequence memory is full", NOTE_BAD: "the MPC refused the request (bad request)",
+               NOTE_CHANGED: "that note changed on the MPC", NOTE_PLAYING: "the MPC is playing (stop it first)"}
+NOTES_VERSION = 13               # MIDI Screen version that knows NOTE_ADD / NOTE_DEL / NOTE_MOVE
 
 # ---- OS event types and key codes (sdk/mpcmod.py EVCODE: "event code", not the matrix id) ----
 EV_PRESS, EV_RELEASE, EV_WHEEL, EV_PAD = 2, 3, 6, 0x38
@@ -180,6 +189,10 @@ def decode(data):
         if chk(data, 1, n - 1) != data[n - 1]:
             return {"type": "bad"}
         return {"type": "reply", "cmd": cmd, "id": data[2], "result": data[3]}
+    if cmd in (NOTE_ADD_R, NOTE_DEL_R, NOTE_MOVE_R) and n >= 8:
+        if chk(data, 1, n - 1) != data[n - 1]:
+            return {"type": "bad"}
+        return {"type": "reply", "cmd": cmd, "id": data[2], "status": data[3], "idx": num7(data, 4, 3)}
     if cmd == VIEW and n >= 9:
         if chk(data, 1, n - 1) != data[n - 1]:
             return {"type": "bad"}
@@ -255,8 +268,34 @@ def encode_action(rid, view, action, arg):
     return body + [chk(body, 1, len(body))]
 
 
+def _nibbles(ev):
+    out = []
+    for x in bytes(ev)[:16]:
+        out += [x >> 4, x & 0x0F]
+    return out
+
+
+def encode_note_add(rid, seq, ev):
+    """NOTE_ADD 0x1A: put the 16-byte event `ev` into sequence block `seq` (where its tick belongs)."""
+    body = [OPEN500, NOTE_ADD, rid & 0x7F] + enc7(seq, 5) + _nibbles(ev)
+    return body + [chk(body, 1, len(body))]
+
+
+def encode_note_del(rid, seq, idx, expected):
+    """NOTE_DEL 0x1C: remove event number idx, only if its 16 bytes are still `expected`."""
+    body = [OPEN500, NOTE_DEL, rid & 0x7F] + enc7(seq, 5) + enc7(idx, 3) + _nibbles(expected)
+    return body + [chk(body, 1, len(body))]
+
+
+def encode_note_move(rid, seq, idx, expected, tick):
+    """NOTE_MOVE 0x1E: give event idx (still `expected`) a new tick; the MPC puts it where that tick belongs."""
+    body = [OPEN500, NOTE_MOVE, rid & 0x7F] + enc7(seq, 5) + enc7(idx, 3) + _nibbles(expected) + enc7(tick, 5)
+    return body + [chk(body, 1, len(body))]
+
+
 def reply_for(cmd):
-    return {PING: PONG, PEEK: PEEK_R, POKE: POKE_R, EVENT: EVENT_R, CAPS: CAPS_R, ACTION: ACTION_R}[cmd]
+    return {PING: PONG, PEEK: PEEK_R, POKE: POKE_R, EVENT: EVENT_R, CAPS: CAPS_R, ACTION: ACTION_R,
+            NOTE_ADD: NOTE_ADD_R, NOTE_DEL: NOTE_DEL_R, NOTE_MOVE: NOTE_MOVE_R}[cmd]
 
 
 # ------------------------------------------------------------------ MPC500 default pad notes

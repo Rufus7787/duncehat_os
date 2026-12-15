@@ -105,6 +105,13 @@ def event_ticks(raw):
     return ticks
 
 
+def event_bytes(tick, track, note, vel, length, level=0):
+    """A new 16-byte note event (for MIDI Screen v13 NOTE_ADD). The unknown bytes stay 0, like Open500's Grid Seq
+    writes them (its notes play fine on the real MPC)."""
+    return struct.pack(EVENT_FMT, tick, track, TYPE_NOTE, note, max(1, min(127, vel)), max(1, min(0xFFFF, length)),
+                       0, level, bytes(4))
+
+
 # ------------------------------------------------------------------ talking to the MPC
 class SeqReader(QObject):
     """Reads the current sequence step by step. Each step = one PEEK; the next one goes out when its reply is in,

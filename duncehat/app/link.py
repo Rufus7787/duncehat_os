@@ -217,6 +217,12 @@ class LinkWorker(QThread):
             body = P.encode_ping(r.rid)
         elif r.kind == "action":
             body = P.encode_action(r.rid, *r.args)
+        elif r.kind == "note_add":
+            body = P.encode_note_add(r.rid, *r.args)
+        elif r.kind == "note_del":
+            body = P.encode_note_del(r.rid, *r.args)
+        elif r.kind == "note_move":
+            body = P.encode_note_move(r.rid, *r.args)
         else:
             return
         r.sent_at = time.perf_counter()
@@ -534,6 +540,17 @@ class Link(QObject):
     def poke(self, addr, data, tag):
         """Write up to 32 bytes of the MPC's RAM (never flash). Only for code that checks allow_writes first."""
         self._req("poke", (addr, list(data)), tag, tries=2, timeout=0.6)
+
+    # MIDI Screen v13: add / remove / move a note in the current sequence (seqtrack.py LiveSeq.edit_structure).
+    # tries=1 on purpose: if the reply got lost, sending it again could add the note twice. A timeout = read again.
+    def note_add(self, seq, ev, tag):
+        self._req("note_add", (seq, bytes(ev)), tag, tries=1, timeout=2.0)
+
+    def note_del(self, seq, idx, expected, tag):
+        self._req("note_del", (seq, idx, bytes(expected)), tag, tries=1, timeout=2.0)
+
+    def note_move(self, seq, idx, expected, tick, tag):
+        self._req("note_move", (seq, idx, bytes(expected), tick), tag, tries=1, timeout=2.0)
 
     def _subscribe(self):
         """MIDI Screen v11 publishes pad names, mixer and memory only while an app asks CAPS now and then."""
