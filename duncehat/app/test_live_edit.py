@@ -33,6 +33,8 @@ from PySide6.QtWidgets import QApplication
 import link as LK
 import seqread as S
 from theme import C
+from grid import pad_label
+from seqtrack import note_map_for
 
 app = QApplication(sys.argv)
 
@@ -415,6 +417,7 @@ in_sync("remove")
 print("ok  double-click the note: removed, memory exactly as before the add")
 
 # ---- 17. Del on a selection of 2 notes
+page._focus(1)                                        # highlight track 01: only its notes can be picked
 kicks = sorted((n for n in grid.pat.notes.values() if n.track == 1), key=lambda n: n.tick)[:2]
 grid.sel = {n.id for n in kicks}
 n0 = n_events()
@@ -436,6 +439,7 @@ others = [n for n in grid.pat.notes.values() if n.pad == row and src[0].tick <= 
 assert sorted(n.id for n in others) == sorted(n.id for n in src), "test needs a row with only these 3 notes there"
 b0 = QPoint(max(int(grid.x_of(src[0].tick) - 3), int(grid.grid_rect().left()) + 1), int(grid.y_of(row) - 2))
 b1 = QPoint(int(grid.x_of(src[-1].tick) + 4), int(grid.y_of(row) + grid.row_h - 6))
+page._focus(2)                                        # highlight track 02: the box picks its notes
 assert grid.note_at(QPointF(b0)) is None
 grid.sel = set()
 before = blk()
@@ -634,6 +638,256 @@ for t, v in saved.items():
     trs[t]["program"] = v
 page._pads_context()
 print(f"ok  PADS context: '{ctx.text()}'; warns for a highlighted track with another program and for OFF")
+
+# ---- 27. move one pad's notes to another track (only the track byte, read-compare-write-verify per note)
+page._set_live(True)
+wait(lambda: not live.reader.busy and not grid.busy and live._ew is None, 10, "idle")
+src_t = listed[0]
+src_notes = [n for n in grid.pat.notes.values() if n.track == src_t and n.ev is not None]
+pad = src_notes[0].pad
+moving = [n for n in src_notes if n.pad == pad]
+evs = sorted(n.ev for n in moving)
+asked, answer = [], [False]
+page._confirm = lambda text: (asked.append(text), answer[0])[1]
+before = blk()
+msgs.clear()
+page._move_to_track(moving, 40)                       # track 40 has no notes (its record is read first)
+wait(lambda: asked or any("nothing" in m for m in msgs), 8, "asked")
+settle(0.3)
+assert blk() == before and asked and "track 40" in asked[0], (asked, msgs)
+print(f"ok  move to empty track 40: record read, warning shown ({asked[0].splitlines()[-1][:70]}…), 'no' = unchanged")
+
+answer[0] = True
+msgs.clear()
+page._move_to_track(moving, 40)
+wait(lambda: any("now on track 40" in m for m in msgs), 15, "moved")
+after = blk()
+diff = [i for i in range(len(after)) if after[i] != before[i]]
+want = [S.EV_OFF + S.EV_SIZE * e + 4 for e in evs]
+assert diff == want and all(after[i] == 40 for i in want), (diff, want)
+assert 40 in page.rows and all(n.track == 40 for n in grid.pat.notes.values() if n.ev in evs)
+in_sync("moved to track 40")
+print(f"ok  {len(evs)} notes of pad {pad_label(pad)} moved {src_t:02d} -> 40: only their track bytes changed, "
+      "track 40 now in the list")
+
+asked.clear()
+other = next(t for t in sorted(page.rows) if t != 40)
+page._move_to_track([n for n in grid.pat.notes.values() if n.ev in evs], other)
+wait(lambda: all(n.track == other for n in grid.pat.notes.values() if n.ev in evs), 15, "moved back")
+assert asked and "OFF" in asked[0], asked              # from OFF track 40 back to a Demo_Kit track: asked
+in_sync("moved back")
+asked.clear()
+one = next(n for n in grid.pat.notes.values() if n.track == listed[1] and n.ev is not None)
+page._move_to_track([one], listed[2])
+wait(lambda: one.ev is not None and live.note_event(one.ev)["track"] == listed[2], 15, "same-program move")
+assert not asked, asked                               # same program + type: no question
+in_sync("moved between Demo_Kit tracks")
+print(f"ok  back from OFF track 40 to {other:02d}: asked (OFF); {listed[1]:02d} -> {listed[2]:02d} "
+      "(both Demo_Kit): no question")
+
+# ---- 28. right-click menu: pad name -> select its notes; then "Move N selected notes to track" -> move_requested
+from PySide6.QtGui import QContextMenuEvent
+shown = []
+grid._popup = lambda menu, at: shown.append(menu)    # don't open a real (blocking) menu: keep it to look at
+
+
+def actions(menu):
+    out = []
+    for act in menu.actions():
+        out.append(act)
+        if act.menu():
+            out += actions(act.menu())
+    return out
+
+
+page._focus(listed[1])
+grid.sel = set()
+p2 = next(n.pad for n in grid.pat.notes.values() if n.track == listed[1])
+y = next(y for y in range(int(grid.grid_rect().top()) + 1, int(grid.grid_rect().bottom())) if grid.pad_of(y) == p2)
+grid.contextMenuEvent(QContextMenuEvent(QContextMenuEvent.Mouse, QPoint(20, y), grid.mapToGlobal(QPoint(20, y))))
+sel_act = next(x for x in actions(shown[-1]) if x.text().startswith(f"Select pad {pad_label(p2)}'s notes on track"))
+sel_act.trigger()
+picked_now = [n for n in grid.selected()]
+assert picked_now and all(n.pad == p2 and n.track == listed[1] for n in picked_now), picked_now
+got = []
+grid.move_requested.disconnect()
+grid.move_requested.connect(lambda ns, t: got.append((ns, t)))
+grid.contextMenuEvent(QContextMenuEvent(QContextMenuEvent.Mouse, QPoint(400, 200), grid.mapToGlobal(QPoint(400, 200))))
+move_act = next(x for x in actions(shown[-1]) if x.text().startswith("D12"))
+assert "Move" in shown[-1].actions()[-1].text() or any("Move" in x.text() for x in shown[-1].actions())
+move_act.trigger()
+assert got and got[0][1] == 48 and len(got[0][0]) == len(picked_now)
+print(f"ok  right-click pad {pad_label(p2)} -> {len(picked_now)} notes selected; right-click -> 'Move … to track' "
+      "-> D12 = track 48 asked")
+
+# ---- 29. copy notes to another (empty) track: exact duplicates added there, originals untouched
+assert any(x.text().startswith("Copy") for x in shown[-1].actions()), [x.text() for x in shown[-1].actions()]
+grid.move_requested.disconnect()
+grid.move_requested.connect(page._move_to_track)
+src = [n for n in grid.pat.notes.values() if n.track == listed[1] and n.ev is not None]
+pad = src[0].pad
+src = [n for n in src if n.pad == pad]
+orig = sorted((live.note_event(n.ev)["tick"], live.note_event(n.ev)["note"], live.note_event(n.ev)["vel"],
+               live.note_event(n.ev)["len"], live.note_event(n.ev)["level"]) for n in src)
+L.playing = True                                      # like the PLAY LED: adding notes is refused
+msgs.clear()
+before = blk()
+page._copy_to_track(src, 41)
+settle(0.3)
+assert blk() == before and any("Stop the MPC" in m for m in msgs), msgs
+L.playing = False
+asked.clear()
+answer[0] = True
+n0 = n_events()
+page._copy_to_track(src, 41)
+wait(lambda: n_events() == n0 + len(src) and not grid.busy and live._sw is None, 20, "copied")
+settle(0.3)
+notes_now, _ = S.parse_events(blk()[S.EV_OFF:])
+on41 = sorted((n["tick"], n["note"], n["vel"], n["len"], n["level"]) for n in notes_now if n["track"] == 41)
+still = sorted((n["tick"], n["note"], n["vel"], n["len"], n["level"]) for n in notes_now
+               if n["track"] == listed[1] and n["note"] == live.note_event(src[0].ev)["note"])
+assert on41 == orig and still == orig, (on41, orig, still)
+assert 41 in page.rows and asked                      # track 41 is OFF -> asked first, now in the list
+in_sync("copied to 41")
+print(f"ok  copy {len(src)} notes of pad {pad_label(pad)} {listed[1]:02d} -> 41: refused while playing; stopped: "
+      "exact duplicates on 41 (tick/note/vel/len/12 LEVELS), originals kept")
+
+# ---- 29b. copy to a track that already has notes
+tgt = listed[2]
+src = [n for n in grid.pat.notes.values() if n.track == listed[1] and n.ev is not None and n.pad == pad]  # fresh:
+cnt0 = sum(1 for n in grid.pat.notes.values() if n.track == tgt)                         # event numbers moved
+asked.clear()
+n0 = n_events()
+page._copy_to_track(src, tgt)
+wait(lambda: n_events() == n0 + len(src) and not grid.busy and live._sw is None, 20, "copied to used track")
+settle(0.3)
+notes_now, _ = S.parse_events(blk()[S.EV_OFF:])
+on_t = sorted((n["tick"], n["note"], n["vel"], n["len"], n["level"]) for n in notes_now
+              if n["track"] == tgt and n["note"] == live.note_event(src[0].ev)["note"])
+assert all(o in on_t for o in orig), (orig, on_t)
+assert sum(1 for n in grid.pat.notes.values() if n.track == tgt) == cnt0 + len(src)
+assert grid.focus_track == tgt, grid.focus_track     # the target is highlighted (copies lie on the originals)
+in_sync("copied to used track")
+print(f"ok  copy to track {tgt:02d} (has notes): +{len(src)} events on the MPC, track count {cnt0} -> "
+      f"{cnt0 + len(src)}")
+
+# ---- 30. narrow notes: the note itself = move, the length grip sits just after it
+page._focus(None)
+grid.sel = set()
+nn = next(n for n in grid.pat.notes.values() if n.ev is not None and n.length <= 24)
+
+
+def press_mode(pt):
+    QTest.mousePress(grid, Qt.LeftButton, Qt.NoModifier, pt)
+    mode = (grid.drag or {}).get("mode")
+    QTest.mouseRelease(grid, Qt.LeftButton, Qt.NoModifier, pt)
+    settle(0.2)
+    return mode
+
+
+def show(note, width_px):
+    grid.auto_fit = False
+    grid.ppt = width_px / note.length
+    grid.scroll_x = max(0, note.tick - 40 / grid.ppt)
+    grid.scroll_y = max(0, note.pad - 3)
+    grid._clamp()
+    grid.update()
+    settle(0.1)
+    return grid.note_rect(next(m for m in grid.pat.notes.values() if m.ev == note.ev))
+
+
+before = blk()
+r = show(nn, 4.0)
+y = int(r.center().y())
+assert press_mode(QPoint(int(r.center().x()), y)) == "move", "narrow note: middle should move"
+assert press_mode(QPoint(int(r.right()) + 3, y)) == "len", "narrow note: just after it should be length"
+r = show(nn, 60.0)
+assert press_mode(QPoint(int(r.center().x()), y := int(r.center().y()))) == "move"
+assert press_mode(QPoint(int(r.right()) - 2, y)) == "len"
+assert blk() == before, "a press without dragging wrote something"
+grid.fit()
+print("ok  narrow note (4 px): body = move, grip just after = length; wide note (60 px): middle = move, end = "
+      "length; no drag = nothing written")
+
+# ---- 31. each track's notes on ITS OWN program's pad rows (HW 2026-12-15: rows jumped when the MPC changed program)
+import protocol as P
+other_map = P.DEFAULT_NOTES[1:48] + P.DEFAULT_NOTES[:1]          # same notes, every pad shifted by one
+mpc.add_program("Other_Kit", other_map)
+t3 = listed[2]
+o = S.TRACK_OFF + S.TRACK_SIZE * t3 + 0x11
+mpc.seq_blk[o:o + 16] = b"Other_Kit".ljust(16, b"\0")             # track t3 now plays Other_Kit
+page._read_again()
+wait(lambda: live.seq is not None and not live.reader.busy and page.maps.note_map("Other_Kit") is not None
+     and not page.maps.busy, 30, "re-read + program maps")
+settle(0.5)
+
+
+def rows(track):
+    return sorted((n.tick, n.pad) for n in grid.pat.notes.values() if n.track == track)
+
+
+def want(track, table):
+    return sorted((e["tick"], table.index(e["note"])) for e in live.seq["notes"] if e["track"] == track
+                  and e["note"] in table)
+
+
+assert page.maps.note_map("Demo_Kit") == list(P.DEFAULT_NOTES[:48])
+assert rows(t3) == want(t3, other_map), "track 3 not on Other_Kit's rows"
+assert rows(listed[0]) == want(listed[0], list(P.DEFAULT_NOTES[:48]))
+before1 = rows(listed[0])
+L.note_map = list(other_map)                          # the MPC switches to Other_Kit (its current program)
+L.state_changed.emit()
+settle(0.5)
+assert rows(listed[0]) == before1, "track 1's notes moved when the MPC's current program changed"
+assert rows(t3) == want(t3, other_map)
+page._focus(t3)
+pad = 20
+tick = next(t for t in range(0, live.length, 24) if all(e["tick"] != t for e in live.seq["notes"]))
+n0 = n_events()
+page._add_note(pad, tick)
+wait(lambda: n_events() == n0 + 1 and live._sw is None, 15, "add on track 3")
+added = [e for e in S.parse_events(blk()[S.EV_OFF:])[0] if e["tick"] == tick and e["track"] == t3]
+assert added and added[0]["note"] == other_map[pad], (added, other_map[pad])
+in_sync("own program maps")
+L.note_map = list(P.DEFAULT_NOTES[:48])
+L.state_changed.emit()
+print(f"ok  track {t3:02d} plays Other_Kit: its notes on Other_Kit's rows, track {listed[0]:02d} stays on Demo_Kit's "
+      f"rows when the MPC's program changes; add on {t3:02d} pad {pad} wrote note {other_map[pad]} (Other_Kit's)")
+
+# ---- 32. Rufus' test: copy a row onto another track, highlight that track, select all + Delete
+#          -> only the copies go; the originals lying exactly under them stay
+page._focus(listed[0])
+L.playing = False
+orig_notes = [n for n in grid.pat.notes.values() if n.track == listed[0] and n.ev is not None]
+row = orig_notes[0].pad
+orig_notes = [n for n in orig_notes if n.pad == row]
+answer[0] = True
+n0 = n_events()
+page._copy_to_track(orig_notes, listed[1])
+wait(lambda: n_events() == n0 + len(orig_notes) and live._sw is None and not grid.busy, 20, "copy for stack test")
+settle(0.3)
+page._focus(listed[1])                                # highlight the copies' track
+QTest.keyClick(grid, Qt.Key_A, Qt.ControlModifier)    # select all
+assert grid.selected() and all(n.track == listed[1] for n in grid.selected())
+r = grid.note_rect(next(n for n in grid.pat.notes.values() if n.track == listed[0] and n.pad == row))
+grid.sel = set()                                      # a box over the stacked row: only the highlighted track's notes
+QTest.mousePress(grid, Qt.LeftButton, Qt.NoModifier, QPoint(int(r.left()) - 3, int(r.top()) - 2))
+QTest.mouseMove(grid, QPoint(int(grid.grid_rect().right()) - 2, int(r.bottom()) + 2))
+QTest.mouseRelease(grid, Qt.LeftButton, Qt.NoModifier, QPoint(int(grid.grid_rect().right()) - 2, int(r.bottom()) + 2))
+picked_box = grid.selected()
+assert picked_box and all(n.track == listed[1] for n in picked_box), [n.track for n in picked_box]
+copies = [n for n in grid.pat.notes.values() if n.track == listed[1] and n.pad == row]
+grid.sel = {n.id for n in copies}
+n1 = n_events()
+QTest.keyClick(grid, Qt.Key_Delete)
+wait(lambda: n_events() == n1 - len(copies) and live._sw is None and not grid.busy, 20, "delete copies")
+settle(0.3)
+left = sorted(e["tick"] for e in live.seq["notes"] if e["track"] == listed[0] and e["note"] ==
+              note_map_for(listed[0], live.seq, L, page.maps)[row])
+assert left == sorted(n.tick for n in orig_notes), "originals were touched"
+in_sync("stacked delete")
+print(f"ok  stacked copies on track {listed[1]:02d}: highlighted -> Ctrl+A and a box pick only track {listed[1]:02d}; "
+      f"Delete removed the {len(copies)} copies, track {listed[0]:02d}'s originals untouched")
 
 L.stop()
 print("ALL OK")

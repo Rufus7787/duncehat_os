@@ -67,7 +67,15 @@ class VirtualMPC:
         for p in range(48):
             prog[0x18 + p * 0xA4 + 0x71] = 1                      # filter type: lowpass
             prog[0x18 + p * 0xA4 + 0x90] = 50                     # pan: centre
-        self.prog = prog
+        self.prog = prog                 # program #0; add_program() appends more right after it (like the real RAM)
+
+    def add_program(self, name, pad_notes):
+        """Another program in RAM (index = how many there were), with its own name and pad -> note table."""
+        prog = bytearray(P.PROG_STRIDE)
+        prog[4:20] = name.encode()[:16].ljust(16, b"\0")
+        prog[P.PAD_TO_NOTE:P.PAD_TO_NOTE + 48] = bytes(pad_notes[:48])
+        self.prog += prog
+        return len(self.prog) // P.PROG_STRIDE - 1
 
     # ---------------------------------------------------------------- io
     def take_output(self):

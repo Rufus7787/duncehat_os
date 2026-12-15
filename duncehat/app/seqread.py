@@ -57,7 +57,10 @@ def parse_header(b):
 
 def parse_track(b):
     """One 0x30-byte track record -> dict."""
-    return {"name": cstr(b[0:16]), "program": cstr(b[0x11:0x21]), "muted": bool(b[0x29] & MUTE_BIT)}
+    return {"name": cstr(b[0:16]), "program": cstr(b[0x11:0x21]), "muted": bool(b[0x29] & MUTE_BIT),
+            "type": b[0x24] if len(b) > 0x24 else 0,        # 0 DRUM, 1 MIDI (confirmed on HW)
+            "chan": b[0x25] if len(b) > 0x25 else 0,        # MIDI channel, 0 = OFF
+            "b22": b[0x22] if len(b) > 0x22 else None}      # unknown: program index? (2 on DJ-Hip_Set tracks)
 
 
 def level_index(v):

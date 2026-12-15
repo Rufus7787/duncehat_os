@@ -31,15 +31,18 @@ TYPE_OFF, CHAN_OFF, FLAGS_OFF = 0x24, 0x25, 0x29        # found with this tool 2
 
 
 def list_all(mpc, seq):
-    """Name, type, MIDI channel and mute of every track: 48 x one PEEK of 0x2A bytes (name ... flags)."""
+    """Name, program, type, MIDI channel and mute of every track: 48 x one PEEK of 0x2A bytes (name ... flags).
+    Also +0x22 / +0x23 (unknown; +0x22 might be the program's index: compare with prog_probe / the PADS panel)."""
     sending = []
-    print(f"{'trk':>3}  {'name':16} {'type':5} {'MIDI':4} muted")
+    print(f"{'trk':>3}  {'name':16} {'program':16} +22 +23 {'type':5} {'MIDI':4} muted")
     for t in range(1, 49):
         rec = mpc.peek(seq + TRACK_OFF + TRACK_SIZE * t, FLAGS_OFF + 1)   # up to and including the flags byte
         name = rec[:16].split(b"\0")[0].decode("ascii", "replace")
         typ = "MIDI" if rec[TYPE_OFF] == 1 else "DRUM" if rec[TYPE_OFF] == 0 else f"?{rec[TYPE_OFF]:02X}"
         ch = rec[CHAN_OFF]
-        print(f"{t:3}  {name:16} {typ:5} {('ch ' + str(ch)) if ch else 'OFF':4} {'M' if rec[FLAGS_OFF] & 0x80 else ''}")
+        prog = rec[0x11:0x21].split(b"\0")[0].decode("ascii", "replace")
+        print(f"{t:3}  {name:16} {prog:16} {rec[0x22]:3} {rec[0x23]:3} {typ:5} {('ch ' + str(ch)) if ch else 'OFF':4} "
+              f"{'M' if rec[FLAGS_OFF] & 0x80 else ''}")
         if ch:
             sending.append(t)
     print(f"\ntracks that send to MIDI OUT (channel not OFF): {sending if sending else 'none'}")
