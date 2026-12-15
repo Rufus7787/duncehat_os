@@ -1454,6 +1454,7 @@ class SeqTrackPage(QWidget):
         vsplit.setStretchFactor(0, 1)
         vsplit.setSizes([560, 285])
         self.pads_btn.toggled.connect(self.pads.setVisible)
+        self.pads.live.status.connect(lambda _t: self._pads_context())   # a program was (re)read
 
         split = QSplitter(Qt.Horizontal)
         split.addWidget(left)
@@ -1580,6 +1581,34 @@ class SeqTrackPage(QWidget):
         for num, row in getattr(self, "rows", {}).items():
             row.set_mpc(num == self.link.mpc_track)
 
+    def _track_prog(self, t):
+        """Program name stored in track t's record, None when we don't have the record (track without notes)."""
+        seq = self.live.seq
+        tr = seq["tracks"].get(t) if seq and t is not None else None
+        return tr.get("program") if tr else None
+
+    def _pads_context(self):
+        """Tell (in the PADS panel) whose program it edits. The panel always edits the MPC's CURRENT program (that's
+        what the pads play), which is the program of the MPC's current track."""
+        live, mpc, focus = self.pads.live, self.link.mpc_track, self.grid.focus_track
+        if mpc is None or live.prog is None:
+            self.pads.set_context("")
+            return
+        name = live.prog_name or f"#{live.prog}"
+        own = self._track_prog(mpc)
+        if own is not None and own.strip().upper() == "OFF":
+            self.pads.set_context(f"MPC track {mpc:02d} has no program (OFF). The pads still play program {name}: "
+                                  "changes here go to that program.", warn=True)
+            return
+        if focus is not None and focus != mpc:
+            theirs = self._track_prog(focus)
+            if theirs is not None and theirs != (own or live.prog_name):
+                self.pads.set_context(f"Showing {name} (the MPC's track {mpc:02d}). Highlighted track {focus:02d} "
+                                      f"uses {theirs}: click it with 'click = select on MPC' on to edit that one.",
+                                      warn=True)
+                return
+        self.pads.set_context(f"Program {name} · track {mpc:02d}" + (f" ({own})" if own and own != name else ""))
+
     def _mpc_track_check(self):
         """Track changed on the MPC -> badge it and focus it here (same as clicking it in the list)."""
         t = self.link.mpc_track
@@ -1587,6 +1616,7 @@ class SeqTrackPage(QWidget):
             return
         self._mpc_seen = t
         self._mark_mpc()
+        self._pads_context()
         if t in self.rows:
             self._focus(t)
         else:
@@ -1728,6 +1758,7 @@ class SeqTrackPage(QWidget):
 
     def _focus(self, num, from_list=False):
         self.grid.focus_track = num
+        self._pads_context()
         if not from_list:
             self.tracks.blockSignals(True)
             self.tracks.setCurrentRow(-1)

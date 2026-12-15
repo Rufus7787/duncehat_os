@@ -352,6 +352,9 @@ class PadPanel(QWidget):
         top.addStretch(1)
         top.addWidget(self.state)
         left.addLayout(top)
+        self.context = QLabel("")                 # whose program this is (set by the SEQ + TRACK page)
+        self.context.setWordWrap(True)
+        left.addWidget(self.context)
         grid = QGridLayout()
         grid.setSpacing(3)
         self.pad_btns = []
@@ -444,6 +447,11 @@ class PadPanel(QWidget):
         link.state_changed.connect(self._enable)
         self._enable()
         self.pad_btns[0].setChecked(True)
+
+    def set_context(self, text, warn=False):
+        """One line about whose program the panel shows; warn = orange (it's not the one you might expect)."""
+        self.context.setText(text)
+        self.context.setStyleSheet(f"color: {C['danger'] if warn else C['text_dim']};")
 
     def set_active(self, on):
         self.live.active = on

@@ -32,6 +32,7 @@ from PySide6.QtWidgets import QApplication
 
 import link as LK
 import seqread as S
+from theme import C
 
 app = QApplication(sys.argv)
 
@@ -613,6 +614,26 @@ settle(0.8)
 assert mpc.track == listed[2] and grid.focus_track == listed[0]
 page.sel_cb.setChecked(True)
 print("ok  'click = select on MPC' off: highlight only, MPC untouched")
+
+# ---- 26. PADS panel says whose program it edits (always the MPC's current one)
+wait(lambda: page.pads.live.prog is not None, 5, "pad panel read")
+mpc.track = listed[0]
+wait(lambda: L.mpc_track == listed[0], 5, "mpc track")
+page._focus(listed[0])
+ctx = page.pads.context
+assert f"track {listed[0]:02d}" in ctx.text() and "danger" not in ctx.styleSheet() and C["danger"] not in ctx.styleSheet(), ctx.text()
+trs = live.seq["tracks"]
+saved = {t: trs[t]["program"] for t in listed}
+trs[listed[1]]["program"] = "OTHER_PGM"
+page._focus(listed[1])                                # highlighted, but not selected on the MPC
+assert "OTHER_PGM" in ctx.text() and C["danger"] in ctx.styleSheet(), ctx.text()
+trs[listed[0]]["program"] = "OFF"
+page._focus(listed[0])
+assert "OFF" in ctx.text() and C["danger"] in ctx.styleSheet(), ctx.text()
+for t, v in saved.items():
+    trs[t]["program"] = v
+page._pads_context()
+print(f"ok  PADS context: '{ctx.text()}'; warns for a highlighted track with another program and for OFF")
 
 L.stop()
 print("ALL OK")
