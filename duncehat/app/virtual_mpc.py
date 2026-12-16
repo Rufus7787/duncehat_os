@@ -50,7 +50,8 @@ class VirtualMPC:
     def __init__(self):
         self.out = []
         self.seq_counter = 0
-        self.seq = 1
+        self.seq_num = 1                 # current sequence number (P.CUR_SEQ on the real MPC; MAIN 'Sq:' field)
+        self.next_seq = None             # MAIN wheel while playing: queued, like the real 'next sequence'
         self.bar, self.beat = 1, 1
         self.playing = False
         self.rec = self.overdub = False
@@ -78,7 +79,6 @@ class VirtualMPC:
         self.seq_addr = seqread.ARENA_LO + 0x1B120
         self.seq_blk = bytearray(seqread.demo_block(P.DEFAULT_NOTES))
         self.seq_blk[seqread.NUM_OFF] = 1
-        self.seq_num = 1                 # current sequence number (P.CUR_SEQ on the real MPC)
         # more sequences BEFORE the current one, so the arena is a real chain of blocks (sequences panel):
         # in creation order, not number order, like the OS keeps them
         self.arena_pre = demo_arena(self.seq_addr - seqread.ARENA_LO)
@@ -412,8 +412,10 @@ class VirtualMPC:
                 self.bar = max(1, self.bar + delta)
             elif self.field == 1:
                 self.tempo = max(30.0, min(300.0, self.tempo + delta * 0.1 * (10 if self.shift else 1)))
+            elif self.playing:                                   # real MPC: queued as 'next sequence'
+                self.next_seq = max(1, min(99, (self.next_seq or self.seq_num) + delta))
             else:
-                self.seq = max(1, min(99, self.seq + delta))
+                self.seq_num = max(1, min(99, self.seq_num + delta))
         elif self.page == "TRACK":
             if self.trk_field == 0:
                 # like the real OS: one wheel message moves this field at most a few tracks (HW 2026-12-15)
@@ -481,7 +483,7 @@ class VirtualMPC:
         if p == "MAIN":
             row0 = f"{self.bar:03d}.{self.beat:02d} \x01:{self.tempo:5.1f} {b}"
             mark = "R" if self.rec else "O" if self.overdub else "-"
-            row1 = f"Sq:{self.seq:02d}{mark}Sequence{self.seq:02d}"
+            row1 = f"Sq:{self.seq_num:02d}{mark}Sequence{self.seq_num:02d}"
             cursor = [2, 13, 20][self.field]
             return row0 + row1, cursor
         if p == "MODE":

@@ -940,22 +940,27 @@ def track_at(codes, cursor):
     return None
 
 
-class TrackSelect(QObject):
-    """Make the MPC select a track, the way a person would: press [TRACK], check on the LCD that the cursor is on
-    the current track's number, turn the DATA wheel. Every step is checked by reading the MPC's current track
-    (P.CUR_TRACK) back:
+class FieldSelect(QObject):
+    """Make the MPC change one number field the way a person would: press the page key, check on the LCD that the
+    cursor is on that field, turn the DATA wheel. Every step is checked by reading the MPC's own number back
+    (ADDR, a u16 in RAM):
 
-        1. never while REC / OVERDUB is on
-        2. after [TRACK] the cursor must be on the current track (A1 = 1 ... D12 = 48), else the wheel is not touched
-        3. the wheel first goes ONE step; only if the track moved by exactly 1 (= the cursor really is on the track
-           field) the rest follows. If it didn't move: one step back (undo whatever we nudged) and stop.
-        4. read back; wrong -> correct (max 3 times)
+        1. never while REC / OVERDUB is on (subclasses may refuse more, see `_refuse`)
+        2. after the page key the cursor must be on the field showing the current value, else the wheel is not
+           touched (a subclass may first walk the cursor there with the cursor keys, see `_walk`)
+        3. the wheel first goes ONE step; only if the value moved by exactly 1 (= the cursor really is on our field)
+           the rest follows. If it didn't move: one step back (undo whatever we nudged) and stop.
+        4. read back; wrong -> correct (batches of single clicks, give up after 2 batches without progress)
 
-    `select(t)` while a selection is running just changes the target: the running job aims at the new track."""
+    `select(v)` while a selection is running just changes the target: the running job aims at the new value.
+    Subclasses: TrackSelect ([TRACK], track 1..48) and SeqSelect ([SEQUENCE], sequence 1..99)."""
 
     done = Signal(bool, str)              # ok, message
-    WAIT_LCD = 1.5                        # s: how long we wait for the LCD after pressing [TRACK]
-    SETTLE = 150                          # ms between a wheel turn and reading the track back (the OS needs a moment)
+    KEY, ADDR, LO, HI = None, None, 1, 1
+    NOUN, TAG = "value", "fsel:"
+    WAIT_LCD = 1.5                        # s: how long we wait for the field on the LCD after pressing KEY
+    SETTLE = 150                          # ms between a wheel turn and reading the value back (the OS needs a moment)
+    BATCH = 8                             # wheel clicks per round, then read back (the OS's event queue is small)
 
     def __init__(self, link):
         super().__init__()
@@ -969,28 +974,53 @@ class TrackSelect(QObject):
         link.display.connect(self._on_display)
         link.peek_reply.connect(self._on_reply)
 
+    # ---- what subclasses fill in
+    def _cur(self):
+        """The MPC's value as the app knows it now (read with the LEDs)."""
+        raise NotImplementedError
+
+    def _store(self, v):
+        raise NotImplementedError
+
+    def _field_value(self, codes, cursor):
+        """The value the cursor sits on, if it is our field; None = cursor not on it (yet)."""
+        raise NotImplementedError
+
+    def _refuse(self, v):
+        """Text = don't start (and why); None = go ahead."""
+        if self.link.recording:
+            return f"MPC is recording: not switching to {self.NOUN} {v:02d} (never while recording)"
+        return None
+
+    def _walk(self, codes, cursor):
+        """Cursor not on our field: press a cursor key to get it there? True = pressed one (wait for the screen)."""
+        return False
+
+    # ---- the job
     @property
     def busy(self):
         return self.step is not None
 
-    def select(self, t):
+    def select(self, v):
         L = self.link
-        if L.recording:
-            self.done.emit(False, f"MPC is recording: not switching to track {t:02d} (never while recording)")
+        why = self._refuse(v)
+        if why:
+            self.done.emit(False, why)
             return
         if not L.connected:
-            self.done.emit(False, "MPC not connected: can't select the track there")
+            self.done.emit(False, f"MPC not connected: can't select the {self.NOUN} there")
             return
-        self.want = t
+        self.want = v
         if self.busy:
             return                        # the running job picks up the new target
-        if L.mpc_track == t:
-            self.done.emit(True, f"MPC is already on track {t:02d}")
+        if self._cur() == v:
+            self.done.emit(True, f"MPC is already on {self.NOUN} {v:02d}")
             return
         self.tries = 0
+        self.moves = 0
+        self.hold = 0.0
         self.step = "lcd"
-        self.t0 = time.time()
-        L.tap("TRACK")
+        L.tap(self.KEY)
         self.timer.start(int(self.WAIT_LCD * 1000))
 
     def _lcd_text(self):
@@ -1002,28 +1032,21 @@ class TrackSelect(QObject):
 
     def _on_display(self, codes, cursor):
         self.lcd = (list(codes), cursor)
-        if self.step != "lcd":
+        if self.step != "lcd" or time.time() < self.hold:
             return
-        n = track_at(codes, cursor)
-        cur = self.link.mpc_track
-        if n is None and cur is not None and self._on_track_label(codes, cursor, cur):
-            n = cur                       # digits blanked by the cursor blink ('Tr:B--'), but it is the track field
-        if n is None or not 1 <= n <= 48 or (cur is not None and n != cur):
-            return                        # not (yet) the track field: wait for the next screen or the timeout
+        n = self._field_value(codes, cursor)
+        cur = self._cur()
+        if n is None or not self.LO <= n <= self.HI or (cur is not None and n != cur):
+            if self._walk(codes, cursor):              # pressed a cursor key: look again once the screen changed
+                self.moves += 1
+                self.hold = time.time() + 0.25
+                self.timer.start(int(self.WAIT_LCD * 1000))
+            return                        # not (yet) our field: wait for the next screen or the timeout
         self.start = n
         if n == self.want:
             self._finish(True)
             return
         self._turn(1 if self.want > n else -1, "probe")
-
-    @staticmethod
-    def _on_track_label(codes, cursor, cur):
-        """Cursor right after 'Tr:' on the bank letter of the current track (A = 1..12, B = 13..24, ...)."""
-        txt = "".join(chr(c) if 32 <= c < 127 else " " for c in codes)
-        return (3 <= cursor < len(txt) and txt[cursor - 3:cursor] == "Tr:"
-                and txt[cursor] == "ABCD"[(cur - 1) // 12])
-
-    BATCH = 8                             # wheel clicks per round, then read back (the OS's event queue is small)
 
     def _turn(self, delta, next_step):
         if self.link.recording:
@@ -1032,22 +1055,22 @@ class TrackSelect(QObject):
         self.step = next_step
         self.timer.stop()
         delta = max(-self.BATCH, min(self.BATCH, delta))
-        self.link.wheel_steps(delta)      # single clicks: one big wheel message moves this field only a few tracks
+        self.link.wheel_steps(delta)      # single clicks: one big wheel message moves a field only a few steps
         self.last_delta = delta
         QTimer.singleShot(self.SETTLE + 40 * abs(delta), self._read)   # ~40 ms per click to send it
 
     def _read(self):
         if self.busy:
-            self.link.peek(P.CUR_TRACK, 2, "seqt:" + self.step)
+            self.link.peek(self.ADDR, 2, self.TAG + self.step)
             self.timer.start(1500)
 
     def _on_reply(self, tag, d):
-        if not tag.startswith("seqt:") or tag[5:] != self.step:
+        if not tag.startswith(self.TAG) or tag[len(self.TAG):] != self.step:
             return
         self.timer.stop()
         b = d.get("bytes") or []
         if d.get("timeout") or len(b) < 2:
-            self._finish(False, "no answer when reading the track back")
+            self._finish(False, f"no answer when reading the {self.NOUN} back")
             return
         v = b[0] | b[1] << 8
         if self.step == "probe":
@@ -1060,7 +1083,7 @@ class TrackSelect(QObject):
                     self._turn(self.want - v, "check")         # field confirmed: the rest in one go
             else:
                 self.link.wheel_steps(-self.last_delta)        # undo the one step, whatever it changed
-                self._finish(False, f"one DATA step didn't change the track (still {v:02d}): stepped back. "
+                self._finish(False, f"one DATA step didn't change the {self.NOUN} (still {v:02d}): stepped back. "
                                     f"MPC screen was {self._lcd_text()}")
         else:                                                  # "check": one batch done
             self._set(v)
@@ -1070,35 +1093,112 @@ class TrackSelect(QObject):
             if v == self.before:                               # a whole batch changed nothing: give up
                 self.tries += 1
                 if self.tries >= 2:
-                    self._finish(False, f"MPC stays on track {v:02d}, wanted {self.want:02d}")
+                    self._finish(False, f"MPC stays on {self.NOUN} {v:02d}, wanted {self.want:02d}")
                     return
             else:
                 self.tries = 0
             self.before = v
-            if 1 <= v <= 48:
+            if self.LO <= v <= self.HI:
                 self._turn(self.want - v, "check")
             else:
-                self._finish(False, f"MPC reported track {v} (not 1..48): stopped")
+                self._finish(False, f"MPC reported {self.NOUN} {v} (not {self.LO}..{self.HI}): stopped")
 
     def _set(self, v):
-        if 1 <= v <= 48 and v != self.link.mpc_track:
-            self.link.mpc_track = v
+        if self.LO <= v <= self.HI and v != self._cur():
+            self._store(v)
             self.link.state_changed.emit()
 
     def _timeout(self):
         if self.step == "lcd":
-            self._finish(False, "after [TRACK] the cursor wasn't on the track number, so the DATA wheel was not "
-                                f"touched. MPC screen: {self._lcd_text()}")
+            self._finish(False, f"after [{self.KEY}] the cursor wasn't on the {self.NOUN} number, so the DATA wheel "
+                                f"was not touched. MPC screen: {self._lcd_text()}")
         elif self.busy:
-            self._finish(False, "no answer when reading the track back")
+            self._finish(False, f"no answer when reading the {self.NOUN} back")
 
     def _finish(self, ok, text=None):
         self.step = None
         self.timer.stop()
-        self.done.emit(ok, text or f"MPC: track {self.want:02d} selected")
+        self.done.emit(ok, text or f"MPC: {self.NOUN} {self.want:02d} selected")
 
 
-# ------------------------------------------------------------------ each track's own program: note <-> pad
+class TrackSelect(FieldSelect):
+    """[TRACK] page, field 'Tr:A1-Track01' (A1 = 1 ... D12 = 48), value read back from P.CUR_TRACK."""
+
+    KEY, ADDR, LO, HI = "TRACK", P.CUR_TRACK, 1, 48
+    NOUN, TAG = "track", "seqt:"
+
+    def _cur(self):
+        return self.link.mpc_track
+
+    def _store(self, v):
+        self.link.mpc_track = v
+
+    def _field_value(self, codes, cursor):
+        n = track_at(codes, cursor)
+        cur = self.link.mpc_track
+        if n is None and cur is not None and self._on_track_label(codes, cursor, cur):
+            n = cur                       # digits blanked by the cursor blink ('Tr:B--'), but it is the track field
+        return n
+
+    @staticmethod
+    def _on_track_label(codes, cursor, cur):
+        """Cursor right after 'Tr:' on the bank letter of the current track (A = 1..12, B = 13..24, ...)."""
+        txt = "".join(chr(c) if 32 <= c < 127 else " " for c in codes)
+        return (3 <= cursor < len(txt) and txt[cursor - 3:cursor] == "Tr:"
+                and txt[cursor] == "ABCD"[(cur - 1) // 12])
+
+
+def seq_at(codes, cursor):
+    """MAIN page, 2nd line 'Sq:01-Sequence01': the sequence number when the cursor is on its digits (LCD 19/20).
+    -1 = the cursor is there but the digits are blanked by the cursor blink. None = not that field."""
+    txt = "".join(chr(c) if 32 <= c < 127 else " " for c in codes)
+    if len(txt) < 32 or not txt[16:].startswith("Sq:") or cursor not in (19, 20):
+        return None
+    d = txt[19:21]
+    return int(d) if d.isdigit() else -1
+
+
+class SeqSelect(FieldSelect):
+    """[SEQUENCE] = the MAIN page; its 'Sq:' field, value read back from P.CUR_SEQ (u16, 1..99).
+    Only while the MPC is STOPPED: while it plays, turning that field doesn't switch, it queues a 'next sequence'
+    (manual ch. 3; the OS's own select 0x884B0710 also does nothing while playing / recording).
+    Unlike [TRACK], [SEQUENCE] may leave the cursor on another field (bar, tempo): then the cursor keys walk it to
+    'Sq:' first. On the MAIN page they only move the cursor, they never change a value."""
+
+    KEY, ADDR, LO, HI = "SEQUENCE", P.CUR_SEQ, 1, 99
+    NOUN, TAG = "sequence", "seqs:"
+    MAX_MOVES = 6
+
+    def _cur(self):
+        return self.link.mpc_seq
+
+    def _store(self, v):
+        self.link.mpc_seq = v
+
+    def _refuse(self, v):
+        if self.link.playing and not self.link.recording:
+            return (f"MPC is playing: stop it first to switch to sequence {v:02d} (while playing the MPC queues it "
+                    "as 'next sequence' instead; that comes later)")
+        return super()._refuse(v)
+
+    def _field_value(self, codes, cursor):
+        n = seq_at(codes, cursor)
+        if n == -1:
+            return self.link.mpc_seq      # on the field, digits mid-blink
+        return n
+
+    def _walk(self, codes, cursor):
+        txt = "".join(chr(c) if 32 <= c < 127 else " " for c in codes)
+        if not txt[16:].startswith("Sq:") or cursor < 0 or self.moves >= self.MAX_MOVES:
+            return False                  # not the MAIN page (yet), no cursor, or tried enough
+        if cursor < 16:
+            key = "CURSOR_DOWN" if self.moves < 2 else "CURSOR_RIGHT"
+        else:
+            key = "CURSOR_RIGHT" if cursor < 19 else "CURSOR_LEFT"
+        self.link.tap(key)
+        return True
+
+
 class ProgMaps(QObject):
     """Reads which program has which index (names at program + 4) and the pad -> note table of every program the
     sequence's tracks use, so each track's notes land on the right pad rows - not on the rows of whatever program
@@ -1958,6 +2058,8 @@ class SeqTrackPage(QWidget):
         link.state_changed.connect(self._mpc_seq_check)
         self.sel = TrackSelect(link)                        # app click -> the MPC selects the track
         self.sel.done.connect(self._sel_done)   # after _note_map_check: a track change often changes
+        self.seqsel = SeqSelect(link)                       # click in the sequences list -> the MPC switches
+        self.seqsel.done.connect(self._seqsel_done)
         self._mpc_seen = None                               # the program too, and that one rebuilds the list
         self._rebuilt_name = None                           # sequence shown last (see _rebuild)
         self._map_seen = None
@@ -2244,12 +2346,23 @@ class SeqTrackPage(QWidget):
             self.seqs.refresh()
 
     def _seq_picked(self, num):
-        if num == self.link.mpc_seq:
+        """Click in the sequences list = the MPC switches to that sequence ([SEQUENCE] + DATA wheel, checked).
+        The grid follows by itself once the MPC is there (LiveSeq sees the sequence pointer change)."""
+        if num == self.link.mpc_seq and not self.seqsel.busy:
+            return
+        if self.sel.busy:                                    # both turn the DATA wheel: one at a time
+            self.message.emit("Busy selecting a track on the MPC: click the sequence again in a moment")
             return
         e = self.seqs.lst.entries.get(num)
-        what = f"Sequence {num:02d}" + (f" ({e['name']})" if e else " (unused)")
-        self.message.emit(f"{what}: switching sequences from the app comes next - for now pick it on the MPC "
-                          "and the app follows")
+        what = f"sequence {num:02d}" + (f" ({e['name']})" if e else " (unused)")
+        self.message.emit(f"Switching the MPC to {what}…")
+        self.seqsel.select(num)
+
+    def _seqsel_done(self, ok, text):
+        self.message.emit(text)
+        if not ok:
+            self.logged.emit("Sequence select: " + text)
+            self.seqs.set_current(self.link.mpc_seq)     # the list shows where the MPC really is
 
     def _note_map_check(self):
         """The program changed on the MPC (other pad->note table): put the notes on the right rows again."""
@@ -2430,6 +2543,9 @@ class SeqTrackPage(QWidget):
             self.select_on_mpc(num)
 
     def select_on_mpc(self, num):
+        if self.seqsel.busy:                                 # both turn the DATA wheel: one at a time
+            self.message.emit("Busy switching the sequence on the MPC: click the track again in a moment")
+            return
         self.message.emit(f"Selecting track {num:02d} on the MPC…")
         self.sel.select(num)
 

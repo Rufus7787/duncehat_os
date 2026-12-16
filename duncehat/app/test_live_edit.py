@@ -1169,5 +1169,67 @@ assert not walks and not SP.lst.busy and "recording" in SP.state.text()
 L.rec = False
 print("ok  while recording: list not read")
 
+# ---- sequence select (seqtrack.SeqSelect): click a sequence in the list -> the MPC switches, checked
+SS = page.seqsel
+
+
+def pick_seq(num, secs=15):
+    msgs.clear()
+    SP.picked.emit(num)
+    wait(lambda: not SS.busy, secs, f"select sequence {num}")
+    settle(0.2)
+
+
+L.playing = mpc.playing = False
+L.rec = mpc.rec = False
+mpc.page, mpc.field = "TRACK", 1            # start elsewhere; [SEQUENCE] -> MAIN, cursor on the tempo field
+
+# 52. cursor on tempo: walked to 'Sq:' with cursor keys, then the wheel, read back: MPC on 7
+pick_seq(7)
+assert mpc.seq_num == 7 and L.mpc_seq == 7, (mpc.seq_num, L.mpc_seq, msgs)
+assert any("sequence 07 selected" in m for m in msgs), msgs
+wait(lambda: SP.row_text(7)[0].startswith("▶"), 5, "list mark on 7")
+print("ok  click sequence 07: [SEQUENCE], cursor walked from tempo to 'Sq:', wheel, read back = 07, list marks it")
+
+# 53. a far jump (more than one batch of clicks) and back, tempo untouched
+t0 = mpc.tempo
+pick_seq(30)
+assert mpc.seq_num == 30 and L.mpc_seq == 30, (mpc.seq_num, msgs)
+pick_seq(1)
+assert mpc.seq_num == 1 and L.mpc_seq == 1 and mpc.tempo == t0, (mpc.seq_num, mpc.tempo, t0, msgs)
+print("ok  07 -> 30 -> 01 in checked batches; the tempo field was never turned")
+
+# 54. playing: refused, nothing pressed, nothing turned
+L.playing = mpc.playing = True
+page_before = mpc.page
+pick_seq(3)
+assert mpc.seq_num == 1 and mpc.next_seq is None and "playing" in msgs[-1], (mpc.seq_num, msgs)
+L.playing = mpc.playing = False
+print("ok  while playing: refused (no 'next sequence' queued by accident)")
+
+# 55. recording: refused
+L.rec = True
+pick_seq(3)
+assert mpc.seq_num == 1 and "recording" in msgs[-1], msgs
+L.rec = False
+print("ok  while recording: refused")
+
+# 56. the wheel turns but the sequence doesn't change (cursor on another field than the LCD suggests): one step
+#     back, stop, explain
+real_wheel = mpc.on_wheel
+turned = []
+mpc.on_wheel = lambda d: turned.append(d)
+pick_seq(3)
+mpc.on_wheel = real_wheel
+assert mpc.seq_num == 1 and turned == [1, -1] and "stepped back" in msgs[-1], (turned, msgs)
+print("ok  probe guard: one DATA step changed nothing -> stepped back, stopped, MPC screen in the message")
+
+# 57. track select busy: a sequence click waits its turn (both use the DATA wheel)
+page.sel.step = "lcd"
+pick_seq(3, 2)
+page.sel.step = None
+assert mpc.seq_num == 1 and "Busy selecting a track" in msgs[-1], msgs
+print("ok  track select busy: sequence click refused (one DATA wheel job at a time)")
+
 L.stop()
 print("ALL OK")

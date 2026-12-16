@@ -137,7 +137,8 @@ class SeqList(QObject):
 
 class SeqPanel(QWidget):
     """List of all sequences (number, name, bars, BPM, events) + how full the sequence memory is.
-    The MPC's current sequence is marked. Read-only for now: clicking a row only says what's coming."""
+    The MPC's current sequence is marked. Clicking a row emits `picked`: the page then switches the MPC
+    (seqtrack.SeqSelect). The list itself only reads."""
 
     picked = Signal(int)                      # a row was clicked: sequence number
 
@@ -178,6 +179,7 @@ class SeqPanel(QWidget):
         hd.setSectionResizeMode(QHeaderView.ResizeToContents)
         hd.setSectionResizeMode(1, QHeaderView.Stretch)
         self.tree.itemClicked.connect(lambda it, _c: self.picked.emit(it.data(0, Qt.UserRole)))
+        self.tree.setToolTip("Click a sequence: the MPC switches to it (MPC stopped; never while recording)")
         lay.addWidget(self.tree, 1)
 
         self.mem = QProgressBar()
