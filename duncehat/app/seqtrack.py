@@ -24,7 +24,7 @@ import time
 from PySide6.QtCore import Qt, QObject, QTimer, Signal
 from PySide6.QtWidgets import (QWidget, QVBoxLayout, QHBoxLayout, QLabel, QPushButton, QCheckBox, QListWidget,
                                QListWidgetItem, QSplitter, QScrollBar, QApplication, QMenu, QMessageBox,
-                               QDoubleSpinBox, QInputDialog)
+                               QDoubleSpinBox, QInputDialog, QSpinBox)
 
 import protocol as P
 import seqread as S
@@ -35,6 +35,7 @@ from PySide6.QtCore import QRectF, QPointF, QEvent
 from theme import C, ui_font
 from progedit import PadPanel
 
+BARS_WAIT_MS = 700            # length box: same idea (shortening may ask a question: wait for the last click)
 TEMPO_WAIT_MS = 500           # tempo box: write this long after the last change (turning = many small steps)
 PLAYPTR = 0x8847CBD0          # address of the next event the MPC's sequencer will play
 MUTE_OFF = 0x29               # in a track record: bit 7 = muted (confirmed on HW 2026-12-12)
@@ -47,7 +48,8 @@ MUTES_PER_TICK = 2                   # mute bytes read per check (round-robin), 
 
 class LiveSeq(QObject):
     changed = Signal()            # a new full read is in (self.seq)
-    header_changed = Signal()     # only name / tempo / a track name changed (no full read needed)
+    header_changed = Signal()     # only name / tempo / bars / a track name changed (no full read needed)
+    wrote = Signal()              # one of OUR header / name writes stuck (the page then nudges the MPC's screen)
     mutes_changed = Signal()
     notes_written = Signal(list, list)   # note edit done: [event numbers written OK], [event numbers that failed]
     status = Signal(str)          # one line for the page's top bar
@@ -410,9 +412,44 @@ class LiveSeq(QObject):
         return self.write_fields([(off, tr["raw_name"], new)],
                                  f"Track {t:02d} '{tr['name']}' renamed to '{name}' on the MPC", after=apply)
 
+    def length_cut(self, bars):
+        """Shortening to `bars`: (note dicts that would be cut off, number of other events cut off)."""
+        end = bars * S.BAR_TICKS
+        notes = [n for n in self.seq["notes"] if n["tick"] >= end]
+        others = sum(1 for t in self.seq["ticks"] if t >= end) - len(notes)
+        return notes, others
+
+    def set_length(self, bars, done=None):
+        """Sequence length in bars (1..999), only while the MPC is stopped. Writes the u16 at +0x1C. Checked first:
+        the bar table (+0x30, u32 per bar: start tick | time signature << 24) must be plain 4/4 at the old and the
+        new end, exactly as the OS pre-fills it (seen on HW: all 1000 entries 4/4). Shortening: the notes after the
+        new end must be gone already (the page removes them first, with the user's OK)."""
+        seq = self.seq
+        if not seq:
+            return False
+        if not S.BARS_MIN <= bars <= S.BARS_MAX:
+            self.message.emit(f"Length must be {S.BARS_MIN}-{S.BARS_MAX} bars")
+            return False
+        if self.link.playing:
+            self.message.emit("Stop the MPC first: the length only changes while it's stopped")
+            return False
+        old = seq["bars"]
+        if bars == old:
+            return True
+        notes, others = self.length_cut(bars)
+        if notes or others:
+            self.message.emit(f"There are still {len(notes) + others} events after bar {bars}: nothing changed")
+            return False
+        why = ("This sequence's bar table is not plain 4/4 (other time signatures?): change its length on the MPC "
+               "for now. Nothing written")
+        items = [(S.BART_OFF + 4 * k, S.bar_entry(k), S.bar_entry(k), why) for k in (old, bars)]
+        items.append((S.BARS_OFF, struct.pack("<H", old), struct.pack("<H", bars)))
+        return self.write_fields(items, f"{seq['name']}: length {old} -> {bars} bars on the MPC", done=done)
+
     def write_fields(self, items, label, done=None, after=None):
         """Guarded byte writes in the current sequence block. items = [(offset in the block, bytes the app expects
-        there now, new bytes)], each at most 32 bytes. Check once that the same sequence is still selected, then per
+        there now, new bytes[, text])], each at most 32 bytes. With old == new and a text: a check only (when the
+        bytes differ: stop with that text, no re-read). Check once that the same sequence is still selected, then per
         item: PEEK -> must equal the expected bytes (else: stop, read again) -> POKE only if different -> PEEK back.
         after() runs when everything stuck (to update the app's copy); done(ok) at the end."""
         L = self.link
@@ -425,17 +462,19 @@ class LiveSeq(QObject):
         if not self.seq or self._busy_writing() or self.reader.busy:
             self.message.emit("Busy with another change on the MPC: try again in a moment")
             return False
-        for off, old, new in items:
+        todo = []
+        for it in items:
+            off, old, new = it[:3]
             assert len(old) == len(new) <= S.PEEK_MAX and off + len(new) <= S.EV_OFF, (off, old, new)
-        self._bw = {"todo": [(off, bytes(old), bytes(new)) for off, old, new in items], "label": label,
-                    "done": done, "after": after}
+            todo.append((off, bytes(old), bytes(new), it[3] if len(it) > 3 else None))
+        self._bw = {"todo": todo, "label": label, "done": done, "after": after}
         L.peek(S.CURSEQ, 4, "seqw:bw_ptr")
         return True
 
     def _bw_next(self):
         bw = self._bw
         if bw["todo"]:
-            off, old, _new = bw["todo"][0]
+            off, old, _new, _why = bw["todo"][0]
             self.link.peek(self.seq["addr"] + off, len(old), "seqw:bw_get")
             return
         self._bw = None
@@ -443,6 +482,7 @@ class LiveSeq(QObject):
             bw["after"]()
         self.logged.emit(bw["label"])
         self.header_changed.emit()
+        self.wrote.emit()
         if bw["done"]:
             bw["done"](True)
 
@@ -468,10 +508,13 @@ class LiveSeq(QObject):
                 return
             self._bw_next()
             return
-        off, old, new = bw["todo"][0]
+        off, old, new, why = bw["todo"][0]
         if what == "bw_get":
             if b != old:                          # changed on the MPC since we read it: don't overwrite blindly
-                self._bw_stop("That changed on the MPC since the app read it: nothing written, reading again")
+                if why:                           # a check-only item (old == new) with its own explanation
+                    self._bw_stop(why, reread=False)
+                else:
+                    self._bw_stop("That changed on the MPC since the app read it: nothing written, reading again")
                 return
             if b == new:
                 bw["todo"].pop(0)
@@ -489,7 +532,7 @@ class LiveSeq(QObject):
                 raw[off:off + len(new)] = new
                 self.seq["head_raw"] = bytes(raw)
                 h = S.parse_header(self.seq["head_raw"])
-                self.seq["name"], self.seq["tempo"] = h["name"], h["tempo"]
+                self.seq["name"], self.seq["tempo"], self.seq["bars"] = h["name"], h["tempo"], h["bars"]
             bw["todo"].pop(0)
             self._bw_next()
 
@@ -1714,8 +1757,20 @@ class SeqTrackPage(QWidget):
                                  f"QPushButton:hover {{ color: {C['accent']}; }}")
         self.title.setToolTip("Rename this sequence on the MPC (max 10 characters; needs LIVE EDIT)")
         self.title.clicked.connect(self._rename_seq)
-        self.bars_lbl = QLabel("")
-        self.bars_lbl.setStyleSheet("font-size: 15px; font-weight: 900;")
+        self.bars_box = QSpinBox()                 # the sequence length: changes go to the MPC (LIVE EDIT, stopped)
+        self.bars_box.setRange(S.BARS_MIN, S.BARS_MAX)
+        self.bars_box.setSuffix(" bars")
+        self.bars_box.setKeyboardTracking(False)
+        self.bars_box.setFocusPolicy(Qt.StrongFocus)
+        self.bars_box.setMinimumWidth(90)
+        self.bars_box.setToolTip("Length of this sequence (1 - 999 bars) on the MPC. Longer = empty bars at the end;\n"
+                                 "shorter = the notes after the new end are removed (asks first). MPC stopped + LIVE "
+                                 "EDIT.\nWritten a moment after you stop clicking.")
+        self.bars_box.valueChanged.connect(self._bars_turned)
+        self._bars_timer = QTimer(self)
+        self._bars_timer.setSingleShot(True)
+        self._bars_timer.setInterval(BARS_WAIT_MS)
+        self._bars_timer.timeout.connect(self._bars_write)
         self.tempo_box = QDoubleSpinBox()          # the sequence tempo: changes go to the MPC (LIVE EDIT)
         self.tempo_box.setRange(S.TEMPO_MIN, S.TEMPO_MAX)
         self.tempo_box.setDecimals(1)
@@ -1750,7 +1805,7 @@ class SeqTrackPage(QWidget):
         self.pads_btn.setToolTip("Show / hide the pad panel (sound settings of the current program, live)")
         fit = QPushButton("Fit")
         fit.clicked.connect(self.grid.fit)
-        for w in (h, self.title, self.bars_lbl, self.tempo_box, self.state):
+        for w in (h, self.title, self.bars_box, self.tempo_box, self.state):
             bar.addWidget(w)
         bar.addStretch(1)
         for w in (self.writes, self.follow, again, self.pads_btn, fit):
@@ -1859,6 +1914,9 @@ class SeqTrackPage(QWidget):
         L = self.live
         L.changed.connect(self._rebuild)
         L.header_changed.connect(self._header)
+        L.wrote.connect(self._redraw_mpc)
+        self._lcd = None                                    # last MPC screen (codes, cursor): see _redraw_mpc
+        link.display.connect(lambda codes, cur: setattr(self, "_lcd", (list(codes), cur)))
         L.mutes_changed.connect(self._mutes)
         L.status.connect(self.state.setText)
         L.message.connect(self.message)
@@ -1968,10 +2026,19 @@ class SeqTrackPage(QWidget):
         """Show name / bars / tempo as the app's copy has them now (after a read, our write, or an MPC change)."""
         seq = self.live.seq
         self._tempo_timer.stop()
+        self._bars_timer.stop()
         self.tempo_box.blockSignals(True)
+        self.bars_box.blockSignals(True)
         if seq:
             self.title.setText(seq["name"])
-            self.bars_lbl.setText(f"·  {seq['bars']} bars  ·")
+            self.bars_box.setEnabled(True)
+            self.bars_box.setValue(seq["bars"])
+            p = self.holder.pattern
+            if p.bars != seq["bars"]:              # our length change: the grid gets the new length, keeps zoom
+                p.bars = seq["bars"]
+                self.grid._clamp()
+                self.grid._sync_bars()
+                self.grid.update()
             self.tempo_box.setEnabled(seq["tempo"] is not None)
             if seq["tempo"] is not None:
                 self.tempo_box.setValue(seq["tempo"])
@@ -1980,9 +2047,10 @@ class SeqTrackPage(QWidget):
                 self.holder.pattern.tempo = seq["tempo"]
         else:
             self.title.setText("—")
-            self.bars_lbl.setText("")
+            self.bars_box.setEnabled(False)
             self.tempo_box.setEnabled(False)
         self.tempo_box.blockSignals(False)
+        self.bars_box.blockSignals(False)
         for num, row in getattr(self, "rows", {}).items():   # track names (rename)
             tr = seq["tracks"].get(num) if seq else None
             if tr:
@@ -2009,6 +2077,76 @@ class SeqTrackPage(QWidget):
             self._header()
         else:
             self.message.emit(f"Tempo {want:.1f} BPM → MPC")
+
+    # ---- sequence length (LiveSeq.set_length; shortening removes the notes after the new end first, via v13)
+    def _bars_turned(self, _v):
+        if not self.link.allow_writes:
+            self.message.emit("LIVE EDIT is off: switch it on (top right) to change the length on the MPC")
+            self._header()
+            return
+        self._bars_timer.start()
+
+    def _bars_write(self):
+        seq, live = self.live.seq, self.live
+        if not seq:
+            return
+        want = self.bars_box.value()
+        if want == seq["bars"]:
+            return
+        if live._busy_writing() or live.reader.busy:
+            self._bars_timer.start()
+            return
+        if self.link.playing:
+            self.message.emit("Stop the MPC first: the length only changes while it's stopped")
+            self._header()
+            return
+        notes, others = live.length_cut(want)
+        if others:
+            self.message.emit(f"After bar {want} there are {others} events that aren't notes (SysEx, tempo, ...): "
+                              "shorten on the MPC for now. Nothing changed")
+            self._header()
+            return
+        if not notes:
+            if not live.set_length(want):
+                self._header()
+            return
+        tracks = sorted({n["track"] for n in notes})
+        if not self._confirm(f"Shorten '{seq['name']}' from {seq['bars']} to {want} bars?\n\n"
+                             f"The {len(notes)} notes after bar {want} (tracks "
+                             f"{', '.join(f'{t:02d}' for t in tracks)}) are removed from the MPC first."
+                             "\n(Only the MPC's memory: SAVE on the MPC to keep it, reload to get them back.)",
+                             "Shorten sequence"):
+            self.message.emit("Length unchanged")
+            self._header()
+            return
+
+        def removed(ok, failed):
+            self._structure_done(ok, failed, False)       # grid: the cut notes are gone
+            if failed or self.live.length_cut(want)[0]:
+                self.message.emit("Not all notes after the new end could be removed: length unchanged")
+                self._header()
+                return
+            if not self.live.set_length(want):
+                self._header()
+        ops = [{"op": "del", "n": n} for n in sorted(notes, key=lambda n: -n["idx"])]
+        if live.edit_structure(ops, f"Remove {len(notes)} notes after bar {want} (shorten)", done=removed):
+            self.grid.busy = True
+            self.message.emit(f"Removing {len(notes)} notes after bar {want} on the MPC…")
+        else:
+            self._header()
+
+    # ---- after our own writes: the MPC only redraws a page when it is opened, so open it again for it
+    def _redraw_mpc(self):
+        """MAIN page (2nd line 'Sq:…') -> [SEQUENCE]; TRACK page ('Tr:…') -> [TRACK]: the same page comes back,
+        now showing the new tempo / name. Any other page: left alone (we don't know what pressing would do)."""
+        L = self.link
+        if L.recording or not L.connected or not self._lcd or self.sel.busy:
+            return
+        codes, _cur = self._lcd
+        line2 = "".join(chr(c) if 32 <= c < 127 else " " for c in codes[16:32])
+        key = "SEQUENCE" if line2.startswith("Sq:") else "TRACK" if line2.startswith("Tr:") else None
+        if key:
+            L.tap(key)
 
     def _ask_name(self, title, current):
         """Ask for a name (tests replace this). None = cancelled."""
@@ -2446,9 +2584,9 @@ class SeqTrackPage(QWidget):
             self.message.emit(f"{label} · {skipped} left out (past the end / no track)")
 
     # ---- move notes to another track (in place: only the track byte, so it also works while the MPC plays)
-    def _confirm(self, text):
+    def _confirm(self, text, title="Move notes"):
         """Yes/no question (tests replace this)."""
-        return QMessageBox.question(self, "Move notes", text) == QMessageBox.Yes
+        return QMessageBox.question(self, title, text) == QMessageBox.Yes
 
     def _move_to_track(self, notes, target):
         self._to_track(notes, target, "move")

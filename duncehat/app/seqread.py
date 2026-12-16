@@ -73,6 +73,14 @@ SNAME_LEN = NAME_MAX + 1                              # the 10 name bytes + the 
 TNAME_LEN = 16
 NAME_CHARS = set("ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789 -_.!#&+()'")
 TEMPO_MIN, TEMPO_MAX = 30.0, 300.0                    # manual: 30.0 - 300.0 BPM
+BARS_MIN, BARS_MAX = 1, 999                           # manual: sequence length 1 - 999 bars
+BAR_TICKS = 4 * 96                                    # a 4/4 bar
+SIG_44 = 0x60                                         # bar table: high byte of a 4/4 bar
+
+
+def bar_entry(k):
+    """Bar table entry k (start of bar k+1) as the OS pre-fills it for plain 4/4: start tick | 0x60 << 24."""
+    return struct.pack("<I", (SIG_44 << 24) | (k * BAR_TICKS))
 
 
 def name_problem(text):

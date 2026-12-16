@@ -648,7 +648,7 @@ pad = src_notes[0].pad
 moving = [n for n in src_notes if n.pad == pad]
 evs = sorted(n.ev for n in moving)
 asked, answer = [], [False]
-page._confirm = lambda text: (asked.append(text), answer[0])[1]
+page._confirm = lambda text, title="": (asked.append(text), answer[0])[1]
 before = blk()
 msgs.clear()
 page._move_to_track(moving, 40)                       # track 40 has no notes (its record is read first)
@@ -985,6 +985,108 @@ assert head_bytes() == before, "overwrote a name that changed on the MPC"
 wait(lambda: live.seq["tracks"][t]["name"] == "OnTheMPC", 5, "fresh name")
 assert any("changed on the MPC" in m for m in msgs[-4:]), msgs[-4:]
 print("ok  track renamed on the MPC behind the app's back: nothing written, read again, app shows 'OnTheMPC'")
+
+# ---- 40. after our own write the app re-opens the MPC page so its screen shows it (MAIN / TRACK only)
+presses = []
+_orig_ev = mpc.on_event
+mpc.on_event = lambda typ, code, data: (presses.append((typ, code)), _orig_ev(typ, code, data))[1]
+import protocol as P
+
+
+def page_shown(line2):
+    wait(lambda: page._lcd and "".join(chr(c) if 32 <= c < 127 else " " for c in page._lcd[0][16:32])
+         .startswith(line2), 5, f"LCD {line2}")
+
+
+for mpc_page, line2, key in (("MAIN", "Sq:", "SEQUENCE"), ("TRACK", "Tr:", "TRACK"), ("LOAD", "", None)):
+    mpc.page = mpc_page
+    mpc.screen(force=True)
+    if line2:
+        page_shown(line2)
+    else:
+        settle(0.5)
+    presses.clear()
+    page.tempo_box.setValue(live.seq["tempo"] + 1)
+    wait(lambda: not page._tempo_timer.isActive() and live._bw is None, 5, "tempo write")
+    settle(0.3)
+    pressed = [c for t, c in presses if t == P.EV_PRESS]
+    if key:
+        assert pressed == [P.KEY[key]], (mpc_page, pressed)
+    else:
+        assert not pressed, (mpc_page, pressed)
+mpc.page = "MAIN"
+mpc.screen(force=True)
+mpc.on_event = _orig_ev
+print("ok  after a tempo write: MAIN -> [SEQUENCE] pressed, TRACK -> [TRACK] pressed, LOAD -> nothing pressed")
+
+# ---- 41-45. sequence length (bars u16 at +0x1C; bar table must be plain 4/4; shorter = notes after the end go first)
+def bars_now():
+    return S.parse_header(blk()[:S.HEAD_LEN])["bars"]
+
+
+def set_bars(v):
+    page.bars_box.setValue(v)
+    wait(lambda: not page._bars_timer.isActive(), 5, "bars timer")
+    wait(lambda: live._bw is None and live._sw is None and not grid.busy, 20, "bars write")
+    settle(0.3)
+
+
+L.playing = False
+start_bars = live.seq["bars"]
+r0 = reads()
+
+# 41. LIVE EDIT off: refused, box goes back
+page._set_live(False)
+before = head_bytes()
+page.bars_box.setValue(start_bars + 2)
+settle(1.0)
+assert head_bytes() == before and page.bars_box.value() == start_bars
+page._set_live(True)
+
+# 42. longer (stopped): only the 2 bars bytes change, grid gets the new length, no re-read
+before = head_bytes()
+set_bars(start_bars + 2)
+after = head_bytes()
+diff = [i for i in range(len(before)) if before[i] != after[i]]
+assert bars_now() == start_bars + 2 and set(diff) <= {S.BARS_OFF, S.BARS_OFF + 1} and diff, diff
+assert grid.pat.bars == start_bars + 2 and live.length == (start_bars + 2) * 384 and reads() == r0
+print(f"ok  length {start_bars} -> {start_bars + 2} bars: only +0x1C changed, grid follows, no re-read "
+      "(LIVE EDIT off: refused)")
+
+# 43. while playing: refused
+L.playing = mpc.playing = True                          # both: the LED poll would otherwise reset it
+before = head_bytes()
+set_bars(start_bars + 3)
+assert head_bytes() == before and page.bars_box.value() == start_bars + 2
+L.playing = mpc.playing = False
+print("ok  length change while playing: refused, nothing written")
+
+# 44. bar table not plain 4/4 at the new end (another time signature): refused, nothing written, no re-read
+k = start_bars + 5
+saved = bytes(mpc.seq_blk[S.BART_OFF + 4 * k:S.BART_OFF + 4 * k + 4])
+mpc.seq_blk[S.BART_OFF + 4 * k:S.BART_OFF + 4 * k + 4] = (0x48 << 24 | 1234).to_bytes(4, "little")
+before = head_bytes()
+set_bars(k)
+assert head_bytes() == before and reads() == r0 and "not plain 4/4" in msgs[-1], msgs[-1]
+mpc.seq_blk[S.BART_OFF + 4 * k:S.BART_OFF + 4 * k + 4] = saved
+print("ok  bar table not 4/4 at the new end: refused with an explanation, nothing written")
+
+# 45. shorter with notes after the new end: 'no' = nothing; 'yes' = those notes removed first, then the length
+cut = [n for n in live.seq["notes"] if n["tick"] >= 384]
+assert cut, "demo sequence should have notes in bar 2"
+answer[0] = False
+before = blk()
+set_bars(1)
+assert blk() == before and page.bars_box.value() == start_bars + 2
+answer[0] = True
+n0 = n_events()
+set_bars(1)
+wait(lambda: bars_now() == 1, 10, "shortened")
+assert n_events() == n0 - len(cut), (n_events(), n0, len(cut))
+assert all(e["tick"] < 384 for e in S.parse_events(blk()[S.EV_OFF:])[0])
+assert grid.pat.bars == 1 and page.bars_box.value() == 1
+in_sync("shorten")
+print(f"ok  shorten to 1 bar: 'no' = nothing changed; 'yes' = {len(cut)} notes after bar 1 removed, then length 1")
 
 L.stop()
 print("ALL OK")
