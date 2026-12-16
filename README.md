@@ -1,3 +1,8 @@
+> ## 🎩 This is duncehatOS
+> A fork of Open500 with a desktop app that shows and edits your MPC500's sequences live over MIDI:
+> sequences, tracks, a note grid, pad settings, all while the MPC plays.
+> **→ [Read the duncehatOS README](duncehat/README.md)** · the Open500 README follows below.
+
 <img src="docs/logo.svg" alt="Open500 logo" width="96" align="right">
 
 # Open500
