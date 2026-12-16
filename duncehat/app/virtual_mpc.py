@@ -22,6 +22,30 @@ PADS = ["KICK_01", "SNARE_02", "HAT_CL", "HAT_OP", "CLAP_X", "RIM_09", "TOM_LO",
 OTHER = ["Grid Seq", "Chop Shop", "Pad Mute", "Scale Pads", "Seq Tools", "Master FX"]
 
 
+def demo_arena(total):
+    """Sequence blocks that fill exactly `total` bytes of the arena (the virtual MPC's current sequence comes right
+    after them). (number, name, bars, tempo, events); the last one takes whatever room is left."""
+    import struct
+    import seqread as S
+    specs = [(3, "Verse", 4, 1200, 20), (12, "Break", 1, 900, 0), (7, "Chorus", 8, 955, None)]
+    out = bytearray()
+    for num, name, bars, tempo10, n in specs:
+        if n is None:
+            n = (total - len(out) - S.EV_OFF - S.EV_SIZE) // S.EV_SIZE
+        blk = bytearray(S.EV_OFF)
+        blk[S.NAME_OFF:S.NAME_OFF + 16] = name.encode().ljust(16, b"\0")
+        blk[S.NUM_OFF] = num
+        struct.pack_into("<H", blk, S.BARS_OFF, bars)
+        struct.pack_into("<H", blk, S.TEMPO_OFF, tempo10)
+        for i in range(n):
+            blk += struct.pack(S.EVENT_FMT, i * 24, 1, S.TYPE_NOTE, 36, 100, 12, 0, 0, bytes(4))
+        blk += struct.pack("<I12x", S.END)
+        struct.pack_into("<I", blk, 0, len(blk))
+        out += blk
+    assert len(out) == total, (len(out), total)
+    return bytes(out)
+
+
 class VirtualMPC:
     def __init__(self):
         self.out = []
@@ -53,6 +77,11 @@ class VirtualMPC:
         import seqread
         self.seq_addr = seqread.ARENA_LO + 0x1B120
         self.seq_blk = bytearray(seqread.demo_block(P.DEFAULT_NOTES))
+        self.seq_blk[seqread.NUM_OFF] = 1
+        self.seq_num = 1                 # current sequence number (P.CUR_SEQ on the real MPC)
+        # more sequences BEFORE the current one, so the arena is a real chain of blocks (sequences panel):
+        # in creation order, not number order, like the OS keeps them
+        self.arena_pre = demo_arena(self.seq_addr - seqread.ARENA_LO)
         self.tempo = 92.0                # lives in the sequence header (+0x20, x10), like on the real MPC
         self.play_t0 = None
         # program #0 in "RAM", laid out like the real one (progedit.py / tools/prog_probe.py)
@@ -216,6 +245,10 @@ class VirtualMPC:
         if self.seq_addr <= addr < self.seq_addr + len(self.seq_blk):
             off = addr - self.seq_addr
             return list(self.seq_blk[off:off + n]) + [0] * max(0, off + n - len(self.seq_blk))
+        if seqread.ARENA_LO <= addr < self.seq_addr:               # the other sequences (then the current one)
+            whole = self.arena_pre + self.seq_blk
+            off = addr - seqread.ARENA_LO
+            return list(whole[off:off + n]) + [0] * max(0, off + n - len(whole))
         if addr == P.INPUT_OBJ + P.IN_ONESHOT:             # DO IT / CANCEL flags: on in LOAD / SAVE, like the real OS
             on = int(self.page in ("LOAD", "SAVE") and not getattr(self, "menu_keys_off", False))
             return ([0, 0, 0, 0] + [on, 0, 0, 0] * 2 + [1, 0, 0, 0])[:n]
@@ -237,8 +270,10 @@ class VirtualMPC:
             return b[:n]
         if addr == P.PROG_IDX:
             return [0, 0][:n]
-        if addr == P.CUR_TRACK:                           # u16, low byte first
-            return [self.track & 0xFF, self.track >> 8][:n]
+        if P.CUR_SEQ <= addr < P.CUR_SEQ + 4:              # u16 sequence, u16 track, low byte first
+            b = [self.seq_num & 0xFF, self.seq_num >> 8, self.track & 0xFF, self.track >> 8]
+            off = addr - P.CUR_SEQ
+            return (b[off:off + n] + [0] * n)[:n]
         if P.PROG_BASE <= addr < P.PROG_BASE + len(self.prog):
             off = addr - P.PROG_BASE
             return list(self.prog[off:off + n]) + [0] * max(0, off + n - len(self.prog))

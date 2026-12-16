@@ -26,6 +26,7 @@ from PySide6.QtCore import QObject, Signal
 CURSEQ = 0x8847CBC8
 ARENA_LO, ARENA_HI = 0x881DB59C, 0x881DB59C + 0x1A0000
 NAME_OFF, BARS_OFF, TEMPO_OFF, BART_OFF, TRACK_OFF, EV_OFF = 0x04, 0x1C, 0x20, 0x30, 0xFD0, 0x1C10
+NUM_OFF = 0x15                   # u8: the block's sequence NUMBER 1..99 (firmware 884B05CC finds sequence n this way)
 HEAD_LEN = 0x24                  # header bytes we use (size ... tempo): 2 PEEKs
 TRACK_SIZE, TRACKS = 0x30, 48
 EV_SIZE, END = 16, 0x7FFFFFFF

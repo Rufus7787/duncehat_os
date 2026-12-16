@@ -34,6 +34,7 @@ from PySide6.QtGui import QPainter, QColor, QPen
 from PySide6.QtCore import QRectF, QPointF, QEvent
 from theme import C, ui_font
 from progedit import PadPanel
+from seqlist import SeqPanel
 
 BARS_WAIT_MS = 700            # length box: same idea (shortening may ask a question: wait for the last click)
 TEMPO_WAIT_MS = 500           # tempo box: write this long after the last change (turning = many small steps)
@@ -1803,12 +1804,16 @@ class SeqTrackPage(QWidget):
         self.pads_btn.setCheckable(True)
         self.pads_btn.setChecked(True)
         self.pads_btn.setToolTip("Show / hide the pad panel (sound settings of the current program, live)")
+        self.seqs_btn = QPushButton("SEQS")
+        self.seqs_btn.setCheckable(True)
+        self.seqs_btn.setChecked(True)
+        self.seqs_btn.setToolTip("Show / hide the list of all sequences on the MPC")
         fit = QPushButton("Fit")
         fit.clicked.connect(self.grid.fit)
         for w in (h, self.title, self.bars_box, self.tempo_box, self.state):
             bar.addWidget(w)
         bar.addStretch(1)
-        for w in (self.writes, self.follow, again, self.pads_btn, fit):
+        for w in (self.writes, self.follow, again, self.seqs_btn, self.pads_btn, fit):
             bar.addWidget(w)
         top = QWidget()
         top.setLayout(bar)
@@ -1864,8 +1869,18 @@ class SeqTrackPage(QWidget):
                       "Ctrl+C, click a spot, Ctrl+V = paste there")
         hint.setStyleSheet(f"color: {C['text_dim']};")
         ll.addWidget(hint)
-        left.setMinimumWidth(230)
-        left.setMaximumWidth(340)
+        # all sequences on the MPC, above the tracks (drag the divider; SEQS button hides it)
+        self.seqs = SeqPanel(link)
+        self.seqs.picked.connect(self._seq_picked)
+        self._seq_seen = None                               # MPC sequence number as last handled
+        leftsplit = QSplitter(Qt.Vertical)
+        leftsplit.addWidget(self.seqs)
+        leftsplit.addWidget(left)
+        leftsplit.setStretchFactor(1, 1)
+        leftsplit.setSizes([260, 540])
+        leftsplit.setMinimumWidth(230)
+        leftsplit.setMaximumWidth(340)
+        self.seqs_btn.toggled.connect(self.seqs.setVisible)
 
         # grid + scrollbars + note info
         self.hbar = QScrollBar(Qt.Horizontal)
@@ -1901,7 +1916,7 @@ class SeqTrackPage(QWidget):
         self.pads.live.status.connect(lambda _t: self._pads_context())   # a program was (re)read
 
         split = QSplitter(Qt.Horizontal)
-        split.addWidget(left)
+        split.addWidget(leftsplit)
         split.addWidget(vsplit)
         split.setStretchFactor(1, 1)
         split.setSizes([260, 1100])
@@ -1940,6 +1955,7 @@ class SeqTrackPage(QWidget):
         self.maps.ready.connect(self._maps_ready)
         link.state_changed.connect(self._note_map_check)
         link.state_changed.connect(self._mpc_track_check)
+        link.state_changed.connect(self._mpc_seq_check)
         self.sel = TrackSelect(link)                        # app click -> the MPC selects the track
         self.sel.done.connect(self._sel_done)   # after _note_map_check: a track change often changes
         self._mpc_seen = None                               # the program too, and that one rebuilds the list
@@ -1956,6 +1972,7 @@ class SeqTrackPage(QWidget):
         self.live.active = True
         self.pads.set_active(True)
         self.link.set_led_interval(500)          # LEDs matter less here: half the LED reads (traffic budget)
+        self.seqs.refresh()
         super().showEvent(e)
 
     def hideEvent(self, e):
@@ -2055,6 +2072,8 @@ class SeqTrackPage(QWidget):
             tr = seq["tracks"].get(num) if seq else None
             if tr:
                 row.name.setText(tr["name"] or f"Track{num:02d}")
+        if hasattr(self, "seqs"):
+            self.seqs.update_current(seq)                   # its row in the sequences list: name / bars / tempo / events
 
     def _tempo_turned(self, _v):
         if not self.link.allow_writes:
@@ -2209,6 +2228,28 @@ class SeqTrackPage(QWidget):
     def _read_again(self):
         self.maps.reset()                                   # programs may have changed on the MPC too
         self.live.read()
+        self.seqs.refresh()
+
+    # ---- the sequences panel (seqlist.py)
+    def _mpc_seq_check(self):
+        """Sequence changed on the MPC -> mark it in the list and read the list again (cheap, and sequences
+        may have been made / copied on the MPC meanwhile). The grid follows by itself (LiveSeq watches the pointer)."""
+        s = self.link.mpc_seq
+        if s is None or s == self._seq_seen:
+            return
+        first = self._seq_seen is None
+        self._seq_seen = s
+        self.seqs.set_current(s)
+        if not first and self.isVisible():
+            self.seqs.refresh()
+
+    def _seq_picked(self, num):
+        if num == self.link.mpc_seq:
+            return
+        e = self.seqs.lst.entries.get(num)
+        what = f"Sequence {num:02d}" + (f" ({e['name']})" if e else " (unused)")
+        self.message.emit(f"{what}: switching sequences from the app comes next - for now pick it on the MPC "
+                          "and the app follows")
 
     def _note_map_check(self):
         """The program changed on the MPC (other pad->note table): put the notes on the right rows again."""
@@ -2530,6 +2571,7 @@ class SeqTrackPage(QWidget):
         self.grid._clamp()
         self.grid._sync_bars()
         self.grid.update()
+        self.seqs.update_current(seq)            # sequences list: this sequence's event count + memory
 
     def _track_for_new(self):
         """The track new notes go on: the picked track in the list, else the track of the last clicked note."""

@@ -1,0 +1,279 @@
+"""
+seqlist.py - the SEQUENCES panel: every sequence on the MPC (READ-ONLY: only PEEKs, nothing is written).
+
+How the MPC keeps its sequences (firmware 884B05CC, the OS's own "find sequence n", read 2026-12-16):
+    The sequence arena (seqread.ARENA_LO, 0x881DB59C) is a chain of blocks:
+        [u32 size][rest of the block] [u32 size][...] ... [u32 0]  <- size 0 = end of the chain
+    There is NO table "sequence 5 lives here". Every block carries its own number in header byte +0x15
+    (seqread.NUM_OFF). The OS walks the chain and stops at the block whose +0x15 equals n.
+    No block with that number = the sequence is "(unused)" (the OS then hands out an empty template).
+    So one walk over the chain gives the whole list. The blocks are in the order they were made, not by number.
+
+    Current sequence number: u16 at protocol.CUR_SEQ (0x881D3B86), right before the current track. The Link reads
+    both in one PEEK with the LEDs (link.mpc_seq / link.mpc_track).
+
+Per block we read 34 bytes in 2 PEEKs (32 max per PEEK): size, name, number, bars, tempo. The number of events
+comes from the size, like seqread.parse_header does it.
+
+The two halves of this file, like seqread.py:
+    parse_entry(), walk_check()   pure functions: bytes in, Python data out (easy to test)
+    SeqList                       asks the MPC for those bytes through Link, block after block
+    SeqPanel                      the widget: list + memory meter
+"""
+import struct
+
+from PySide6.QtCore import QObject, Signal, Qt
+from PySide6.QtGui import QColor, QFont
+from PySide6.QtWidgets import (QWidget, QVBoxLayout, QHBoxLayout, QLabel, QPushButton, QCheckBox, QTreeWidget,
+                               QTreeWidgetItem, QHeaderView, QProgressBar)
+
+import seqread as S
+from theme import C
+
+SEQ_MAX = 99                          # the MPC has sequences 1..99
+ARENA_SIZE = S.ARENA_HI - S.ARENA_LO
+MAX_BLOCKS = 400                      # safety cap for the walk (the OS can't have more; protects against garbage)
+READ1 = S.PEEK_MAX                    # first PEEK: bytes 0x00..0x1F (size, name, number, bars)
+READ2 = S.TEMPO_OFF + 2 - READ1       # second PEEK: the tempo (0x20, 0x21)
+
+
+def parse_entry(addr, b):
+    """34 header bytes of the block at addr -> dict (num = its sequence number, see the notes at the top)."""
+    h = S.parse_header(bytes(b[:S.HEAD_LEN]).ljust(S.HEAD_LEN, b"\0"))
+    h["num"] = b[S.NUM_OFF]
+    h["addr"] = addr
+    return h
+
+
+def walk_check(addr, size):
+    """Is this a believable block size at addr? None = yes, else why not (the walk stops there)."""
+    if size == 0:
+        return None                                       # the normal end of the chain
+    if size < S.EV_OFF + S.EV_SIZE:
+        return f"block at 0x{addr:08X} is too small ({size} bytes)"
+    if size % 4:
+        return f"block at 0x{addr:08X} has an odd size ({size} bytes)"
+    if addr + size > S.ARENA_HI:
+        return f"block at 0x{addr:08X} runs past the end of sequence memory"
+    return None
+
+
+class SeqList(QObject):
+    """Walks the arena and collects one entry per block.
+
+        lst.refresh()       -> ready signal when done (lst.entries / lst.used / lst.error)
+    entries = {number: entry dict}; other = blocks whose number isn't 1..99 (the OS has none we know of; shown in
+    the panel's tooltip if they ever turn up); used = bytes of the arena in use (up to and including the end word)."""
+
+    ready = Signal()
+
+    def __init__(self, link):
+        super().__init__()
+        self.link = link
+        self.entries, self.other = {}, []
+        self.used = None
+        self.error = None
+        self.busy = False
+        self._again = False
+        link.peek_reply.connect(self._on_reply)
+
+    def refresh(self):
+        if self.busy:
+            self._again = True               # asked again mid-walk: walk once more when this one ends
+            return
+        self.busy, self._again = True, False
+        self._new, self._other, self._n = {}, [], 0
+        self.addr = S.ARENA_LO
+        self._ask()
+
+    def _ask(self):
+        self.link.peek(self.addr, READ1, "seql:h")
+
+    def _finish(self, error=None):
+        self.busy = False
+        if error is None:
+            self.entries, self.other = self._new, self._other
+            self.used = self.addr + 4 - S.ARENA_LO
+        self.error = error
+        if self._again:
+            self.refresh()
+            return
+        self.ready.emit()
+
+    def _on_reply(self, tag, d):
+        if not tag.startswith("seql:") or not self.busy:
+            return
+        if d.get("timeout"):
+            self._finish("MPC didn't answer")
+            return
+        b = bytes(d.get("bytes") or [])
+        if tag == "seql:h":
+            if len(b) < 4:
+                self._finish("short reply")
+                return
+            size = struct.unpack_from("<I", b, 0)[0]
+            bad = walk_check(self.addr, size)
+            if bad:                        # (e.g. the MPC moved memory around while we walked: try again later)
+                self._finish(bad)
+                return
+            if size == 0:
+                self._finish()
+                return
+            self._head = b
+            self.link.peek(self.addr + READ1, READ2, "seql:t")
+        elif tag == "seql:t":
+            e = parse_entry(self.addr, self._head + b)
+            if 1 <= e["num"] <= SEQ_MAX and e["num"] not in self._new:
+                self._new[e["num"]] = e
+            else:
+                self._other.append(e)
+            self._n += 1
+            self.addr += e["size"]
+            if self._n >= MAX_BLOCKS:
+                self._finish(f"more than {MAX_BLOCKS} blocks: stopped")
+                return
+            self._ask()
+
+
+class SeqPanel(QWidget):
+    """List of all sequences (number, name, bars, BPM, events) + how full the sequence memory is.
+    The MPC's current sequence is marked. Read-only for now: clicking a row only says what's coming."""
+
+    picked = Signal(int)                      # a row was clicked: sequence number
+
+    COLS = ("#", "Name", "Bars", "BPM", "Events")
+
+    def __init__(self, link, parent=None):
+        super().__init__(parent)
+        self.link = link
+        self.lst = SeqList(link)
+        self.lst.ready.connect(self._fill)
+        self.current = None                   # MPC's current sequence number (as last shown)
+
+        lay = QVBoxLayout(self)
+        lay.setContentsMargins(8, 8, 4, 4)
+        top = QHBoxLayout()
+        h = QLabel("SEQUENCES")
+        h.setObjectName("h")
+        self.unused_cb = QCheckBox("unused")
+        self.unused_cb.setToolTip("Also show the empty numbers (1 - 99)")
+        self.unused_cb.toggled.connect(lambda _on: self._fill())
+        again = QPushButton("↻")
+        again.setToolTip("Read the list again (after making / copying / deleting sequences on the MPC)")
+        again.setFixedWidth(32)
+        again.clicked.connect(self.refresh)
+        top.addWidget(h)
+        top.addStretch(1)
+        top.addWidget(self.unused_cb)
+        top.addWidget(again)
+        lay.addLayout(top)
+
+        self.tree = QTreeWidget()
+        self.tree.setRootIsDecorated(False)
+        self.tree.setHeaderLabels(self.COLS)
+        self.tree.setUniformRowHeights(True)
+        self.tree.setAllColumnsShowFocus(True)
+        hd = self.tree.header()
+        hd.setStretchLastSection(False)
+        hd.setSectionResizeMode(QHeaderView.ResizeToContents)
+        hd.setSectionResizeMode(1, QHeaderView.Stretch)
+        self.tree.itemClicked.connect(lambda it, _c: self.picked.emit(it.data(0, Qt.UserRole)))
+        lay.addWidget(self.tree, 1)
+
+        self.mem = QProgressBar()
+        self.mem.setRange(0, 1000)
+        self.mem.setTextVisible(True)
+        self.mem.setFixedHeight(16)
+        self.mem.setFormat("memory: not read yet")
+        lay.addWidget(self.mem)
+        self.state = QLabel("")
+        self.state.setStyleSheet(f"color: {C['text_dim']};")
+        self.state.setWordWrap(True)
+        lay.addWidget(self.state)
+
+    # ---- reading
+    def refresh(self):
+        if self.link.recording:               # no background SysEx while the MPC records (see link.recording)
+            self.state.setText("MPC is recording: list not read")
+            return
+        self.state.setText("reading…")
+        self.lst.refresh()
+
+    def update_current(self, seq):
+        """The live reader has fresher data for the sequence that's open (after our edits / MPC changes):
+        use it for that row without walking the whole chain again."""
+        if not seq or not seq.get("head_raw"):
+            return
+        raw = seq["head_raw"]
+        num = raw[S.NUM_OFF] if len(raw) > S.NUM_OFF else 0
+        old = self.lst.entries.get(num)
+        if not old or old["addr"] != seq["addr"]:
+            return                             # not in the list (yet): the next walk picks it up
+        e = parse_entry(seq["addr"], raw)
+        if e != old:
+            if self.lst.used is not None:
+                self.lst.used += e["size"] - old["size"]      # notes added / removed: the chain grew / shrank
+            self.lst.entries[num] = e
+            self._fill()
+
+    def set_current(self, num):
+        if num != self.current:
+            self.current = num
+            self._fill()
+
+    # ---- showing
+    def _fill(self):
+        lst = self.lst
+        if lst.error:
+            self.state.setText(f"list not complete: {lst.error}")
+        elif lst.used is not None:
+            n = len(lst.entries)
+            extra = f" · {len(lst.other)} other blocks" if lst.other else ""
+            self.state.setText(f"{n} sequence{'s' if n != 1 else ''} in use{extra}")
+        if lst.used is not None:
+            self.mem.setValue(round(1000 * lst.used / ARENA_SIZE))
+            self.mem.setFormat(f"memory {100 * lst.used / ARENA_SIZE:.1f}%")
+            self.mem.setToolTip(f"Sequence memory in use: {lst.used // 1024} of {ARENA_SIZE // 1024} KB "
+                                "(all sequences' notes and events share it)")
+        if lst.other:
+            self.state.setToolTip("Blocks without a sequence number 1-99:\n" + "\n".join(
+                f"0x{e['addr']:08X}  #{e['num']}  {e['name']}  {e['size']} B" for e in lst.other))
+        keep = self.tree.currentItem().data(0, Qt.UserRole) if self.tree.currentItem() else None
+        scroll = self.tree.verticalScrollBar().value()
+        self.tree.clear()
+        nums = range(1, SEQ_MAX + 1) if self.unused_cb.isChecked() else sorted(lst.entries)
+        dim, acc = QColor(C["text_dim"]), QColor(C["accent"])
+        bold = QFont(self.tree.font())
+        bold.setBold(True)
+        for num in nums:
+            e = lst.entries.get(num)
+            if e:
+                cols = [f"{num:02d}", e["name"], str(e["bars"]),
+                        f"{e['tempo']:.1f}" if e["tempo"] else "?", str(e["events"])]
+            else:
+                cols = [f"{num:02d}", "(unused)", "", "", ""]
+            it = QTreeWidgetItem(cols)
+            it.setData(0, Qt.UserRole, num)
+            for c in (0, 2, 3, 4):
+                it.setTextAlignment(c, Qt.AlignRight | Qt.AlignVCenter)
+            if not e:
+                for c in range(len(cols)):
+                    it.setForeground(c, dim)
+            if num == self.current:
+                it.setText(0, "▶ " + cols[0])
+                for c in range(len(cols)):
+                    it.setFont(c, bold)
+                    it.setForeground(c, acc)
+                it.setToolTip(1, "The MPC is on this sequence")
+            self.tree.addTopLevelItem(it)
+            if num == keep:
+                self.tree.setCurrentItem(it)
+        self.tree.verticalScrollBar().setValue(scroll)
+
+    def row_text(self, num):
+        """Tests: the shown texts of a sequence's row, or None when it isn't shown."""
+        for i in range(self.tree.topLevelItemCount()):
+            it = self.tree.topLevelItem(i)
+            if it.data(0, Qt.UserRole) == num:
+                return [it.text(c) for c in range(len(self.COLS))]
+        return None

@@ -87,6 +87,10 @@ BANK_ADDR = 0x8849C98C
 # track * 0x30 + sequence + 0xFD0, reads it here; tools/track_select_probe.py confirmed it on HW). The OS writes it
 # only at 884DD856 / 884DD946 (copy of the MAIN screen's track field, kept between 1 and 48).
 CUR_TRACK = 0x881D3B88
+# The MPC's current SEQUENCE number: u16, 1..99, right before the track (firmware 884B7E5C = the OS's "select
+# sequence": writes this, then looks the block up with 884B05CC, then sets the sequence pointer 0x8847CBC8).
+# One 4-byte PEEK at CUR_SEQ reads both: [seq lo, seq hi, track lo, track hi].
+CUR_SEQ = 0x881D3B86
 
 
 # ------------------------------------------------------------------ number codecs

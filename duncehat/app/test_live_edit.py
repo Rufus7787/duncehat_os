@@ -1088,5 +1088,86 @@ assert grid.pat.bars == 1 and page.bars_box.value() == 1
 in_sync("shorten")
 print(f"ok  shorten to 1 bar: 'no' = nothing changed; 'yes' = {len(cut)} notes after bar 1 removed, then length 1")
 
+# ---- sequences panel (seqlist.py): every sequence on the MPC, read-only
+SP = page.seqs
+
+
+def list_read():
+    SP.refresh()
+    wait(lambda: not SP.lst.busy, 10, "sequence list")
+    settle(0.1)
+
+
+# 46. the walk finds all blocks (in creation order 3, 12, 7, then the open one = 1), sorted by number in the list
+list_read()
+E = SP.lst.entries
+assert SP.lst.error is None, SP.lst.error
+assert sorted(E) == [1, 3, 7, 12], sorted(E)
+assert E[3]["name"] == "Verse" and E[3]["bars"] == 4 and E[3]["tempo"] == 120.0 and E[3]["events"] == 20
+assert E[12]["events"] == 0 and E[1]["addr"] == live.seq["addr"] and E[1]["events"] == n_events()
+assert SP.lst.used == len(mpc.arena_pre) + len(mpc.seq_blk) + 4, SP.lst.used
+shown = [SP.tree.topLevelItem(i).data(0, Qt.UserRole) for i in range(SP.tree.topLevelItemCount())]
+assert shown == [1, 3, 7, 12], shown
+assert SP.row_text(7)[1:] == ["Chorus", "8", "95.5", str(E[7]["events"])], SP.row_text(7)
+print(f"ok  sequences list: 4 blocks walked (3, 12, 7, 1 in memory), shown 1/3/7/12 with name, bars, BPM, events; "
+      f"memory {SP.mem.format()}")
+
+# 47. the MPC's current sequence is marked; it changes on the MPC -> mark moves, list read again
+wait(lambda: L.mpc_seq == 1, 5, "seq number poll")
+wait(lambda: SP.row_text(1)[0].startswith("▶"), 5, "mark on 1")
+walks = []
+SP.lst.ready.connect(lambda: walks.append(1))
+mpc.seq_num = 7
+wait(lambda: SP.row_text(7)[0].startswith("▶") and not SP.row_text(1)[0].startswith("▶"), 5, "mark on 7")
+wait(lambda: walks, 5, "list re-read after the change")
+mpc.seq_num = 1
+wait(lambda: SP.row_text(1)[0].startswith("▶"), 5, "mark back on 1")
+print("ok  current sequence marked (u16 at 0x881D3B86, read with the track); MPC change -> mark moves + list re-read")
+
+# 48. unused numbers on request
+SP.unused_cb.setChecked(True)
+assert SP.tree.topLevelItemCount() == 99 and SP.row_text(2)[1] == "(unused)" and SP.row_text(99)[1] == "(unused)"
+SP.unused_cb.setChecked(False)
+assert SP.tree.topLevelItemCount() == 4
+print("ok  'unused' shows all 99 numbers, empty ones as (unused)")
+
+# 49. a note added from the app: the open sequence's row + memory follow without a new walk
+wait(lambda: not SP.lst.busy, 10, "re-reads from 47 done")
+settle(0.3)
+used0, ev0 = SP.lst.used, n_events()
+page._set_live(True)
+L.playing = mpc.playing = False
+walks.clear()
+pick = next(iter(page.rows))
+page._focus(pick)
+page._last_track = pick
+page._add_note(0, 5)
+wait(lambda: n_events() == ev0 + 1, 10, "note added")
+wait(lambda: SP.row_text(1)[4] == str(ev0 + 1), 5, "row follows")
+assert SP.lst.used == used0 + S.EV_SIZE and not walks, (SP.lst.used, used0, walks)
+print("ok  note added: sequence 1's row shows +1 event and memory +16 bytes, no new walk")
+
+# 50. a broken chain (odd block size): the walk stops, says why, keeps the last good list
+saved = mpc.arena_pre
+bad = bytearray(saved)
+bad[0:4] = (len(bad) + 3).to_bytes(4, "little")
+mpc.arena_pre = bytes(bad)
+list_read()
+assert SP.lst.error and "odd size" in SP.lst.error and sorted(SP.lst.entries) == [1, 3, 7, 12], SP.lst.error
+assert "not complete" in SP.state.text()
+mpc.arena_pre = saved
+list_read()
+assert SP.lst.error is None
+print("ok  broken chain: walk stops with a reason, last good list kept")
+
+# 51. MPC recording: no walk (background SysEx could end up in the take)
+L.rec = True
+walks.clear()
+SP.refresh()
+settle(0.3)
+assert not walks and not SP.lst.busy and "recording" in SP.state.text()
+L.rec = False
+print("ok  while recording: list not read")
+
 L.stop()
 print("ALL OK")

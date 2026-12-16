@@ -277,6 +277,7 @@ class Link(QObject):
         self.bank = 0
         self.program = None
         self.mpc_track = None            # the MPC's current track 1..48 (read with the LEDs), None = not read yet
+        self.mpc_seq = None              # the MPC's current sequence number 1..99 (same read), None = not read yet
         self.pad_names = [""] * 48
         self.note_map = list(P.DEFAULT_NOTES)
         self.note_map_real = False
@@ -458,18 +459,25 @@ class Link(QObject):
                 return                         # MPC is recording: see `recording`
             self._resync = False
         self._req("peek", (P.INPUT_OBJ + P.IN_LED_MASK, 13), "leds", tries=1, timeout=0.3)
-        # Same moment: which track the MPC is on (2 bytes, cheap). Not during the one-off LED check while recording:
-        # every SysEx we send then can end up in the recording.
+        # Same moment: which sequence + track the MPC is on (4 bytes, cheap: the two u16s sit next to each other).
+        # Not during the one-off LED check while recording: every SysEx we send then can end up in the recording.
         if not self._quiet:
-            self._req("peek", (P.CUR_TRACK, 2), "track", tries=1, timeout=0.3)
+            self._req("peek", (P.CUR_SEQ, 4), "track", tries=1, timeout=0.3)
 
     def _on_track(self, b):
-        """Reply to the track read: a u16, low byte first. Anything outside 1..48 = not a real reading."""
-        if len(b) < 2:
+        """Reply to the sequence + track read: two u16, low byte first. Outside 1..99 / 1..48 = not a real reading."""
+        if len(b) < 4:
             return
-        t = b[0] | b[1] << 8                    # two bytes -> one number (little-endian, like the SH3 CPU)
+        s = b[0] | b[1] << 8                    # two bytes -> one number (little-endian, like the SH3 CPU)
+        t = b[2] | b[3] << 8
+        changed = False
+        if 1 <= s <= 99 and s != self.mpc_seq:
+            self.mpc_seq = s
+            changed = True
         if 1 <= t <= 48 and t != self.mpc_track:
             self.mpc_track = t
+            changed = True
+        if changed:
             self.state_changed.emit()
 
     def _on_leds(self, b):
