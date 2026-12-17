@@ -141,6 +141,8 @@ class SeqPanel(QWidget):
     (seqtrack.SeqSelect). The list itself only reads."""
 
     picked = Signal(int)                      # a row was clicked: sequence number
+    play_next = Signal()                      # "▶ now": play the queued sequence right away ([STEP>])
+    cancel_next = Signal()                    # "✕": cancel the queue ([<STEP])
 
     COLS = ("#", "Name", "Bars", "BPM", "Events")
 
@@ -150,6 +152,7 @@ class SeqPanel(QWidget):
         self.lst = SeqList(link)
         self.lst.ready.connect(self._fill)
         self.current = None                   # MPC's current sequence number (as last shown)
+        self.next = 0                         # queued next sequence (0 = none)
 
         lay = QVBoxLayout(self)
         lay.setContentsMargins(8, 8, 4, 4)
@@ -179,8 +182,28 @@ class SeqPanel(QWidget):
         hd.setSectionResizeMode(QHeaderView.ResizeToContents)
         hd.setSectionResizeMode(1, QHeaderView.Stretch)
         self.tree.itemClicked.connect(lambda it, _c: self.picked.emit(it.data(0, Qt.UserRole)))
-        self.tree.setToolTip("Click a sequence: the MPC switches to it (MPC stopped; never while recording)")
+        self.tree.setToolTip("Click a sequence: the MPC switches to it. While it plays: queued as the next sequence\n"
+                             "(click the playing one = cancel the queue). Never while recording.")
         lay.addWidget(self.tree, 1)
+
+        nx = QHBoxLayout()                    # the queued "next sequence" (only while one is queued)
+        self.next_lbl = QLabel("")
+        self.next_lbl.setStyleSheet(f"color: {C['accent']}; font-weight: bold;")
+        self.next_now = QPushButton("▶ now")
+        self.next_now.setToolTip("Play the queued sequence right away ([STEP>] on the MPC)")
+        self.next_now.clicked.connect(self.play_next)
+        self.next_x = QPushButton("✕")
+        self.next_x.setFixedWidth(28)
+        self.next_x.setToolTip("Cancel the queued sequence ([<STEP] on the MPC)")
+        self.next_x.clicked.connect(self.cancel_next)
+        nx.addWidget(self.next_lbl, 1)
+        nx.addWidget(self.next_now)
+        nx.addWidget(self.next_x)
+        self.next_row = QWidget()
+        self.next_row.setLayout(nx)
+        nx.setContentsMargins(0, 0, 0, 0)
+        self.next_row.setVisible(False)
+        lay.addWidget(self.next_row)
 
         self.mem = QProgressBar()
         self.mem.setRange(0, 1000)
@@ -221,6 +244,12 @@ class SeqPanel(QWidget):
     def set_current(self, num):
         if num != self.current:
             self.current = num
+            self._fill()
+
+    def set_next(self, num):
+        num = num or 0
+        if num != self.next:
+            self.next = num
             self._fill()
 
     # ---- showing
@@ -267,10 +296,19 @@ class SeqPanel(QWidget):
                     it.setFont(c, bold)
                     it.setForeground(c, acc)
                 it.setToolTip(1, "The MPC is on this sequence")
+            elif num == self.next:
+                it.setText(0, "⏭ " + cols[0])
+                for c in range(len(cols)):
+                    it.setForeground(c, acc)
+                it.setToolTip(1, "Queued: the MPC plays this one when the current sequence ends")
             self.tree.addTopLevelItem(it)
             if num == keep:
                 self.tree.setCurrentItem(it)
         self.tree.verticalScrollBar().setValue(scroll)
+        if self.next:
+            e = lst.entries.get(self.next)
+            self.next_lbl.setText(f"Next: {self.next:02d}" + (f" {e['name']}" if e else ""))
+        self.next_row.setVisible(bool(self.next))
 
     def row_text(self, num):
         """Tests: the shown texts of a sequence's row, or None when it isn't shown."""

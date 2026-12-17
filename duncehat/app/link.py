@@ -278,6 +278,7 @@ class Link(QObject):
         self.program = None
         self.mpc_track = None            # the MPC's current track 1..48 (read with the LEDs), None = not read yet
         self.mpc_seq = None              # the MPC's current sequence number 1..99 (same read), None = not read yet
+        self.mpc_next = 0                # queued "next sequence" (read while playing), 0 = none
         self.pad_names = [""] * 48
         self.note_map = list(P.DEFAULT_NOTES)
         self.note_map_real = False
@@ -463,6 +464,8 @@ class Link(QObject):
         # Not during the one-off LED check while recording: every SysEx we send then can end up in the recording.
         if not self._quiet:
             self._req("peek", (P.CUR_SEQ, 4), "track", tries=1, timeout=0.3)
+            if self.playing or self.mpc_next:            # the queued next sequence matters only around playback
+                self._req("peek", (P.NEXT_SEQ, 2), "nextseq", tries=1, timeout=0.3)
 
     def _on_track(self, b):
         """Reply to the sequence + track read: two u16, low byte first. Outside 1..99 / 1..48 = not a real reading."""
@@ -671,6 +674,15 @@ class Link(QObject):
         if tag == "track":
             if not d.get("timeout"):
                 self._on_track(d.get("bytes") or [])
+            return
+        if tag == "nextseq":
+            b = d.get("bytes") or []
+            if not d.get("timeout") and len(b) >= 2:
+                n = b[0] | b[1] << 8
+                n = n if 1 <= n <= 99 else 0
+                if n != self.mpc_next:
+                    self.mpc_next = n
+                    self.state_changed.emit()
             return
         if d.get("timeout"):
             if tag == "ping":

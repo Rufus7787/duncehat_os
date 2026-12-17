@@ -91,6 +91,10 @@ CUR_TRACK = 0x881D3B88
 # sequence": writes this, then looks the block up with 884B05CC, then sets the sequence pointer 0x8847CBC8).
 # One 4-byte PEEK at CUR_SEQ reads both: [seq lo, seq hi, track lo, track hi].
 CUR_SEQ = 0x881D3B86
+# The queued "next sequence" (MPC playing, wheel on MAIN 'Sq:', manual ch. 3): u16 at sequencer 0x8847C10C + 0xAE4,
+# 0 = nothing queued. Set by the OS's 884B8620 (skips empty sequences; 0 = cancel), used and cleared at the loop end
+# by the sequencer (884B695C: calls the select-sequence function 884B7E5C with it).
+NEXT_SEQ = 0x8847CBF0
 
 
 # ------------------------------------------------------------------ number codecs

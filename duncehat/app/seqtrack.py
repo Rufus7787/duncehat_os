@@ -18,10 +18,12 @@ How "live" works, all with small PEEKs that go out only when the link is idle:
 Nothing at all while the MPC records: everything we send would end up in the sequence (see link.recording).
 Not seen by the watch: an in-place change on the MPC that keeps the size (e.g. step-edit a velocity): press ↻.
 """
+import json
+import os
 import struct
 import time
 
-from PySide6.QtCore import Qt, QObject, QTimer, Signal
+from PySide6.QtCore import Qt, QObject, QTimer, Signal, QStandardPaths
 from PySide6.QtWidgets import (QWidget, QVBoxLayout, QHBoxLayout, QLabel, QPushButton, QCheckBox, QListWidget,
                                QListWidgetItem, QSplitter, QScrollBar, QApplication, QMenu, QMessageBox,
                                QDoubleSpinBox, QInputDialog, QSpinBox)
@@ -52,6 +54,7 @@ class LiveSeq(QObject):
     header_changed = Signal()     # only name / tempo / bars / a track name changed (no full read needed)
     wrote = Signal()              # one of OUR header / name writes stuck (the page then nudges the MPC's screen)
     mutes_changed = Signal()
+    mute_wrote = Signal()         # one of OUR mute writes stuck (the page then redraws the MPC's TRACK MUTE page)
     notes_written = Signal(list, list)   # note edit done: [event numbers written OK], [event numbers that failed]
     status = Signal(str)          # one line for the page's top bar
     message = Signal(str)         # for the app's status line
@@ -315,6 +318,8 @@ class LiveSeq(QObject):
         elif len(mw["ok"]) == 1:
             t, on = mw["ok"][0]
             self.logged.emit(f"Track {t:02d} {'muted' if on else 'unmuted'} on the MPC")
+        if mw["ok"]:
+            self.mute_wrote.emit()
         if mw["done"]:
             mw["done"](not mw["failed"])
 
@@ -996,6 +1001,27 @@ class FieldSelect(QObject):
         """Cursor not on our field: press a cursor key to get it there? True = pressed one (wait for the screen)."""
         return False
 
+    def _addr(self):
+        """Where the value is read back."""
+        return self.ADDR
+
+    def _matches(self, n):
+        """Is the number under the cursor the MPC's current value (= the cursor is really on our field)?"""
+        cur = self._cur()
+        return cur is None or n == cur
+
+    def _start(self, n):
+        """The value the wheel turns from (normally what the LCD showed)."""
+        return n
+
+    def _after(self, v, delta):
+        """What one wheel click of `delta` (+1/-1) should give, starting at v."""
+        return v + delta
+
+    def _clicks(self, v):
+        """How many wheel clicks from v to the target (sign = direction)."""
+        return self.want - v
+
     # ---- the job
     @property
     def busy(self):
@@ -1035,18 +1061,17 @@ class FieldSelect(QObject):
         if self.step != "lcd" or time.time() < self.hold:
             return
         n = self._field_value(codes, cursor)
-        cur = self._cur()
-        if n is None or not self.LO <= n <= self.HI or (cur is not None and n != cur):
+        if n is None or not self.LO <= n <= self.HI or not self._matches(n):
             if self._walk(codes, cursor):              # pressed a cursor key: look again once the screen changed
                 self.moves += 1
                 self.hold = time.time() + 0.25
                 self.timer.start(int(self.WAIT_LCD * 1000))
             return                        # not (yet) our field: wait for the next screen or the timeout
-        self.start = n
-        if n == self.want:
+        self.start = self._start(n)
+        if self.start == self.want:
             self._finish(True)
             return
-        self._turn(1 if self.want > n else -1, "probe")
+        self._turn(1 if self.want > self.start else -1, "probe")
 
     def _turn(self, delta, next_step):
         if self.link.recording:
@@ -1061,7 +1086,7 @@ class FieldSelect(QObject):
 
     def _read(self):
         if self.busy:
-            self.link.peek(self.ADDR, 2, self.TAG + self.step)
+            self.link.peek(self._addr(), 2, self.TAG + self.step)
             self.timer.start(1500)
 
     def _on_reply(self, tag, d):
@@ -1074,13 +1099,13 @@ class FieldSelect(QObject):
             return
         v = b[0] | b[1] << 8
         if self.step == "probe":
-            if v == self.start + self.last_delta:
+            if v == self._after(self.start, self.last_delta):
                 self.before = v
                 self._set(v)
                 if v == self.want:
                     self._finish(True)
                 else:
-                    self._turn(self.want - v, "check")         # field confirmed: the rest in one go
+                    self._turn(self._clicks(v), "check")       # field confirmed: the rest in one go
             else:
                 self.link.wheel_steps(-self.last_delta)        # undo the one step, whatever it changed
                 self._finish(False, f"one DATA step didn't change the {self.NOUN} (still {v:02d}): stepped back. "
@@ -1099,7 +1124,7 @@ class FieldSelect(QObject):
                 self.tries = 0
             self.before = v
             if self.LO <= v <= self.HI:
-                self._turn(self.want - v, "check")
+                self._turn(self._clicks(v), "check")
             else:
                 self._finish(False, f"MPC reported {self.NOUN} {v} (not {self.LO}..{self.HI}): stopped")
 
@@ -1159,32 +1184,133 @@ def seq_at(codes, cursor):
 
 
 class SeqSelect(FieldSelect):
-    """[SEQUENCE] = the MAIN page; its 'Sq:' field, value read back from P.CUR_SEQ (u16, 1..99).
-    Only while the MPC is STOPPED: while it plays, turning that field doesn't switch, it queues a 'next sequence'
-    (manual ch. 3; the OS's own select 0x884B0710 also does nothing while playing / recording).
-    Unlike [TRACK], [SEQUENCE] may leave the cursor on another field (bar, tempo): then the cursor keys walk it to
-    'Sq:' first. On the MAIN page they only move the cursor, they never change a value."""
+    """[SEQUENCE] = the MAIN page; its 'Sq:' field. Two modes, like on the unit (manual ch. 3, "Next Sequence"):
+
+    MPC stopped: the wheel switches the sequence; read back P.CUR_SEQ (u16, 1..99).
+    MPC playing: the same wheel QUEUES a "next sequence": the MPC plays it when the current one reaches its end.
+        Read back P.NEXT_SEQ (u16 at sequencer + 0xAE4, 0 = nothing queued). The OS's own setter (884B8620) SKIPS
+        empty sequences, so one wheel click goes to the next USED number (from the sequences list, `used()`), and
+        an empty sequence can't be queued at all. Picking the sequence that is playing = cancel the queue
+        ([<STEP], as on the unit). Never while recording (the manual: next sequence can't be used then).
+
+    [SEQUENCE] may leave the cursor on another field (bar, tempo): the cursor keys walk it to 'Sq:' first.
+    On the MAIN page they only move the cursor, they never change a value."""
 
     KEY, ADDR, LO, HI = "SEQUENCE", P.CUR_SEQ, 1, 99
     NOUN, TAG = "sequence", "seqs:"
     MAX_MOVES = 6
+    CANCEL_WAIT = 300                     # ms after [<STEP] before reading the queue back
+
+    def __init__(self, link, used=None):
+        super().__init__(link)
+        self.used = used or (lambda: None)  # -> set of used sequence numbers (None = unknown)
+        self.queue = False
+
+    def select(self, v):
+        L = self.link
+        if self.busy:
+            if self.queue == (L.playing and not L.recording):
+                self.want = v             # same mode: the running job aims at the new target
+            return
+        self.queue = bool(L.playing and not L.recording)
+        if self.queue and v == L.mpc_seq:                     # the one that's playing: cancel the queue
+            if not L.mpc_next:
+                self.done.emit(True, f"Sequence {v:02d} is already playing")
+                return
+            self.want = 0
+            self.step = "cancel"
+            L.tap("STEP_BACK")
+            QTimer.singleShot(self.CANCEL_WAIT, self._read)
+            return
+        used = self.used()
+        if self.queue and used is not None and v not in used:
+            self.done.emit(False, f"Sequence {v:02d} is empty: the MPC only queues sequences that have "
+                                  "something in them")
+            return
+        super().select(v)
+
+    def _refuse(self, v):
+        if self.link.recording:
+            return f"MPC is recording: not switching to sequence {v:02d} (never while recording)"
+        return None
 
     def _cur(self):
+        if self.queue:
+            return self.link.mpc_next or self.link.mpc_seq    # the wheel turns from the queued one, else the playing one
         return self.link.mpc_seq
 
     def _store(self, v):
-        self.link.mpc_seq = v
+        if self.queue:
+            self.link.mpc_next = v
+        else:
+            self.link.mpc_seq = v
 
-    def _refuse(self, v):
-        if self.link.playing and not self.link.recording:
-            return (f"MPC is playing: stop it first to switch to sequence {v:02d} (while playing the MPC queues it "
-                    "as 'next sequence' instead; that comes later)")
-        return super()._refuse(v)
+    def _addr(self):
+        return P.NEXT_SEQ if self.queue else P.CUR_SEQ
+
+    def _matches(self, n):
+        if self.queue:                    # the field may show the playing one or the queued one
+            return n in (self.link.mpc_seq, self.link.mpc_next)
+        return super()._matches(n)
+
+    def _start(self, n):
+        return self._cur() if self.queue else n
+
+    def _steps(self, v, d):
+        """Used numbers after v in direction d (+1/-1), nearest first; None = list unknown."""
+        used = self.used()
+        if used is None:
+            return None
+        return sorted((u for u in used if (u - v) * d > 0), key=lambda u: abs(u - v))
+
+    def _after(self, v, delta):
+        if not self.queue:
+            return v + delta
+        nxt = self._steps(v, delta)
+        if nxt is None:
+            return v + delta
+        return nxt[0] if nxt else v       # nothing used that way: the OS leaves it
+
+    def _clicks(self, v):
+        if not self.queue:
+            return self.want - v
+        d = 1 if self.want > v else -1
+        nxt = self._steps(v, d)
+        if nxt is None:
+            return self.want - v
+        return d * sum(1 for u in nxt if (self.want - u) * d >= 0)
+
+    def _on_reply(self, tag, d):
+        if tag == self.TAG + "cancel" and self.step == "cancel":
+            self.timer.stop()
+            b = d.get("bytes") or []
+            if d.get("timeout") or len(b) < 2:
+                self._finish(False, "no answer when reading the queue back")
+                return
+            v = b[0] | b[1] << 8
+            self.link.mpc_next = v
+            self.link.state_changed.emit()
+            self._finish(v == 0, "Next sequence cancelled" if v == 0 else
+                         f"[<STEP] didn't cancel the queue (still {v:02d})")
+            return
+        super()._on_reply(tag, d)
+
+    def _read(self):
+        if self.step == "cancel":
+            self.link.peek(P.NEXT_SEQ, 2, self.TAG + "cancel")
+            self.timer.start(1500)
+            return
+        super()._read()
+
+    def _finish(self, ok, text=None):
+        if ok and text is None and self.queue:
+            text = f"Sequence {self.want:02d} queued: the MPC plays it when this one ends"
+        super()._finish(ok, text)
 
     def _field_value(self, codes, cursor):
         n = seq_at(codes, cursor)
         if n == -1:
-            return self.link.mpc_seq      # on the field, digits mid-blink
+            return self._cur()            # on the field, digits mid-blink
         return n
 
     def _walk(self, codes, cursor):
@@ -1812,15 +1938,21 @@ class TrackRow(QWidget):
             self.num_lbl.setStyleSheet(f"color: {C['accent']}; font-weight: bold;")
             self.num_lbl.setToolTip("")
 
-    def update_from(self, track, soloed=False, solo_on=False):
+    def update_from(self, track, soloed=False, solo_on=False, before_solo=None):
+        """before_solo = this track's mute from before the solo (only while a solo is on). Then M shows THAT,
+        dimmed and locked: your own mute setup stays visible during the solo and comes back at solo off."""
         self.name.setText(track["name"] or f"Track{self.num:02d}")
         self.prog.setText(track["program"])
         self.mute.blockSignals(True)
-        self.mute.setChecked(track["muted"])
+        self.mute.setChecked(track["muted"] if before_solo is None else before_solo)
         self.mute.blockSignals(False)
         self.mute.setStyleSheet("QPushButton { padding: 0; font-weight: bold; }"
                                 "QPushButton:checked { background: #3a1612; color: %s; border-color: %s; }"
+                                "QPushButton:checked:disabled { background: #22100d; color: #8a3a32;"
+                                " border-color: #5a2a24; }"
                                 % (C["danger"], C["danger"]))
+        self.mute.setToolTip("Your mute from before the solo: it comes back at solo off" if solo_on else
+                             "Mute / unmute this track on the MPC")
         self.name.setStyleSheet("font-weight: bold;" + (f" color: {C['text_dim']};" if track["muted"] else ""))
         self.solo.blockSignals(True)
         self.solo.setChecked(soloed)
@@ -1929,8 +2061,17 @@ class SeqTrackPage(QWidget):
         self.all_btn = QPushButton("All")
         self.all_btn.setToolTip("Show all tracks the same (no highlight)")
         self.all_btn.clicked.connect(lambda: self._focus(None))
+        # SOLO 21 + "solo off" live in this header row, next to All: a row that is already there, with a button
+        # of the same height, so the track list doesn't jump down when a solo starts (it used to get its own row)
+        # one yellow button shows the solo AND switches it off: "SOLO 21  ✕"
+        self.solo_off = QPushButton("")
+        self.solo_off.setStyleSheet(f"QPushButton {{ color: {C['accent']}; border-color: {C['accent']};"
+                                    f" background: #2e2a10; font-weight: bold; padding: 4px 8px; }}")
+        self.solo_off.clicked.connect(lambda: self._apply_solo(set()))
+        self.solo_off.setVisible(False)
         th.addWidget(t)
         th.addStretch(1)
+        th.addWidget(self.solo_off)
         th.addWidget(self.all_btn)
         ll.addLayout(th)
         opts = QHBoxLayout()
@@ -1942,20 +2083,10 @@ class SeqTrackPage(QWidget):
         self.hide_cb = QCheckBox("hide muted")
         self.hide_cb.setToolTip("Hide muted tracks here and their notes in the grid (the MPC doesn't change)")
         self.hide_cb.toggled.connect(self._hide_muted)
-        self.solo_lbl = QLabel("")
-        self.solo_lbl.setStyleSheet(f"color: {C['accent']}; font-weight: bold;")
-        self.solo_off = QPushButton("solo off")
-        self.solo_off.setToolTip("Stop the solo: every track gets its own mute back")
-        self.solo_off.clicked.connect(lambda: self._apply_solo(set()))
-        self.solo_off.setVisible(False)
         opts.addWidget(self.hide_cb)
         opts.addStretch(1)
         ll.addLayout(opts)
-        solo_row = QHBoxLayout()
-        solo_row.addWidget(self.solo_lbl, 1)
-        solo_row.addWidget(self.solo_off)
-        ll.addLayout(solo_row)
-        self.solo = {}                 # sequence name -> {"saved": {track: muted before solo}, "on": {soloed}}
+        self.solo = self._load_solo()  # sequence name -> {"saved": {track: muted before solo}, "on": {soloed}}
         self.tracks = QListWidget()
         self.tracks.currentItemChanged.connect(self._row_picked)
         self.tracks.itemClicked.connect(self._row_clicked)   # also a click on the row that's already highlighted
@@ -1972,6 +2103,8 @@ class SeqTrackPage(QWidget):
         # all sequences on the MPC, above the tracks (drag the divider; SEQS button hides it)
         self.seqs = SeqPanel(link)
         self.seqs.picked.connect(self._seq_picked)
+        self.seqs.play_next.connect(lambda: self._next_key("STEP_FWD"))
+        self.seqs.cancel_next.connect(lambda: self._next_key("STEP_BACK"))
         self._seq_seen = None                               # MPC sequence number as last handled
         leftsplit = QSplitter(Qt.Vertical)
         leftsplit.addWidget(self.seqs)
@@ -2033,6 +2166,8 @@ class SeqTrackPage(QWidget):
         self._lcd = None                                    # last MPC screen (codes, cursor): see _redraw_mpc
         link.display.connect(lambda codes, cur: setattr(self, "_lcd", (list(codes), cur)))
         L.mutes_changed.connect(self._mutes)
+        L.mute_wrote.connect(self._redraw_mute_page)
+        self._mute_hop = None                               # [SEQUENCE] -> [TRACK MUTE] in progress
         L.status.connect(self.state.setText)
         L.message.connect(self.message)
         L.logged.connect(self.logged)
@@ -2058,7 +2193,8 @@ class SeqTrackPage(QWidget):
         link.state_changed.connect(self._mpc_seq_check)
         self.sel = TrackSelect(link)                        # app click -> the MPC selects the track
         self.sel.done.connect(self._sel_done)   # after _note_map_check: a track change often changes
-        self.seqsel = SeqSelect(link)                       # click in the sequences list -> the MPC switches
+        self.seqsel = SeqSelect(link, used=lambda: set(self.seqs.lst.entries) if self.seqs.lst.used is not None
+                                else None)          # click in the sequences list -> the MPC switches / queues
         self.seqsel.done.connect(self._seqsel_done)
         self._mpc_seen = None                               # the program too, and that one rebuilds the list
         self._rebuilt_name = None                           # sequence shown last (see _rebuild)
@@ -2128,6 +2264,8 @@ class SeqTrackPage(QWidget):
         self.holder.patterns = [p]
         self.holder.current = 0
         self._map_seen = list(self.link.note_map)
+        if seq and seq["name"] != self._rebuilt_name:
+            self._guess_solo(seq)                # only when a sequence is (first) shown, not on every mute change
         self._fill_tracks()
         self._want_maps()
         name = seq["name"] if seq else None
@@ -2269,6 +2407,39 @@ class SeqTrackPage(QWidget):
         if key:
             L.tap(key)
 
+    def _redraw_mute_page(self):
+        """After OUR mute write: the MPC's TRACK MUTE page (field text 'Track MUTE', from the firmware's
+        TrackMutePageBuilder) only draws the M/. row when it is opened, and pressing [TRACK MUTE] while already on
+        it does NOT redraw (HW 2026-12-16). So: [SEQUENCE] (main page, harmless) -> wait until the LCD has left
+        the page -> [TRACK MUTE]. Not in solo mode ('Track SOLO'): leaving the page cancels the solo (manual)."""
+        L = self.link
+        if L.recording or not L.connected or not self._lcd or self.sel.busy or self._mute_hop:
+            return
+        if "Track MUTE" not in self._lcd_text():
+            return
+        self._mute_hop = {"polls": 0}
+        L.tap("SEQUENCE")
+        QTimer.singleShot(60, self._mute_hop_poll)
+
+    def _mute_hop_poll(self):
+        hop, L = self._mute_hop, self.link
+        if not hop:
+            return
+        hop["polls"] += 1
+        if not L.connected or L.recording:
+            self._mute_hop = None
+            return
+        if "Track MUTE" not in self._lcd_text() or hop["polls"] >= 15:   # left the page (or ~0.9 s: go back anyway)
+            self._mute_hop = None
+            L.tap("TRACK_MUTE")
+            return
+        QTimer.singleShot(60, self._mute_hop_poll)
+
+    def _lcd_text(self):
+        if not self._lcd:
+            return ""
+        return "".join(chr(c) if 32 <= c < 127 else " " for c in self._lcd[0][:32])
+
     def _ask_name(self, title, current):
         """Ask for a name (tests replace this). None = cancelled."""
         text, ok = QInputDialog.getText(self, title, f"New name (max {S.NAME_MAX} characters):", text=current)
@@ -2333,9 +2504,20 @@ class SeqTrackPage(QWidget):
         self.seqs.refresh()
 
     # ---- the sequences panel (seqlist.py)
+    def _next_key(self, key):
+        """▶ now / ✕ under the list: the MPC's own keys for the queue ([STEP>] / [<STEP], manual ch. 3). Only
+        while it plays with something queued: otherwise those keys move the playhead."""
+        L = self.link
+        if not (L.playing and L.mpc_next) or L.recording or self.seqsel.busy:
+            self.message.emit("Nothing queued right now")
+            return
+        L.tap(key)
+        self.message.emit("Playing the queued sequence now" if key == "STEP_FWD" else "Cancelling the queued sequence")
+
     def _mpc_seq_check(self):
         """Sequence changed on the MPC -> mark it in the list and read the list again (cheap, and sequences
         may have been made / copied on the MPC meanwhile). The grid follows by itself (LiveSeq watches the pointer)."""
+        self.seqs.set_next(self.link.mpc_next)
         s = self.link.mpc_seq
         if s is None or s == self._seq_seen:
             return
@@ -2348,14 +2530,16 @@ class SeqTrackPage(QWidget):
     def _seq_picked(self, num):
         """Click in the sequences list = the MPC switches to that sequence ([SEQUENCE] + DATA wheel, checked).
         The grid follows by itself once the MPC is there (LiveSeq sees the sequence pointer change)."""
-        if num == self.link.mpc_seq and not self.seqsel.busy:
-            return
+        L = self.link
+        if num == L.mpc_seq and not self.seqsel.busy and not (L.playing and L.mpc_next):
+            return                                           # (playing one + something queued = cancel the queue)
         if self.sel.busy:                                    # both turn the DATA wheel: one at a time
             self.message.emit("Busy selecting a track on the MPC: click the sequence again in a moment")
             return
         e = self.seqs.lst.entries.get(num)
         what = f"sequence {num:02d}" + (f" ({e['name']})" if e else " (unused)")
-        self.message.emit(f"Switching the MPC to {what}…")
+        self.message.emit(f"Queueing {what} as the next sequence…" if L.playing and not L.recording
+                          else f"Switching the MPC to {what}…")
         self.seqsel.select(num)
 
     def _seqsel_done(self, ok, text):
@@ -2441,9 +2625,64 @@ class SeqTrackPage(QWidget):
         self._mutes()
         self._mark_mpc()
 
+    # ---- the solo survives a restart: it's kept in Documents/duncehatOS/solo.json
+    SOLO_FILE = None                   # tests can point this somewhere else
+
+    def _solo_path(self):
+        if self.SOLO_FILE:
+            return self.SOLO_FILE
+        d = os.path.join(QStandardPaths.writableLocation(QStandardPaths.DocumentsLocation), "duncehatOS")
+        os.makedirs(d, exist_ok=True)
+        return os.path.join(d, "solo.json")
+
+    def _load_solo(self):
+        """JSON only knows lists and text keys, so turn them back into sets and track numbers."""
+        try:
+            with open(self._solo_path(), encoding="utf-8") as f:
+                raw = json.load(f)
+            return {name: {"saved": {int(t): bool(m) for t, m in st["saved"].items()},
+                           "on": {int(t) for t in st["on"]}} for name, st in raw.items()}
+        except (OSError, ValueError, KeyError, TypeError, AttributeError):
+            return {}                  # no file yet, or a broken one: start without a solo
+
+    def _save_solo(self):
+        raw = {name: {"saved": {str(t): m for t, m in st["saved"].items()}, "on": sorted(st["on"])}
+               for name, st in self.solo.items()}
+        try:
+            with open(self._solo_path(), "w", encoding="utf-8") as f:
+                json.dump(raw, f, indent=1)
+        except OSError as e:
+            self.message.emit(f"couldn't save the solo: {e}")
+
+    def _guess_solo(self, seq):
+        """No solo remembered, but exactly ONE track plays and all the others (at least 2) are muted? That's a solo
+        (made before the app remembered solos, or the app was closed some other way): show it as one.
+        We don't know the mutes from before it, so 'solo off' then unmutes every track."""
+        if seq["name"] in self.solo:
+            return
+        tracks = seq["tracks"]
+        playing = [t for t, tr in tracks.items() if not tr["muted"]]
+        if len(tracks) < 3 or len(playing) != 1:
+            return
+        self.solo[seq["name"]] = {"saved": {t: False for t in tracks}, "on": set(playing)}
+        self._save_solo()
+        self.message.emit(f"Track {playing[0]:02d} is the only one playing: shown as SOLO "
+                          f"(solo off unmutes all tracks)")
+
     def _solo_state(self):
         seq = self.live.seq
-        return self.solo.get(seq["name"]) if seq else None
+        if not seq:
+            return None
+        st = self.solo.get(seq["name"])
+        if st and not self.live._mw and getattr(self, "_solo_pending", None) is None:
+            # The MPC is the boss: a remembered solo only counts while its mutes are still there
+            # (soloed tracks playing, every other track muted). Changed on the MPC itself? Then forget it.
+            tracks = seq["tracks"]
+            if not st["on"] or any(tr["muted"] == (t in st["on"]) for t, tr in tracks.items()):
+                self.solo.pop(seq["name"], None)
+                self._save_solo()
+                return None
+        return st
 
     def _mutes(self):
         """Show mutes / solo as the MPC has them now; hide muted rows if asked."""
@@ -2453,10 +2692,10 @@ class SeqTrackPage(QWidget):
         for i in range(self.tracks.count()):
             it = self.tracks.item(i)
             num = it.data(Qt.UserRole)
-            self.rows[num].update_from(p.tracks[num], num in on, bool(st))
+            self.rows[num].update_from(p.tracks[num], num in on, bool(st),
+                                       st["saved"].get(num, False) if st else None)
             it.setHidden(self.hide_cb.isChecked() and p.tracks[num]["muted"])
-        self.solo_lbl.setText(("SOLO " + " ".join(f"{t:02d}" for t in sorted(on))) if st else "")
-        self.solo_off.setVisible(bool(st))
+        self._show_solo(on if st else set())
         self.grid.update()
 
     def _hide_muted(self, on):
@@ -2464,6 +2703,15 @@ class SeqTrackPage(QWidget):
         self._mutes()
 
     # ---- solo, built from the mute bits (the MPC's own solo only lives on its TRACK MUTE page)
+    def _show_solo(self, on, waiting=False):
+        """The SOLO button in the TRACKS header. Up to 3 track numbers, then '+n' (the full list on hover)."""
+        nums = [f"{t:02d}" for t in sorted(on)]
+        short = " ".join(nums[:3]) + (f" +{len(nums) - 3}" if len(nums) > 3 else "")
+        self.solo_off.setText(("SOLO " + short if nums else "solo off") + ("  …" if waiting else "  ✕"))
+        self.solo_off.setToolTip(("Soloed: " + " ".join(nums) + "\n" if nums else "") +
+                                 "Click: solo off, every track gets its own mute back")
+        self.solo_off.setVisible(bool(nums) or waiting)
+
     def _solo_clicked(self, num, add):
         """Click: solo only this track (click it again: solo off). Ctrl/Shift+click: add/remove it."""
         st = self._solo_state()
@@ -2488,7 +2736,7 @@ class SeqTrackPage(QWidget):
             return False
         if self.live._mw:                         # still writing the previous change: do this one right after
             self._solo_pending = set(new)
-            self.solo_lbl.setText(("SOLO " + " ".join(f"{t:02d}" for t in sorted(new)) + " …") if new else "…")
+            self._show_solo(new, waiting=True)
             return True
         tracks, key = seq["tracks"], seq["name"]
         st = self.solo.get(key)
@@ -2508,6 +2756,7 @@ class SeqTrackPage(QWidget):
                 self.solo[key] = st
             else:
                 self.solo.pop(key, None)
+            self._save_solo()
             self._mutes()
             nxt, self._solo_pending = getattr(self, "_solo_pending", None), None
             if nxt is not None and nxt != set(new):

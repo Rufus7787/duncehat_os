@@ -98,6 +98,31 @@ class VirtualMPC:
             prog[0x18 + p * 0xA4 + 0x90] = 50                     # pan: centre
         self.prog = prog                 # program #0; add_program() appends more right after it (like the real RAM)
 
+    def used_seqs(self):
+        """Numbers that have a block (= not 'unused'): the other demo blocks + the open one."""
+        import seqread as S
+        nums, o = {self.seq_blk[S.NUM_OFF]}, 0
+        while o + 0x20 <= len(self.arena_pre):
+            size = int.from_bytes(self.arena_pre[o:o + 4], "little")
+            if not size:
+                break
+            nums.add(self.arena_pre[o + S.NUM_OFF])
+            o += size
+        return nums
+
+    def _queue_step(self, delta):
+        """Like the OS's 884B8620: from the queued one (else the playing one), go |delta| USED sequences that way;
+        empty numbers are skipped, nothing further that way = stays."""
+        used = self.used_seqs()
+        v = self.next_seq or self.seq_num
+        d = 1 if delta > 0 else -1
+        for _ in range(abs(delta)):
+            ahead = sorted((u for u in used if (u - v) * d > 0), key=lambda u: abs(u - v))
+            if not ahead:
+                break
+            v = ahead[0]
+        self.next_seq = v if v != self.seq_num else None
+
     def add_program(self, name, pad_notes):
         """Another program in RAM (index = how many there were), with its own name and pad -> note table."""
         prog = bytearray(P.PROG_STRIDE)
@@ -270,6 +295,9 @@ class VirtualMPC:
             return b[:n]
         if addr == P.PROG_IDX:
             return [0, 0][:n]
+        if P.NEXT_SEQ <= addr < P.NEXT_SEQ + 2:
+            q = self.next_seq or 0
+            return ([q & 0xFF, q >> 8][addr - P.NEXT_SEQ:] + [0] * n)[:n]
         if P.CUR_SEQ <= addr < P.CUR_SEQ + 4:              # u16 sequence, u16 track, low byte first
             b = [self.seq_num & 0xFF, self.seq_num >> 8, self.track & 0xFF, self.track >> 8]
             off = addr - P.CUR_SEQ
@@ -376,6 +404,8 @@ class VirtualMPC:
         elif name == "NOTE_REPEAT":
             self.flash("Note repeat")
         elif name == "TRACK_MUTE":
+            if self.page != "MUTE":
+                self.mute_row = "".join("M" if self.track_muted(n) else "." for n in range(1, 13))
             self.page = "MUTE"
         elif name == "TAP_TEMPO":
             self.flash("Tap tempo")
@@ -391,6 +421,10 @@ class VirtualMPC:
             self.field = min(2, self.field + 1)
         elif name in ("CURSOR_UP", "CURSOR_DOWN"):
             self.list_pos += -1 if name == "CURSOR_UP" else 1
+        elif name in ("STEP_BACK", "STEP_FWD") and self.playing and self.next_seq:
+            if name == "STEP_FWD":                               # manual: [STEP>] = play the next one now
+                self.seq_num = self.next_seq
+            self.next_seq = None                                 # [<STEP] = cancel; either way the queue is used
         elif name in ("STEP_BACK", "STEP_FWD"):
             d = -1 if name == "STEP_BACK" else 1
             if shifted:
@@ -412,8 +446,8 @@ class VirtualMPC:
                 self.bar = max(1, self.bar + delta)
             elif self.field == 1:
                 self.tempo = max(30.0, min(300.0, self.tempo + delta * 0.1 * (10 if self.shift else 1)))
-            elif self.playing:                                   # real MPC: queued as 'next sequence'
-                self.next_seq = max(1, min(99, (self.next_seq or self.seq_num) + delta))
+            elif self.playing and not (self.rec or self.overdub):   # real MPC: queued as 'next sequence'
+                self._queue_step(delta)
             else:
                 self.seq_num = max(1, min(99, self.seq_num + delta))
         elif self.page == "TRACK":
@@ -460,6 +494,8 @@ class VirtualMPC:
                     self.beat, self.bar = 1, self.bar + 1
                     if self.bar > 8:
                         self.bar = 1
+                        if self.next_seq:                        # loop end: the queued sequence takes over
+                            self.seq_num, self.next_seq = self.next_seq, None
         else:
             self.last_tick = now
         self.screen()
@@ -518,8 +554,17 @@ class VirtualMPC:
         if p == "METRONOME":
             return "Count in: REC   " + "Click: 1/4  Vol:80"[:16], 24
         if p == "MUTE":
-            return "Track mute: pads" + "1-12 = tracks   ", -1
+            # real field texts (firmware TrackMutePageBuilder): 'Track MUTE' / 'Track SOLO'; row = M muted, . plays
+            # like the real OS: the row is drawn when the page is OPENED (pressing [TRACK MUTE] on it doesn't redraw)
+            row = getattr(self, "mute_row", None) or "".join("M" if self.track_muted(n) else "." for n in range(1, 13))
+            return ("Track SOLO      " if getattr(self, "mute_solo", False) else "Track MUTE      ") + f"A:{row}  ", -1
         return f"{p:<16}" + "(virtual page)  ", -1
+
+    def track_muted(self, n):
+        """Bit 7 of the track record's byte +0x29 (what the app POKEs)."""
+        import seqread
+        off = seqread.TRACK_OFF + seqread.TRACK_SIZE * n + 0x29
+        return off < len(self.seq_blk) and bool(self.seq_blk[off] & 0x80)
 
     def screen(self, force=False):
         now = time.perf_counter()

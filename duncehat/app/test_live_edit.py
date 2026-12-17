@@ -1014,10 +1014,29 @@ for mpc_page, line2, key in (("MAIN", "Sq:", "SEQUENCE"), ("TRACK", "Tr:", "TRAC
         assert pressed == [P.KEY[key]], (mpc_page, pressed)
     else:
         assert not pressed, (mpc_page, pressed)
+# mute from the app while the MPC shows TRACK MUTE -> [TRACK MUTE] pressed (page redraws); SOLO / MAIN -> nothing
+mt = min(live.seq["tracks"])
+for solo, mpc_page, want_press in ((False, "MUTE", True), (True, "MUTE", False), (False, "MAIN", False)):
+    mpc.page, mpc.mute_solo, mpc.mute_row = mpc_page, solo, None
+    mpc.screen(force=True)
+    page_shown("A:" if mpc_page == "MUTE" else "Sq:")
+    presses.clear()
+    was = live.seq["tracks"][mt]["muted"]
+    assert live.set_mute(mt, not was)
+    wait(lambda: live._mw is None, 5, "mute write")
+    settle(0.8)
+    assert live.seq["tracks"][mt]["muted"] == (not was)
+    pressed = [c for t, c in presses if t == P.EV_PRESS]
+    assert pressed == ([P.KEY["SEQUENCE"], P.KEY["TRACK_MUTE"]] if want_press else []), (solo, mpc_page, pressed)
+    if mpc_page == "MUTE" and not solo and mt <= 12:
+        assert mpc.page == "MUTE"
+        assert mpc.text()[0][18 + mt - 1] == ("M" if not was else "."), mpc.text()
+mpc.mute_solo = False
 mpc.page = "MAIN"
 mpc.screen(force=True)
 mpc.on_event = _orig_ev
 print("ok  after a tempo write: MAIN -> [SEQUENCE] pressed, TRACK -> [TRACK] pressed, LOAD -> nothing pressed")
+print("ok  after a mute write: TRACK MUTE page -> [SEQUENCE] then [TRACK MUTE] (row redrawn), SOLO / MAIN -> nothing")
 
 # ---- 41-45. sequence length (bars u16 at +0x1C; bar table must be plain 4/4; shorter = notes after the end go first)
 def bars_now():
@@ -1059,6 +1078,8 @@ before = head_bytes()
 set_bars(start_bars + 3)
 assert head_bytes() == before and page.bars_box.value() == start_bars + 2
 L.playing = mpc.playing = False
+settle(0.4)                                             # an LED reply sent while "playing" may still be on its way
+L.playing = False
 print("ok  length change while playing: refused, nothing written")
 
 # 44. bar table not plain 4/4 at the new end (another time signature): refused, nothing written, no re-read
@@ -1199,13 +1220,47 @@ pick_seq(1)
 assert mpc.seq_num == 1 and L.mpc_seq == 1 and mpc.tempo == t0, (mpc.seq_num, mpc.tempo, t0, msgs)
 print("ok  07 -> 30 -> 01 in checked batches; the tempo field was never turned")
 
-# 54. playing: refused, nothing pressed, nothing turned
+# 54. playing = QUEUE ("next sequence", like the unit): the wheel queues, read back from P.NEXT_SEQ; the playing
+#     sequence doesn't change; list shows the queued one
 L.playing = mpc.playing = True
-page_before = mpc.page
+wait(lambda: L.playing, 3, "playing seen")
+pick_seq(7)
+assert mpc.next_seq == 7 and mpc.seq_num == 1, (mpc.next_seq, mpc.seq_num, msgs)
+wait(lambda: L.mpc_next == 7 and SP.row_text(7)[0].startswith("⏭") and SP.next_row.isVisibleTo(SP), 5, "⏭ 07")
+assert "queued" in msgs[-1], msgs
+print("ok  playing: click 07 = queued as next (0x8847CBF0 read back), still playing 01, list shows ⏭ 07 + 'Next' line")
+
+# 54b. the OS skips empty sequences: 07 -> 12 is ONE wheel click (08..11 unused); an empty one can't be queued
+pick_seq(12)
+assert mpc.next_seq == 12 and L.mpc_next == 12, (mpc.next_seq, msgs)
+pick_seq(5)
+assert mpc.next_seq == 12 and "empty" in msgs[-1], (mpc.next_seq, msgs)
+print("ok  queue 07 -> 12 skips the empty 08..11 (one click, checked); empty 05 refused")
+
+# 54c. click the playing sequence = cancel the queue ([<STEP])
+pick_seq(1)
+assert mpc.next_seq is None and L.mpc_next == 0 and "cancelled" in msgs[-1], (mpc.next_seq, msgs)
+wait(lambda: not SP.next_row.isVisibleTo(SP), 3, "Next line hidden")
+print("ok  click the playing 01 = queue cancelled ([<STEP]), read back 0")
+
+# 54d. '▶ now' = [STEP>]: the queued one plays right away
 pick_seq(3)
-assert mpc.seq_num == 1 and mpc.next_seq is None and "playing" in msgs[-1], (mpc.seq_num, msgs)
+assert mpc.next_seq == 3
+wait(lambda: L.mpc_next == 3, 3, "next seen")
+SP.next_now.click()
+wait(lambda: mpc.seq_num == 3 and L.mpc_seq == 3 and L.mpc_next == 0, 5, "jumped to 03")
+print("ok  '▶ now' = [STEP>]: 03 plays right away, queue empty")
+
+# 54e. the loop end takes the queued one by itself (sequencer, like 884B695C)
+pick_seq(7)
+assert mpc.next_seq == 7
+mpc.bar, mpc.beat = 8, 4
+wait(lambda: mpc.seq_num == 7 and L.mpc_seq == 7 and L.mpc_next == 0, 8, "loop end -> 07")
+print("ok  loop end: the queued 07 takes over, the app follows")
 L.playing = mpc.playing = False
-print("ok  while playing: refused (no 'next sequence' queued by accident)")
+wait(lambda: not L.playing, 3, "stopped")
+pick_seq(1)
+assert mpc.seq_num == 1, msgs
 
 # 55. recording: refused
 L.rec = True
