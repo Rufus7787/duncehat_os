@@ -34,9 +34,10 @@ TYPE_NOTE = 0x90
 MUTE_BIT = 0x80
 PEEK_MAX = 32
 # Where the fields sit inside one 16-byte note event (see EVENT_FMT): live note edits write only these bytes.
-EV_FIELDS = {"tick": (0, 4), "track": (4, 1), "type": (5, 1), "note": (6, 1), "vel": (7, 1), "len": (8, 2)}
+EV_FIELDS = {"tick": (0, 4), "track": (4, 1), "type": (5, 1), "note": (6, 1), "vel": (7, 1), "len": (8, 2),
+             "level": (0x0B, 1)}
 
-# u32 tick, u8 track, u8 type, u8 note, u8 vel, u16 length, u8 extra, u8 level (12 LEVELS), 4 bytes unknown
+# u32 tick, u8 track, u8 type, u8 note, u8 vel, u16 length, u8 extra, u8 level (12 LEVELS tune), 4 bytes unknown
 EVENT_FMT = "<IBBBBHBB4s"
 
 
@@ -107,11 +108,31 @@ def tempo_bytes(bpm):
     return struct.pack("<H", v)
 
 
-def level_index(v):
-    """The 12-LEVELS byte -> level 1..12, or None. Seen on HW: 0x88, 0x92 ... 0xF6 = 136 + 10*k."""
-    if v and 136 <= v <= 246 and (v - 136) % 10 == 0:
-        return (v - 136) // 10 + 1
-    return None
+# 12 LEVELS Tune (HW 2026-12-17, twelve-levels-findings): the note's +0x0B byte is a SIGNED tune offset, 10 per
+# semitone: (T + pad - 1) * 10. 0 = no offset (a normal note, or the level that lands on 0). Velo mode stores nothing
+# here (only the velocity). The byte can hold -12.8 .. +12.7 semitones; the app's rows go from -12 to +12.
+TUNE_MIN, TUNE_MAX = -12, 12
+
+
+def tune_of(level):
+    """The note's level byte (0..255 as read) -> tune offset in semitones (-12.8 .. +12.7)."""
+    level &= 0xFF
+    return (level - 256 if level >= 128 else level) / 10
+
+
+def tune_byte(semis):
+    """Semitones -> the level byte (0..255), kept inside what the byte can hold."""
+    v = max(-128, min(127, int(round(semis * 10))))
+    return v & 0xFF
+
+
+def tune_label(level):
+    """'+3', '−12', '+2.5' for a tuned note, '' for 0 (a normal note)."""
+    t = tune_of(level)
+    if not t:
+        return ""
+    s = f"{abs(t):.1f}".rstrip("0").rstrip(".")
+    return ("+" if t > 0 else "\u2212") + s
 
 
 def parse_events(raw):
@@ -276,8 +297,8 @@ class SeqReader(QObject):
 
 # ------------------------------------------------------------------ a test sequence (virtual MPC + tests)
 def demo_block(note_for_pad):
-    """A small MPC-style sequence block: 2 bars, track 1 kick/snare, track 2 hats, track 3 (muted) a 12-LEVELS
-    run, track 4 a long note over the bar line, plus one SysEx event that the reader must skip.
+    """A small MPC-style sequence block: 2 bars, track 1 kick/snare, track 2 hats, track 3 (muted) a 12-LEVELS Tune
+    run (-12 .. -1 semitones), track 4 a long note over the bar line, plus one SysEx event that the reader must skip.
     note_for_pad = the program's pad -> note list (48)."""
     kick, snare, hat, perc = (note_for_pad[i] for i in (1, 5, 2, 8))
     ev = []

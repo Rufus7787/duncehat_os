@@ -30,7 +30,7 @@ from PySide6.QtWidgets import (QWidget, QVBoxLayout, QHBoxLayout, QLabel, QPushB
 
 import protocol as P
 import seqread as S
-from grid import GridView, pad_label, HEADER_W
+from grid import GridView, pad_label, HEADER_W, ARROW_W
 from model import Note, Pattern, Project, PPQ
 from PySide6.QtGui import QPainter, QColor, QPen
 from PySide6.QtCore import QRectF, QPointF, QEvent
@@ -649,7 +649,7 @@ class LiveSeq(QObject):
     def _expected(n):
         """The bytes we believe event n has (only the fields we know)."""
         return {"tick": n["tick"], "track": n["track"], "type": S.TYPE_NOTE, "note": n["note"], "vel": n["vel"],
-                "len": n["len"]}
+                "len": n["len"], "level": n.get("level", 0)}
 
     @staticmethod
     def _get(b, field):
@@ -821,20 +821,27 @@ class LiveSeq(QObject):
                                 "nothing more changed, reading it again")
                 return
             op["expected"] = b[:S.EV_SIZE]
-            if op["op"] == "move" and op.get("note") is not None and op["note"] != n["note"]:
+            if op["op"] == "move":                      # other pad and/or other tune: POKE those bytes first, in place
                 new = bytearray(op["expected"])
-                new[S.EV_FIELDS["note"][0]] = op["note"]
-                op["new"] = bytes(new)
-                self.link.poke(self._ev_addr(n["idx"]) + S.EV_FIELDS["note"][0], [op["note"]], "seqw:sw_note")
-                return
+                for f in ("note", "level"):
+                    if op.get(f) is not None:
+                        self._put(new, f, op[f])
+                diff = [k for k in range(S.EV_SIZE) if new[k] != op["expected"][k]]
+                if diff:
+                    op["new"] = bytes(new)
+                    lo, hi = diff[0], diff[-1] + 1
+                    self.link.poke(self._ev_addr(n["idx"]) + lo, new[lo:hi], "seqw:sw_note")
+                    return
             self._sw_send(op)
         elif what == "sw_note":
             self.link.peek(self._ev_addr(op["n"]["idx"]), S.EV_SIZE, "seqw:sw_nchk")
         elif what == "sw_nchk":
             if b[:S.EV_SIZE] != op["new"]:
-                self._sw_finish("The MPC did not keep the new pad of a moved note: reading the sequence again")
+                self._sw_finish("The MPC did not keep the new pad / tune of a moved note: reading the sequence again")
                 return
-            op["n"]["note"] = op["note"]
+            for f in ("note", "level"):
+                if op.get(f) is not None:
+                    op["n"][f] = op[f]
             op["expected"] = op["new"]
             self._sw_send(op)
         else:                                           # reply to NOTE_ADD / NOTE_DEL / NOTE_MOVE
@@ -1464,7 +1471,7 @@ class LiveGrid(GridView):
     pad_picked = Signal(int)         # a pad name in the left column was clicked
     edited = Signal(str, list)       # field ("vel" / "len"), [(Note, old value), ...] after a drag
     refused = Signal(str)            # an edit that can't happen now (LIVE EDIT off, recording, busy)
-    add_requested = Signal(int, int)     # pad, tick (double-click on an empty spot)
+    add_requested = Signal(int, int, int)    # pad, tick, level byte (double-click on an empty spot; tune row = tune)
     delete_requested = Signal(list)      # [Note, ...]
     paste_requested = Signal(int)        # tick (the paste marker)
     move_requested = Signal(list, int)   # [Note, ...], target track (right-click menu)
@@ -1623,8 +1630,24 @@ class LiveGrid(GridView):
         dt = max(lo, min(hi, dt))
         dp = self.pad_of(pos.y()) - self.pad_of(d["p0"].y())
         dp = max(-min(p for _, _, p in d["orig"]), min(47 - max(p for _, _, p in d["orig"]), dp))
+        # An unfolded pad (12 LEVELS tune rows): up/down INSIDE its rows = another tune (the +0x0B byte), not another
+        # pad. Only notes of unfolded pads get retuned; out of the pad's rows it's a normal pad move again.
+        ap = next(p for n, _, p in d["orig"] if n is d["anchor"])
+        dtu = 0
+        if ap in self.unfolded:
+            pad_now, tu1 = self.tune_at(pos.y())
+            if pad_now == ap:
+                dp = 0
+                tu0 = self.tune_at(d["p0"].y())[1]
+                if tu1 is None:                          # on the pad's own row: as if on its top tune row
+                    tu1 = self._layout()["rows"][ap][0]
+                dtu = tu1 - tu0 if tu0 is not None else 0
+        d["dtu"] = dtu
         for n, t, p in d["orig"]:
             n.tick, n.pad = t + dt, p + dp
+            lv0 = d["lv"][n.id]
+            n.level = (S.tune_byte(max(S.TUNE_MIN, min(S.TUNE_MAX, S.tune_of(lv0) + dtu)))
+                       if dtu and p in self.unfolded else lv0)
         if dp != d.get("last_dp"):                       # another pad row: hear it (like the DAW grid)
             d["last_dp"] = dp
             if dp and not self.link.recording:
@@ -1635,6 +1658,8 @@ class LiveGrid(GridView):
     def _move_text(self):
         d, a = self.drag, self.drag["anchor"]
         t = f"{self.fmt(a.tick)} · pad {pad_label(a.pad)} · {'free' if d.get('free') else 'snap ' + self.snap_name()}"
+        if a.pad in self.unfolded:
+            t += f" · tune {S.tune_label(a.level) or '0'}"
         if d.get("blocked") and d.get("bounded"):
             return t + " · can't pass the next note" + (" (stop the MPC to pass it)" if self.link.playing else "")
         return t
@@ -1652,7 +1677,14 @@ class LiveGrid(GridView):
                 self.update()
             return
         if pos.x() < HEADER_W and g.top() < pos.y() < g.bottom():
-            pad = self.pad_of(pos.y())
+            pad, tune = self.tune_at(pos.y())
+            if (pos.x() >= HEADER_W - ARROW_W - 6 and tune is None and 0 <= pad < 48
+                    and (pad in self.unfolded or pad in self.tuned_pads())):
+                self.toggle_unfold(pad)              # ▸ / ▾: 12 LEVELS tune rows
+                self.message.emit(f"pad {pad_label(pad)}: " + ("one row per semitone (12 LEVELS Tune) · drag a note "
+                                                               "up/down to retune it" if pad in self.unfolded
+                                                               else "tune rows folded"))
+                return
             if 0 <= pad < 48:
                 self.pad_picked.emit(pad)
                 self.set_active_pad(pad)
@@ -1688,7 +1720,7 @@ class LiveGrid(GridView):
             ids = self.sel if n.id in self.sel else {n.id}
             notes = [m for m in self.pat.notes.values() if m.id in ids and m.ev is not None]
             self.drag = {"mode": "move", "p0": pos, "anchor": n, "started": False,
-                         "orig": [(m, m.tick, m.pad) for m in notes]}
+                         "orig": [(m, m.tick, m.pad) for m in notes], "lv": {m.id: m.level for m in notes}}
         self.update()
 
     def mouseReleaseEvent(self, e):
@@ -1715,7 +1747,7 @@ class LiveGrid(GridView):
             if edits:
                 self.edited.emit("len", edits)
         elif d and d.get("mode") == "move" and d["started"]:
-            edits = [(n, (t, p)) for n, t, p in d["orig"] if (n.tick, n.pad) != (t, p)]
+            edits = [(n, (t, p, d["lv"][n.id])) for n, t, p in d["orig"] if (n.tick, n.pad, n.level) != (t, p, d["lv"][n.id])]
             if edits:
                 self.edited.emit("move", edits)
         self.update()
@@ -1742,6 +1774,20 @@ class LiveGrid(GridView):
             self.update()
         elif not self.drag:
             super().mouseMoveEvent(e)                # hover highlight
+            pos = e.position()
+            arrow = None                             # the ▸ / ▾ button under the mouse
+            if HEADER_W - ARROW_W - 6 <= pos.x() < HEADER_W and self.grid_rect().top() < pos.y() < self.grid_rect().bottom():
+                pad, tune = self.tune_at(pos.y())
+                if tune is None and (pad in self.unfolded or pad in self.tuned_pads()):
+                    arrow = pad
+            if arrow != self.hover_arrow:
+                self.hover_arrow = arrow
+                self.setToolTip("Show / hide this pad's 12 LEVELS tune rows (one row per semitone)" if arrow is not None
+                                else "")
+                self.update()
+            if arrow is not None:
+                self.setCursor(Qt.PointingHandCursor)
+                return
             n = self.hover_note
             if n is None and self.link.allow_writes and self.grid_rect().contains(e.position()):
                 n = self._edge_note(e.position())
@@ -1749,6 +1795,12 @@ class LiveGrid(GridView):
                 self.setCursor(Qt.SizeHorCursor)     # grab here for length
             else:
                 self.setCursor(Qt.PointingHandCursor if n else Qt.ArrowCursor)
+
+    def leaveEvent(self, e):
+        if self.hover_arrow is not None:
+            self.hover_arrow = None
+            self.update()
+        super().leaveEvent(e)
 
     def mouseDoubleClickEvent(self, e):
         """Double-click: on an empty spot = add a note there, on a note = remove it (the page checks the rest)."""
@@ -1761,10 +1813,10 @@ class LiveGrid(GridView):
             if n.ev is not None:
                 self.delete_requested.emit([n])
             return
-        pad = self.pad_of(pos.y())
+        pad, tune = self.tune_at(pos.y())
         if 0 <= pad < 48:
             t = max(0, min(self.pat.length - 1, self.snap_tick(self.tick_of(pos.x()), "floor")))
-            self.add_requested.emit(pad, t)
+            self.add_requested.emit(pad, t, S.tune_byte(tune) if tune is not None else 0)
 
     def _shift_changed(self, e):
         d = self.drag
@@ -2041,11 +2093,23 @@ class SeqTrackPage(QWidget):
         self.seqs_btn.setChecked(True)
         self.seqs_btn.setToolTip("Show / hide the list of all sequences on the MPC")
         fit = QPushButton("Fit")
+        fit.setToolTip("Whole sequence in view (width)")
         fit.clicked.connect(self.grid.fit)
+        zooms = []                                # zoom: ⇔ = time (Ctrl + wheel), ⇕ = row height (Alt + wheel)
+        for text, tip, fn in (("⇔ −", "Zoom out in time (Ctrl + wheel)", lambda: self.grid.zoom_x(1 / 1.3)),
+                              ("⇔ +", "Zoom in in time (Ctrl + wheel)", lambda: self.grid.zoom_x(1.3)),
+                              ("⇕ −", "Shorter rows (Alt + wheel)", lambda: self.grid.zoom_y(1 / 1.15)),
+                              ("⇕ +", "Taller rows (Alt + wheel)", lambda: self.grid.zoom_y(1.15))):
+            b = QPushButton(text)
+            b.setToolTip(tip)
+            b.setFocusPolicy(Qt.NoFocus)
+            b.setAutoRepeat(True)
+            b.clicked.connect(fn)
+            zooms.append(b)
         for w in (h, self.title, self.bars_box, self.tempo_box, self.state):
             bar.addWidget(w)
         bar.addStretch(1)
-        for w in (self.writes, self.follow, again, self.seqs_btn, self.pads_btn, fit):
+        for w in (self.writes, self.follow, again, self.seqs_btn, self.pads_btn, *zooms, fit):
             bar.addWidget(w)
         top = QWidget()
         top.setLayout(bar)
@@ -2094,7 +2158,7 @@ class SeqTrackPage(QWidget):
         self.tracks.customContextMenuRequested.connect(self._track_menu)
         ll.addWidget(self.tracks, 1)
         hint = QLabel("Click a track to highlight it.\nM = mute · S = solo (Ctrl+click: more tracks)\n"
-                      "Dashed notes = muted track · L1…L12 = 12 LEVELS\n"
+                      "Dashed notes = muted track · +3 / −5 = 12 LEVELS tune (▸ = rows)\n"
                       "Drag on an empty spot = select (Shift: add)\n"
                       "MPC stopped + LIVE EDIT: double-click = add note\n(on the picked track) / remove note · Del\n"
                       "Ctrl+C, click a spot, Ctrl+V = paste there")
@@ -2917,11 +2981,13 @@ class SeqTrackPage(QWidget):
             return {"vel": n.vel}
         if kind == "len":
             return {"len": n.length}
-        ch = {}                                           # move: time and/or pad (= the pad's note number)
+        ch = {}                                           # move: time, pad (= the pad's note number) and/or tune
         if n.tick != old[0]:
             ch["tick"] = n.tick
         if n.pad != old[1]:
             ch["note"] = self._note_for(n.track, n.pad)
+        if len(old) > 2 and n.level != old[2]:
+            ch["level"] = n.level
         return ch
 
     @staticmethod
@@ -2931,25 +2997,32 @@ class SeqTrackPage(QWidget):
         elif kind == "len":
             n.length = old
         else:
-            n.tick, n.pad = old
+            n.tick, n.pad = old[:2]
+            if len(old) > 2:
+                n.level = old[2]
 
     def _write_notes(self, kind, edits):
         """edits = [(Note, old value)] from the grid (velocity lane, note edge, note move), already shown; write them
-        into the MPC, and put back the ones the MPC didn't take. old = (tick, pad) for a move."""
+        into the MPC, and put back the ones the MPC didn't take. old = (tick, pad, level byte) for a move."""
         name = self.NAMES[kind]
         g = self.grid
         if len(edits) == 1:
             n, old = edits[0]
             where = f"Track {n.track:02d} pad {pad_label(n.pad)} at {g.fmt(n.tick)}"
-            if kind == "move":
-                label = f"Move · Track {n.track:02d} pad {pad_label(old[1])} {g.fmt(old[0])} → pad {pad_label(n.pad)} {g.fmt(n.tick)}"
+            retune = kind == "move" and len(old) > 2 and n.level != old[2]
+            tunes = f"tune {S.tune_label(old[2]) or '0'} → {S.tune_label(n.level) or '0'}" if retune else ""
+            if retune and (n.tick, n.pad) == tuple(old[:2]):
+                label = f"Tune · {where} · {tunes}"
+            elif kind == "move":
+                label = (f"Move · Track {n.track:02d} pad {pad_label(old[1])} {g.fmt(old[0])} → pad {pad_label(n.pad)} "
+                         f"{g.fmt(n.tick)}" + (f" · {tunes}" if retune else ""))
             else:
                 label = f"{name} {old} → {n.vel if kind == 'vel' else n.length} · {where}"
         else:
             label = f"{name} of {len(edits)} notes on the MPC" if kind != "move" else f"Move {len(edits)} notes on the MPC"
         if kind == "move" and self._needs_reorder(edits):
-            ops = [{"op": "move", "n": self.live.note_event(n.ev), "tick": n.tick, "note": self._note_for(n.track, n.pad)}
-                   for n, _ in edits]
+            ops = [{"op": "move", "n": self.live.note_event(n.ev), "tick": n.tick, "note": self._note_for(n.track, n.pad),
+                    "level": n.level if len(old) > 2 and n.level != old[2] else None} for n, old in edits]
             if not self._structure(ops, label, select=True):
                 for n, old in edits:
                     self._restore(kind, n, old)
@@ -3037,7 +3110,7 @@ class SeqTrackPage(QWidget):
                 return t
         return None
 
-    def _add_note(self, pad, tick):
+    def _add_note(self, pad, tick, level=0):
         g = self.grid
         track = self._track_for_new()
         if track is None:
@@ -3045,9 +3118,9 @@ class SeqTrackPage(QWidget):
             return
         length = max(1, min(g.snap if g.snap > 1 else PPQ // 4, self.live.length - tick))
         op = {"op": "add", "tick": tick, "track": track, "note": self._note_for(track, pad), "vel": self._last_vel,
-              "len": length}
+              "len": length, "level": level}
         self._structure([op], f"Add · Track {track:02d} pad {pad_label(pad)} at {g.fmt(tick)} · velocity "
-                              f"{self._last_vel}", select=True)
+                              f"{self._last_vel}" + (f" · tune {S.tune_label(level)}" if level else ""), select=True)
 
     def _delete_notes(self, notes):
         g = self.grid
@@ -3188,13 +3261,13 @@ class SeqTrackPage(QWidget):
             return
         p = self.holder.pattern
         tr = p.tracks.get(n.track, {})
-        lv = S.level_index(n.level)
+        tune = S.tune_label(n.level)
         name = self.link.pad_names[n.pad] if n.pad < len(self.link.pad_names) else ""
         bits = [f"Track {n.track:02d} {tr.get('name', '')}" + (" (muted)" if tr.get("muted") else ""),
                 f"pad {pad_label(n.pad)} {name}".rstrip(), f"at {self.grid.fmt(n.tick)}", f"length {n.length}",
                 f"velocity {n.vel}"]
-        if lv:
-            bits.append(f"12 LEVELS: level {lv}")
+        if tune:
+            bits.append(f"tune {tune} semitones (12 LEVELS)")
         self.info.setText("  ·  ".join(bits))
         self.info.setStyleSheet(f"background: {C['chrome']}; color: {C['text']}; padding: 4px 10px;")
 

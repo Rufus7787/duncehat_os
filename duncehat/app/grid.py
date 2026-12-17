@@ -27,12 +27,16 @@ from PySide6.QtWidgets import (QWidget, QVBoxLayout, QHBoxLayout, QComboBox, QSp
                                QCheckBox, QApplication)
 
 from model import Note, NotesEdit, SetAttr, Pattern, PPQ
-from seqread import SeqReader, level_index
+import bisect
+
+from seqread import SeqReader, tune_of, tune_label, TUNE_MIN, TUNE_MAX
 from theme import C, qc, ui_font
 
 SNAPS = [("1/4", 96), ("1/8", 48), ("1/8T", 32), ("1/16", 24), ("1/16T", 16), ("1/32", 12), ("off", 1)]
 HEADER_W = 168
 RULER_H = 30
+ROW_MIN, ROW_MAX = 14, 44   # pad row height range (vertical zoom)
+ARROW_W = 24                # the ▸ / ▾ button at the right end of a pad name (unfold the 12 LEVELS tune rows)
 VEL_H = 84
 BANK_COLS = ["#e8c94a", "#45c8f5", "#9dff3a", "#ff7a5c"]
 
@@ -148,6 +152,9 @@ class GridView(QWidget):
         self.default_vel = 100
         self.show_names = True
         self.focus_track = None        # MPC track to highlight (None = all tracks look the same)
+        self.unfolded = set()          # pads shown with one row per semitone of tune (12 LEVELS Tune)
+        self.hover_arrow = None        # pad whose ▸ / ▾ button the mouse is on
+        self._lay = None               # cached row layout (see _layout)
         self.hide_muted = False        # SEQ + TRACK "hide muted": notes of muted MPC tracks not drawn
         self.vel_hint = "drag bars up/down\n(selected notes first)"
         self.setFocusPolicy(Qt.StrongFocus)
@@ -177,11 +184,75 @@ class GridView(QWidget):
     def tick_of(self, x):
         return (x - HEADER_W) / self.ppt + self.scroll_x
 
+    # Rows: 48 pads of row_h each. An UNFOLDED pad (12 LEVELS Tune) gets its own row (name, ▾) plus one thin row
+    # (sub_h) per semitone under it, highest on top like a piano roll; its notes sit in the row of their tune.
+    # Nothing unfolded = exactly the old even rows.
+    @property
+    def sub_h(self):
+        """Height of one tune row: about 2/3 of a pad row, so it grows and shrinks with the vertical zoom."""
+        return max(11, int(round(self.row_h * 0.68)))
+
+    def tune_rows(self, pad):
+        """Semitone rows of an unfolded pad, top to bottom: the tunes its notes use (and 0), one spare row above and
+        below so a note can be dragged further, kept inside TUNE_MIN..TUNE_MAX."""
+        tunes = {int(round(tune_of(n.level))) for n in self.pat.notes.values() if n.pad == pad} | {0}
+        hi, lo = min(TUNE_MAX, max(tunes) + 1), max(TUNE_MIN, min(tunes) - 1)
+        return list(range(hi, lo - 1, -1))
+
+    def _layout(self):
+        """{"top": [content y of each pad's own row, 49 entries (the last = total height)], "rows": {pad: [tunes]}}.
+        Cached; thrown away on every paint (except during a drag, so rows don't jump under the mouse)."""
+        key = (id(self.pat), len(self.pat.notes), tuple(sorted(self.unfolded)), self.row_h)
+        if self._lay is None or self._lay["key"] != key:
+            top, y, rows = [], 0, {}
+            for pad in range(48):
+                top.append(y)
+                y += self.row_h
+                if pad in self.unfolded:
+                    rows[pad] = self.tune_rows(pad)
+                    y += self.sub_h * len(rows[pad])
+            top.append(y)
+            self._lay = {"key": key, "top": top, "rows": rows}
+        return self._lay
+
+    def content_h(self):
+        return self._layout()["top"][48] if self.unfolded else 48 * self.row_h
+
+    def block_h(self, pad):
+        """Height of a pad's whole block (its row + its tune rows)."""
+        lay = self._layout()
+        return lay["top"][pad + 1] - lay["top"][pad]
+
     def y_of(self, pad):
-        return RULER_H + pad * self.row_h - self.scroll_y
+        if not self.unfolded:
+            return RULER_H + pad * self.row_h - self.scroll_y
+        return RULER_H + self._layout()["top"][max(0, min(48, pad))] - self.scroll_y
 
     def pad_of(self, y):
-        return int((y - RULER_H + self.scroll_y) // self.row_h)
+        if not self.unfolded:
+            return int((y - RULER_H + self.scroll_y) // self.row_h)
+        c = y - RULER_H + self.scroll_y
+        top = self._layout()["top"]
+        if c < 0:
+            return int(c // self.row_h)
+        if c >= top[48]:
+            return 48 + int((c - top[48]) // self.row_h)
+        return bisect.bisect_right(top, c) - 1
+
+    def tune_at(self, y):
+        """(pad, tune) of the row at y: tune = None on a pad's own row, else that tune row's semitone."""
+        pad = self.pad_of(y)
+        rows = self._layout()["rows"].get(pad) if self.unfolded else None
+        if not rows:
+            return pad, None
+        k = int((y - self.y_of(pad) - self.row_h) // self.sub_h)
+        return pad, (rows[k] if 0 <= k < len(rows) else None)
+
+    def y_of_tune(self, pad, tune):
+        """Top of the tune row for `tune` (rounded, kept inside the pad's rows) of an unfolded pad."""
+        rows = self._layout()["rows"][pad]
+        t = max(rows[-1], min(rows[0], int(round(tune))))
+        return self.y_of(pad) + self.row_h + self.sub_h * rows.index(t)
 
     def snap_tick(self, t, mode="round"):
         s = self.snap
@@ -190,7 +261,51 @@ class GridView(QWidget):
         return int((round(t / s) if mode == "round" else int(t // s)) * s)
 
     def note_rect(self, n):
+        if n.pad in self.unfolded:
+            return QRectF(self.x_of(n.tick), self.y_of_tune(n.pad, tune_of(n.level)) + 1,
+                          max(3.0, n.length * self.ppt), self.sub_h - 2)
         return QRectF(self.x_of(n.tick), self.y_of(n.pad) + 1.5, max(3.0, n.length * self.ppt), self.row_h - 3)
+
+    def zoom_x(self, f, x=None):
+        """Horizontal zoom by factor f around screen x (default: the middle of the grid)."""
+        x = self.grid_rect().center().x() if x is None else x
+        t = self.tick_of(x)
+        self.ppt = max(0.04, min(8.0, self.ppt * f))
+        self.auto_fit = False
+        self.scroll_x = max(0.0, t - (x - HEADER_W) / self.ppt)
+        self._clamp()
+        self._sync_bars()
+        self.update()
+
+    def zoom_y(self, f, y=None):
+        """Vertical zoom (row height) by factor f; the pad at screen y (default: the middle) stays where it is."""
+        y = self.grid_rect().center().y() if y is None else y
+        pad = max(0, min(47, self.pad_of(y)))
+        frac = (y - self.y_of(pad)) / max(1, self.block_h(pad) if self.unfolded else self.row_h)
+        new = max(ROW_MIN, min(ROW_MAX, int(round(self.row_h * f))))
+        if new == self.row_h:
+            new = max(ROW_MIN, min(ROW_MAX, self.row_h + (1 if f > 1 else -1)))
+        self.row_h = new
+        self._lay = None
+        h = self.block_h(pad) if self.unfolded else self.row_h
+        self.scroll_y += self.y_of(pad) + frac * h - y
+        self._clamp()
+        self._sync_bars()
+        self.update()
+
+    def arrow_rect(self, pad):
+        """The ▸ / ▾ button of a pad (in its own row, at the right end of the name column)."""
+        return QRectF(HEADER_W - ARROW_W - 4, self.y_of(pad) + 3, ARROW_W, self.row_h - 6)
+
+    def toggle_unfold(self, pad):
+        """Show / hide a pad's tune rows; the pad's own row stays where it is on screen."""
+        y0 = self.y_of(pad)
+        self.unfolded.symmetric_difference_update({pad})
+        self._lay = None
+        self.scroll_y += self.y_of(pad) - y0
+        self._clamp()
+        self._sync_bars()
+        self.update()
 
     def visible_notes(self):
         notes = self.pat.sorted()
@@ -224,7 +339,7 @@ class GridView(QWidget):
             self.hbar.setValue(int(self.scroll_x * self.ppt))
             self.hbar.blockSignals(False)
         if self.vbar:
-            total = 48 * self.row_h
+            total = self.content_h()
             vis = self.grid_rect().height()
             self.vbar.blockSignals(True)
             self.vbar.setRange(0, int(max(0, total - vis)))
@@ -247,12 +362,12 @@ class GridView(QWidget):
         self._sync_bars()
 
     def _clamp(self):
-        maxy = max(0, 48 * self.row_h - self.grid_rect().height())
+        maxy = max(0, self.content_h() - self.grid_rect().height())
         self.scroll_y = max(0, min(maxy, self.scroll_y))
         self.scroll_x = max(0.0, min(self.scroll_x, max(0.0, self.pat.length - self.grid_rect().width() / self.ppt + 40 / self.ppt)))
 
     def ensure_bank_visible(self, bank):
-        self.scroll_y = bank * 12 * self.row_h
+        self.scroll_y = self.y_of(bank * 12) - RULER_H + self.scroll_y
         self._clamp()
         self._sync_bars()
         self.update()
@@ -265,7 +380,14 @@ class GridView(QWidget):
                 del self.flash[k]
             self.update()
 
+    def tuned_pads(self):
+        """Pads with at least one 12 LEVELS-tuned note (they get a ▸ to unfold)."""
+        return {n.pad for n in self.pat.notes.values() if n.level}
+
     def paintEvent(self, _):
+        if not self.drag:
+            self._lay = None                     # notes may have changed: lay the rows out again
+        tuned = self.tuned_pads()
         p = QPainter(self)
         p.setRenderHint(QPainter.Antialiasing)
         g = self.grid_rect()
@@ -286,6 +408,12 @@ class GridView(QWidget):
             if band == bank_now:
                 base = base.lighter(112)
             p.fillRect(QRectF(HEADER_W, y, g.width(), self.row_h), base)
+            for k, t in enumerate(self._layout()["rows"].get(pad, ()) if self.unfolded else ()):
+                yy = self.y_of(pad) + self.row_h + self.sub_h * k      # tune rows: darker, the 0 row a bit lighter
+                sub = QColor("#1d1d22") if t == 0 else QColor("#0f0f12") if k % 2 else QColor("#121215")
+                p.fillRect(QRectF(HEADER_W, yy, g.width(), self.sub_h), sub)
+                if t % 12 == 0:
+                    p.fillRect(QRectF(HEADER_W, yy, g.width(), 1), QColor(BANK_COLS[band]).darker(260))
             if pad % 12 == 0:
                 p.fillRect(QRectF(0, y, self.width(), 1.5), QColor(BANK_COLS[band]).darker(170))
         # out-of-pattern area
@@ -342,12 +470,14 @@ class GridView(QWidget):
                     edge.setAlphaF(0.3)
                 p.setPen(QPen(QColor("#ffffff") if sel else edge, 1.6 if sel else 1.0))
             p.drawRoundedRect(r, 3, 3)
-            if r.width() > 26 and self.row_h >= 16 and not faded:
-                lv = level_index(n.level)
+            folded = n.pad not in self.unfolded
+            tl = tune_label(n.level) if folded else ""
+            if tl and not faded:                          # tuned note in a folded row: a bright tick on top
+                p.fillRect(QRectF(r.left() + 1, r.top(), min(r.width() - 2, 10), 2), QColor("#ffffff"))
+            if r.width() > 26 and self.row_h >= 16 and folded and not faded:
                 p.setPen(QColor(col) if muted else QColor(0, 0, 0, 170))
                 p.setFont(ui_font(9, True))
-                p.drawText(r.adjusted(4, 0, -2, 0), Qt.AlignVCenter | Qt.AlignLeft,
-                           f"L{lv}" if lv else str(n.vel))
+                p.drawText(r.adjusted(4, 0, -2, 0), Qt.AlignVCenter | Qt.AlignLeft, tl or str(n.vel))
             if n is self.hover_note and not sel:
                 p.setPen(QPen(QColor(255, 255, 255, 120), 1))
                 p.setBrush(Qt.NoBrush)
@@ -373,15 +503,35 @@ class GridView(QWidget):
             if hot:
                 a = max(0, 1 - (now - self.flash[pad]) / 0.35)
                 p.fillRect(r, QColor(234, 208, 79, int(120 * a)))
-            p.fillRect(QRectF(0, y + 2, 3, self.row_h - 4), QColor(BANK_COLS[band]))
+            p.fillRect(QRectF(0, y + 2, 3, (self.block_h(pad) if self.unfolded else self.row_h) - 4),
+                       QColor(BANK_COLS[band]))
             p.setPen(QColor(BANK_COLS[band]) if band == bank_now else QColor(C["text_dim"]))
             p.setFont(ui_font(11, True))
             p.drawText(QRectF(9, y, 36, self.row_h), Qt.AlignVCenter | Qt.AlignLeft, pad_label(pad))
             name = self.link.pad_names[pad] if self.show_names else ""
             p.setPen(QColor(C["text"]) if name else QColor("#4a4a50"))
             p.setFont(ui_font(11))
-            p.drawText(QRectF(44, y, HEADER_W - 50, self.row_h), Qt.AlignVCenter | Qt.AlignLeft,
-                       name or "—")
+            has_arrow = pad in self.unfolded or pad in tuned
+            p.drawText(QRectF(44, y, HEADER_W - 50 - (ARROW_W + 6 if has_arrow else 0), self.row_h),
+                       Qt.AlignVCenter | Qt.AlignLeft, name or "—")
+            if has_arrow:                                 # ▸ / ▾ button: unfold the 12 LEVELS tune rows
+                ar = self.arrow_rect(pad)
+                bc = QColor(BANK_COLS[band])
+                hot = pad == self.hover_arrow
+                fill = QColor(bc)
+                fill.setAlphaF(0.55 if hot else 0.30 if pad in self.unfolded else 0.16)
+                p.setPen(QPen(bc if hot or pad in self.unfolded else bc.darker(150), 1))
+                p.setBrush(fill)
+                p.drawRoundedRect(ar, 4, 4)
+                p.setPen(QColor("#ffffff") if hot else bc)
+                p.setFont(ui_font(max(10, min(15, int(self.row_h * 0.6))), True))
+                p.drawText(ar, Qt.AlignCenter, "\u25be" if pad in self.unfolded else "\u25b8")
+            for k, t in enumerate(self._layout()["rows"].get(pad, ()) if self.unfolded else ()):
+                yy = y + self.row_h + self.sub_h * k
+                p.setPen(QColor(C["text"]) if t == 0 else QColor(C["text_dim"]))
+                p.setFont(ui_font(9, t == 0))
+                p.drawText(QRectF(44, yy, HEADER_W - 56, self.sub_h), Qt.AlignVCenter | Qt.AlignRight,
+                           "0" if t == 0 else f"{'+' if t > 0 else chr(0x2212)}{abs(t)}")
         p.restore()
         p.setPen(QPen(qc("line"), 1))
         p.drawLine(QPointF(HEADER_W - 0.5, RULER_H), QPointF(HEADER_W - 0.5, self.height()))
@@ -683,6 +833,9 @@ class GridView(QWidget):
             self.ppt = max(0.04, min(8.0, self.ppt * f))
             self.auto_fit = False
             self.scroll_x = max(0.0, t - (e.position().x() - HEADER_W) / self.ppt)
+        elif mods & Qt.AltModifier:                       # Alt + wheel: taller / shorter rows
+            self.zoom_y(1.12 if d > 0 else 1 / 1.12, e.position().y())
+            return
         elif mods & Qt.ShiftModifier:
             self.scroll_y -= d / 120 * self.row_h * 2
         else:
