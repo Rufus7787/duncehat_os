@@ -26,6 +26,7 @@
 #     14 POKE  F0 7D 14 id addr5x7 n <2n nibble> F7            -> F0 7D 15 id F7
 #     16 EVENT F0 7D 16 id type2x7 code2x7 data5x7 F7          -> post_event dell'OS (tasti 2/3, rotella 6, pad 0x38...) -> 17 id
 #     1A/1C/1E NOTE_ADD / NOTE_DEL / NOTE_MOVE (v13, duncehat): see the v13 block below (only with the MPC stopped)
+#     20 SEQ_OP (v14, duncehat): new / copy / delete a sequence with the OS's own routines (see the v14 block below)
 #   Una risposta alla volta (il Mac aspetta prima di mandare la richiesta dopo); parte appena c'e' posto nella coda TX.
 # Display: copia dell'OS LCD_OBJ+0x28 (32 byte: codici CGRAM 0..7, ASCII, >= 0x80 -> 0x7F).
 import sys, os, struct
@@ -63,7 +64,7 @@ MBSEQ, CPART, CACT, CN, CHOPF = [pg.alloc_slot() for _ in range(5)]   # tagli: s
 pg.defaults[MBSEQ] = -1
 LASTCUR, PSEQ = pg.alloc_slot(), pg.alloc_slot(default=-1)   # cursore mandato, contatore ascolto mandato
 RXQ, RXQ_END, RXWR = 0x8848CBF8, 0x8848CC77, 0x881C067C
-VER = 13                  # v13 (duncehat fork): NOTE_ADD / NOTE_DEL / NOTE_MOVE, see note_subs (v12: TX copy in pieces)
+VER = 14                  # v13 (duncehat fork): NOTE_ADD / NOTE_DEL / NOTE_MOVE, see note_subs (v12: TX copy in pieces)
 DIN_CHUNK = 16            # bytes copied per blocked stretch (v11: the whole packet, up to 70 B)
 # v8 (2026-10-16) VISTE (docs/PROTOCOL.md §4.2): ogni vista viva della cassetta B+VBOX_OFF (battito < VALIVE) e' mandata
 #   quando il suo seq cambia e ogni VKEEP:  F0 7D 30 vista ver seq parte nparti <packed7 di <= VPART_B byte> chk F7
@@ -135,6 +136,26 @@ NOTE_LEN = {NOTE_ADD: 41, NOTE_DEL: 44, NOTE_MOVE: 49}             # RXN (7D cmd
 ST_OK, ST_SEQ, ST_FULL, ST_BAD, ST_DIFF, ST_PLAY = range(6)
 EVB = [pg.alloc_slot() for _ in range(4)][0]           # the 16 event bytes of a NOTE request, decoded from nibbles
 for _s in range(EVB, EVB + 16, 4): pg.defaults.pop(_s, None)
+
+# v14 (duncehat, 2026-12-17) SEQUENCES: new / copy / delete a whole sequence, only while the MPC is stopped, by calling
+#   the OS's own routines (firmware RE: docs in the duncehatOS project, seqops-findings-2026-12-17). Fixed addresses only:
+#   no request can make MIDI Screen call anything else.
+#     20 SEQ_OP F0 7D 20 id op a b sel chk F7     op 1 NEW a, 2 COPY a -> b (b must be unused), 0x12 COPY a -> b
+#                                                 (b may be used: the OS deletes it first), 3 DELETE a.
+#                                                 sel = the sequence the MPC is on afterwards (always selected again:
+#                                                 blocks move in memory and the OS's pointers must follow).
+#   reply F0 7D 21 id status cur chk F7: status 0 ok, 2 memory full, 3 bad request (length, chk, number not 1..99,
+#   copy onto itself, user-default image not 0x1C20 bytes), 5 playing/recording, 6 number already used, 7 sequence is
+#   empty (unused); cur = the MPC's current sequence afterwards. Like the MPC's own DO IT, copy and delete first drop the
+#   OS's hidden sequences 100 and 101 (overdub undo). Memory moves run with interrupts ON (OS lock counter only).
+SEQ_OP, SEQ_LEN = 0x20, 8                                          # RXN = 7D 20 id op a b sel chk
+OP_NEW, OP_COPY, OP_DEL, OP_COPY_OVER = 1, 2, 3, 0x12
+ST_USED, ST_EMPTY = 6, 7
+SQ_BASE, SQ_STATE, SQ_CURNUM = 0x881D3218, 0x8847CB90, 0x881D3B86  # sequence object, play state (1/2 = play/rec), number
+SQ_TEMPLATE, SQ_NEWSIZE, SQ_DUMMY = 0x881D6DD8, 0x1C20, 0x881D51B8 # user-default image (+0 = its size), "(unused)"
+OS_SQ_FIND, OS_SQ_FREE, OS_SQ_NEW = 0x884B05CC, 0x884B06AC, 0x884B1A88
+OS_SQ_COPY, OS_SQ_DEL, OS_SQ_SELECT = 0x884B0754, 0x884B0C38, 0x884B0710
+OS_GUI, OS_REDRAW, OS_POPUP = 0x884BF79C, 0x884E6E38, 0x884CD396
 
 def call(m, lbl): m.a.movl_pool(lbl, 2); m.a.jsr(2); m.a.nop()
 
@@ -364,6 +385,93 @@ def note_subs(m):
     a.movl_pool('ms_chk', 2); a.jmp(2); a.nop()
     m.pool_jump()
 
+def seq_subs(m):
+    """v14: ms_seq = SEQ_OP (continues ms_cmd's dispatcher: r10 = reply, after F0 7D 21 id). OS calls keep r8-r14
+    (SH C rules), so: r8 = a, r9 = b, r11 = op, r12 = sel, r13 = source size, r14 = status. Ends at ms_chk."""
+    a = m.a
+    e_bad, e_play, e_used, e_empty, e_full = [m.newlabel(x) for x in ('sbad', 'sply', 'suse', 'semp', 'sful')]
+    sel_, rep_ = m.newlabel('ssel'), m.newlabel('srep')
+    s_new, s_del, s_cpy = m.newlabel('snew'), m.newlabel('sdel'), m.newlabel('scpy')
+    def os_call(addr): m.imm32(addr, 2); a.jsr(2); a.nop()
+    def rxb(off, rd): m.imm32(RXBUF + off, 1); a.movb_ld(1, rd); a.extu_b(rd, rd)
+    def find(rn):                                                # r0 = block of sequence rn, r1 = its number (0 = unused)
+        m.imm32(SQ_BASE, 4); a.mov_rm_rn(rn, 5); os_call(OS_SQ_FIND)
+        a.mov_rm_rn(0, 1); a.add_imm(0x15, 1); a.movb_ld(1, 1); a.extu_b(1, 1)
+    def num_ok(rn):                                              # 1 <= rn <= 99, else bad
+        a.mov_imm(1, 0); a.cmphs(0, rn); m.bf_far(e_bad); a.mov_imm(99, 0); a.cmphi(0, rn); m.bt_far(e_bad)
+    def delete(n): m.imm32(SQ_BASE, 4); a.mov_imm(n, 5); os_call(OS_SQ_DEL)
+
+    a.deflabel('ms_seq')
+    ld(m, RXN, 0); a.mov_imm(SEQ_LEN, 1); a.cmpeq(1, 0); m.bf_far(e_bad)
+    m.imm32(RXBUF + 1, 1); a.mov_imm(0, 3); a.mov_imm(SEQ_LEN - 2, 4)                 # chk = XOR RXBUF[1..6] & 0x7F
+    xl = m.newlabel('sxl'); a.deflabel(xl)
+    a.movb_ld(1, 0); a.extu_b(0, 0); a.xor_rr(0, 3); a.add_imm(1, 1); a.dt(4); a.bf_lbl(xl)
+    a.movb_ld(1, 4); a.extu_b(4, 4); a.mov_rm_rn(3, 0); a.and_imm(0x7F); a.cmpeq(4, 0); m.bf_far(e_bad)
+    m.imm32(LED_MASK0, 1); a.movb_ld(1, 0); m.imm32(LED_PLAY_ON, 1); a.movb_ld(1, 2); a.and_rr(2, 0); a.extu_b(0, 0)
+    a.tst_rr(0, 0); m.bf_far(e_play)                                                      # PLAY LED on
+    m.imm32(SQ_STATE, 1); a.movl_ld(1, 0); a.mov_imm(1, 2); a.cmpeq(2, 0); m.bt_far(e_play)
+    a.mov_imm(2, 2); a.cmpeq(2, 0); m.bt_far(e_play)                                     # OS: playing / recording
+    m.pool_jump()
+    rxb(3, 11); rxb(4, 8); rxb(5, 9); rxb(6, 12)
+    num_ok(8); num_ok(12)
+    m.pool_jump()
+    find(8); a.mov_rm_rn(0, 13)                                                           # r13 = block of a, r1 = used?
+    a.mov_imm(OP_NEW, 0); a.cmpeq(0, 11); m.bt_far(s_new)
+    a.mov_imm(OP_DEL, 0); a.cmpeq(0, 11); m.bt_far(s_del)
+    a.mov_imm(OP_COPY, 0); a.cmpeq(0, 11); m.bt_far(s_cpy)
+    a.mov_imm(OP_COPY_OVER, 0); a.cmpeq(0, 11); m.bt_far(s_cpy)
+    a.bra_lbl(e_bad); a.nop()
+    m.pool_jump()
+
+    # ---- NEW a: must be unused; room for a user-default block (same test as the OS, so its "memory full" popup
+    #      never shows); the user-default image must carry its size word (else the arena chain would break) ----
+    a.deflabel(s_new)
+    a.tst_rr(1, 1); m.bf_far(e_used)
+    m.imm32(SQ_TEMPLATE, 1); a.movl_ld(1, 0); m.imm32(SQ_NEWSIZE, 1); a.cmpeq(1, 0); m.bf_far(e_bad)
+    m.imm32(SQ_BASE, 4); os_call(OS_SQ_FREE); m.imm32(SQ_NEWSIZE, 1); a.cmphi(1, 0); m.bf_far(e_full)   # free > 0x1C20
+    a.add_imm(-4, 15); m.imm32(SQ_BASE, 4); a.mov_rm_rn(8, 5); a.mov_rm_rn(15, 6); os_call(OS_SQ_NEW); a.add_imm(4, 15)
+    a.mov_imm(ST_OK, 14); a.tst_rr(0, 0); m.bt_far(sel_); a.mov_imm(ST_FULL, 14)
+    a.movl_pool(sel_, 2); a.jmp(2); a.nop()
+    m.pool_jump()
+
+    # ---- DELETE a: must be used; hidden 100 + 101 first, like the MPC's DO IT ----
+    a.deflabel(s_del)
+    a.tst_rr(1, 1); m.bt_far(e_empty)
+    delete(100); delete(101); m.imm32(SQ_BASE, 4); a.mov_rm_rn(8, 5); os_call(OS_SQ_DEL)
+    a.mov_imm(ST_OK, 14); a.movl_pool(sel_, 2); a.jmp(2); a.nop()
+    m.pool_jump()
+
+    # ---- COPY a -> b: a used, b != a, b unused unless op 0x12; room for a's block (the OS's own test) ----
+    a.deflabel(s_cpy)
+    a.tst_rr(1, 1); m.bt_far(e_empty)
+    num_ok(9); a.cmpeq(8, 9); m.bt_far(e_bad)
+    a.movl_ld(13, 13)                                                                     # r13 = size of a's block
+    find(9); ok_t = m.newlabel('sokt'); a.tst_rr(1, 1); a.bt_lbl(ok_t)
+    a.mov_imm(OP_COPY_OVER, 0); a.cmpeq(0, 11); m.bf_far(e_used)
+    a.deflabel(ok_t)
+    m.imm32(SQ_BASE, 4); os_call(OS_SQ_FREE); a.cmphs(0, 13); m.bt_far(e_full)          # size >= free: full
+    m.pool_jump()
+    delete(100); delete(101)
+    m.imm32(SQ_BASE, 4); a.mov_rm_rn(8, 5); a.mov_rm_rn(9, 6); os_call(OS_SQ_COPY)
+    a.mov_imm(ST_OK, 14); nf = m.newlabel('snf'); a.tst_rr(0, 0); a.bt_lbl(nf); a.mov_imm(ST_FULL, 14); a.deflabel(nf)
+    m.pool_jump()
+
+    # ---- after every change (also a failed copy: 100/101 may be gone): select sel again + redraw the page ----
+    a.deflabel(sel_)
+    m.imm32(SQ_BASE, 4); a.mov_rm_rn(12, 5); os_call(OS_SQ_SELECT)
+    os_call(OS_GUI); a.mov_rm_rn(0, 4); a.mov_imm(1, 5); os_call(OS_REDRAW)
+    a.movl_pool(rep_, 2); a.jmp(2); a.nop()
+    m.pool_jump()
+
+    for lbl, st_ in ((e_bad, ST_BAD), (e_play, ST_PLAY), (e_used, ST_USED), (e_empty, ST_EMPTY), (e_full, ST_FULL)):
+        a.deflabel(lbl); a.mov_imm(st_, 14); a.movl_pool(rep_, 2); a.jmp(2); a.nop()
+    m.pool_jump()
+    a.deflabel(rep_)
+    a.movb_st(14, 10); a.add_imm(1, 10)
+    m.imm32(SQ_CURNUM, 1); a.movw_ld(1, 0); a.and_imm(0x7F); a.movb_st(0, 10); a.add_imm(1, 10)
+    a.movl_pool('ms_chk', 2); a.jmp(2); a.nop()
+    m.pool_jump()
+
 def fire(m):
     a = m.a
     call(m, 'ms_maint')
@@ -569,6 +677,9 @@ def inactive_and_subs(m):
     c18 = m.newlabel('c18'); a.mov_imm(0x18, 0); a.cmpeq(0, 13); m.bt_far(c18)
     a.mov_imm(0x40, 0); a.cmpeq(0, 13); n40 = m.newlabel('n40'); a.bf_lbl(n40); a.movl_pool('ms_act', 2); a.jmp(2); a.nop()   # lontano: salto assoluto
     a.deflabel(n40)
+    nsq = m.newlabel('nsq'); a.mov_imm(SEQ_OP, 0); a.cmpeq(0, 13); a.bf_lbl(nsq)          # v14: SEQ_OP
+    a.movl_pool('ms_seq', 2); a.jmp(2); a.nop()
+    a.deflabel(nsq)
     nnt = m.newlabel('nnt'); ynt = m.newlabel('ynt')                                    # v13: NOTE_ADD / DEL / MOVE
     for c_ in (NOTE_ADD, NOTE_DEL, NOTE_MOVE): a.mov_imm(c_, 0); a.cmpeq(0, 13); a.bt_lbl(ynt)
     a.bra_lbl(nnt); a.nop()
@@ -884,6 +995,7 @@ def inactive_and_subs(m):
     m.pool_jump()
     sys_subs(m)
     note_subs(m)
+    seq_subs(m)
     a.deflabel('ms_end')
 pg.on_inactive(inactive_and_subs)
 
@@ -1314,6 +1426,139 @@ if __name__ == '__main__':
     print("  ok v13 interrupts blocked (MPC stopped): ADD %d / DEL %d instr. with %d KB after it (~%d per KB);"
           % (irq_big, irq_bigd, kb, irq_big / kb))
     print("     small arena (%d KB): ADD %d, DEL %d, MOVE up to %d" % (nb // 1024, irq_add, irq_del, irq_mv))
+    # ---- v14 (duncehat) tests: SEQ_OP new / copy / delete, running the REAL OS routines ----
+    # The OS lives in RAM at 0x8849495C (= file offset + 0x8849495C after boot): copy the firmware there, keep every byte
+    # a test or the harness already wrote (stubs, test data), stub only the page redraw (needs the live GUI objects;
+    # checked on the MPC) and watch the "memory full" popup (must never be reached: MIDI Screen checks first).
+    import validate as _val
+    fw = open(os.environ.get('OPEN500_FIRMWARE', _val.FIRMWARE), 'rb').read(); OSRAM = 0x8849495C
+    buf, off = e._region(OSRAM); old = bytes(buf[off:off + len(fw)])
+    mrg = bytearray(fw)                                          # per 16-bit word: an instruction is never half kept
+    for i in range(0, len(fw) - 1, 2):
+        if old[i] or old[i + 1]: mrg[i:i + 2] = old[i:i + 2]
+    buf[off:off + len(fw)] = mrg
+    for i, w_ in enumerate((0x000B, 0x0009)): e.wr(OS_REDRAW + 2 * i, w_, 2)       # rts; nop
+    seen_pc = set(); step1 = e.step
+    jtrace = []
+    def step_watch():
+        if e.pc in (OS_POPUP, OS_REDRAW, OS_SQ_SELECT, OS_SQ_DEL, OS_SQ_COPY, OS_SQ_NEW): seen_pc.add(e.pc)
+        if os.environ.get('O5_JTRACE'):
+            w_ = e.rd(e.pc, 2)
+            if w_ & 0xF0FF == 0x400B: jtrace.append((e.pc, e.r[(w_ >> 8) & 15], e.r[15])); del jtrace[:-40]
+        try: step1()
+        except Exception:
+            for x in jtrace: print('   jsr at %08X -> %08X sp %08X' % x)
+            raise
+    e.step = step_watch
+    LOCKC = SQ_BASE + 0x1A8390
+    def sblk(num, bars=2, track=1, name=None):
+        b_ = bytearray(make_seq(bars=bars, track=track)); b_[0x15] = num
+        nm = (name or ("Seq%02d" % num)).encode(); b_[4:0x0F] = nm.ljust(11, b'\0'); return bytes(b_)
+    TEMPL = bytearray(EV_OFF + 16); struct.pack_into('<I', TEMPL, 0, SQ_NEWSIZE); TEMPL[4:0x0F] = b"Sequence\0\0\0"
+    struct.pack_into('<H', TEMPL, BARS_OFF, 2); struct.pack_into('<I', TEMPL, EV_OFF, EV_END)
+    for i in range((EV_OFF - BART_OFF) // 4): struct.pack_into('<I', TEMPL, BART_OFF + 4 * i, (0x60 << 24) | (i * 384))
+    def put_template(ok=True):
+        t_ = bytearray(TEMPL)
+        if not ok: struct.pack_into('<I', t_, 0, 0)
+        buf_, o_ = e._region(SQ_TEMPLATE); buf_[o_:o_ + len(t_)] = t_
+    def arena_blocks():
+        """[(number, bytes)] walking the chain like the OS"""
+        out = []; p_ = ARENA_LO
+        while True:
+            sz = h.ram_r32(p_)
+            if sz == 0: return out
+            assert 0x1C20 <= sz and p_ + sz < ARENA_HI, hex(sz)
+            buf_, o_ = e._region(p_); out.append((buf_[o_ + 0x15], bytes(buf_[o_:o_ + sz]))); p_ += sz
+    def addr_of(num):
+        p_ = ARENA_LO
+        while h.ram_r32(p_):
+            if e.rd(p_ + 0x15, 1) == num: return p_
+            p_ += h.ram_r32(p_)
+        return SQ_DUMMY
+    def setup(blocks, cur):
+        arena_put([b_ for _, b_ in blocks]); h.ram_w32(SQ_STATE, 0); h.ram_w8(LED_PLAY_ON, 0); h.ram_w32(LOCKC, 0)
+        put_template(); h.ram_w16(SQ_CURNUM, cur); h.ram_w32(CURSEQ, addr_of(cur)); h.ram_w32(PLAYPTR, addr_of(cur) + EV_OFF)
+    def sreq(op, a_, b_, sel, bad_chk=False, extra=None):
+        body = [0x7D, SEQ_OP, 90, op, a_, b_, sel]; x = 0
+        for c in body[1:]: x ^= c
+        msg = [0xF0] + body + [(x ^ (1 if bad_chk else 0)) & 0x7F] + ([5] if extra else []) + [0xF7]
+        srun[1] = 0; seen_pc.clear(); r = ask(msg, SEQ_OP + 1, nf=12); x = 0
+        for c in r[1:-1]: x ^= c
+        assert r[2] == 90 and r[-1] == x & 0x7F and len(r) == 6, r
+        assert OS_POPUP not in seen_pc, "the OS popup ran"
+        assert h.ram_r32(LOCKC) == 0, "OS lock counter not back to 0"
+        return r[3], r[4]
+    def pointers_ok(cur):
+        c_ = addr_of(cur)
+        assert e.rd(SQ_CURNUM, 2) == cur and h.ram_r32(CURSEQ) == c_, (e.rd(SQ_CURNUM, 2), hex(h.ram_r32(CURSEQ)), hex(c_))
+        if c_ != SQ_DUMMY: assert h.ram_r32(PLAYPTR) == c_ + EV_OFF, hex(h.ram_r32(PLAYPTR))
+    TRK = [0xFD0 + 48 * t + k for t in range(49) for k in (0x22, 0x2B)]       # records 1..48 (+0)
+    def same(x, y, selected=False):
+        """byte for byte, except the 2 bytes per track record the OS's select sets in the SELECTED sequence"""
+        if not selected: return x == y
+        x, y = bytearray(x), bytearray(y)
+        for k in TRK: x[k] = y[k] = 0
+        return x == y
+    H100, S3, S12, S7, H101 = sblk(100, 1), sblk(3, 2, 1, "Intro"), sblk(12, 4, 2, "Verse"), sblk(7, 1, 3, "Break"), sblk(101, 1)
+    START = [(100, H100), (3, S3), (12, S12), (7, S7), (101, H101)]
+    # NEW (current = 12, stays): a user-default block appended as number 20, nothing else moves, 100/101 kept
+    setup(START, 12); st_, cur = sreq(OP_NEW, 20, 0, 12); B = arena_blocks()
+    assert (st_, cur) == (0, 12) and [n for n, _ in B] == [100, 3, 12, 7, 101, 20], (st_, cur, [n for n, _ in B])
+    assert all(same(B[i][1], START[i][1], B[i][0] == 12) for i in range(5)), "NEW changed another sequence"
+    nb_ = B[5][1]; assert len(nb_) == SQ_NEWSIZE and struct.unpack_from('<I', nb_, EV_OFF)[0] == EV_END
+    pointers_ok(12); assert OS_SQ_NEW in seen_pc and OS_REDRAW in seen_pc
+    new_name = nb_[4:0x14]
+    st_, _ = sreq(OP_NEW, 12, 0, 12); assert st_ == ST_USED and arena_blocks() == B, st_
+    print("  ok v14 NEW 20: OS routine appends the user-default block (%d B, name %r), others byte for byte the same;"
+          % (len(nb_), new_name.decode('latin-1')))
+    print("     NEW on a used number refused (6)")
+    # COPY 3 -> 30 (unused): 100/101 dropped like the MPC's DO IT, so 12 MOVES in memory: pointers must follow
+    setup(START, 12); st_, cur = sreq(OP_COPY, 3, 30, 12); B = arena_blocks()
+    assert (st_, cur) == (0, 12) and [n for n, _ in B] == [3, 12, 7, 30], [n for n, _ in B]
+    assert B[0][1] == S3 and same(B[1][1], S12, True) and B[2][1] == S7
+    cp = B[3][1]; assert len(cp) == len(S3) and cp[EV_OFF:] == S3[EV_OFF:] and cp[0x16:EV_OFF] == S3[0x16:EV_OFF], "copy differs"
+    pointers_ok(12); irq_cp = srun[1]
+    st_, _ = sreq(OP_COPY, 7, 3, 12); assert st_ == ST_USED and arena_blocks() == B
+    st_, cur = sreq(OP_COPY_OVER, 7, 3, 12); B2 = arena_blocks()
+    assert (st_, cur) == (0, 12) and [n for n, _ in B2] == [12, 7, 30, 3] and B2[3][1][EV_OFF:] == S7[EV_OFF:], [n for n, _ in B2]
+    pointers_ok(12)
+    print("  ok v14 COPY 3 -> 30: exact copy at the end, 100/101 dropped, sequence 12 moved and the OS pointers followed;")
+    print("     onto a used number refused (6) unless 'overwrite' (0x12): then the OS deletes the old 3 first")
+    # DELETE: one in the middle (current stays), then the current one (MPC is left on the empty number, like the MPC)
+    setup(START, 7); st_, cur = sreq(OP_DEL, 3, 0, 7); B = arena_blocks()
+    assert (st_, cur) == (0, 7) and [n for n, _ in B] == [12, 7] and B[0][1] == S12 and same(B[1][1], S7, True), [n for n, _ in B]
+    pointers_ok(7); irq_del = srun[1]
+    st_, cur = sreq(OP_DEL, 7, 0, 7); assert (st_, cur) == (0, 7) and [b_ for _, b_ in arena_blocks()] == [S12]
+    pointers_ok(7); assert h.ram_r32(CURSEQ) == SQ_DUMMY
+    print("  ok v14 DELETE: middle one gone, the rest slides down byte for byte, pointers follow; deleting the current")
+    print("     sequence leaves the MPC on that (now empty) number")
+    # refusals: nothing may change
+    for name, args, want, how in (
+            ("bad chk", (OP_DEL, 3, 0, 12), ST_BAD, 'chk'), ("long request", (OP_DEL, 3, 0, 12), ST_BAD, 'long'),
+            ("number 0", (OP_DEL, 0, 0, 12), ST_BAD, None), ("number 100", (OP_DEL, 100, 0, 12), ST_BAD, None),
+            ("sel 0", (OP_DEL, 3, 0, 0), ST_BAD, None), ("unknown op", (9, 3, 0, 12), ST_BAD, None),
+            ("copy onto itself", (OP_COPY_OVER, 3, 3, 12), ST_BAD, None), ("copy to 100", (OP_COPY_OVER, 3, 100, 12), ST_BAD, None),
+            ("delete unused", (OP_DEL, 40, 0, 12), ST_EMPTY, None), ("copy from unused", (OP_COPY, 40, 41, 12), ST_EMPTY, None),
+            ("PLAY LED", (OP_DEL, 3, 0, 12), ST_PLAY, 'led'), ("OS playing", (OP_NEW, 20, 0, 12), ST_PLAY, 'p1'),
+            ("OS recording", (OP_COPY, 3, 30, 12), ST_PLAY, 'p2'), ("template broken", (OP_NEW, 20, 0, 12), ST_BAD, 'tpl'),
+            ("full (new)", (OP_NEW, 20, 0, 12), ST_FULL, 'full'), ("full (copy)", (OP_COPY, 3, 30, 12), ST_FULL, 'full')):
+        blocks = list(START)
+        if how == 'full':                                        # a big block that leaves < one sequence of room
+            big = bytearray(ARENA_HI - ARENA_LO - sum(len(b_) for _, b_ in START) - 0x1000); struct.pack_into('<I', big, 0, len(big))
+            big[0x15] = 50; blocks.append((50, bytes(big)))
+        setup(blocks, 12); before = arena_blocks()
+        if how == 'led': h.ram_w8(LED_PLAY_ON, 0x02)
+        if how in ('p1', 'p2'): h.ram_w32(SQ_STATE, int(how[1]))
+        if how == 'tpl': put_template(False)
+        st_, cur = sreq(*args, bad_chk=how == 'chk', extra=how == 'long')
+        assert st_ == want and cur == 12 and arena_blocks() == before, (name, st_, want)
+        assert not (seen_pc & {OS_SQ_DEL, OS_SQ_COPY, OS_SQ_NEW, OS_SQ_SELECT}), (name, seen_pc)
+        pointers_ok(12)
+    print("  ok v14 refused without calling the OS: bad request 3 (chk, length, number 0/100, sel 0, op, copy onto itself,")
+    print("     broken user-default image), empty 7, playing 5 (LED, OS play, OS record), memory full 2 (no OS popup)")
+    print("  ok v14 interrupts never blocked by SEQ_OP itself: longest blocked stretch %d / %d instr. (copy / delete)"
+          % (irq_cp, irq_del))
+    e.step = step_sr
     e.step = step0
     if os.environ.get('O5_FIXTURE'):
         import json; json.dump([[0xF0] + p + [0xF7] for p in ALL], open(os.environ['O5_FIXTURE'], 'w'))

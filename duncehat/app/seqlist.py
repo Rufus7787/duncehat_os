@@ -1,5 +1,6 @@
 """
-seqlist.py - the SEQUENCES panel: every sequence on the MPC (READ-ONLY: only PEEKs, nothing is written).
+seqlist.py - the SEQUENCES panel: every sequence on the MPC. The list itself only READS (PEEKs). Its right-click
+menu (new / copy / delete) only ASKS: the page does those with MIDI Screen v14 (seqtrack.py SeqTrackPage._seq_op).
 
 How the MPC keeps its sequences (firmware 884B05CC, the OS's own "find sequence n", read 2026-12-16):
     The sequence arena (seqread.ARENA_LO, 0x881DB59C) is a chain of blocks:
@@ -25,7 +26,7 @@ import struct
 from PySide6.QtCore import QObject, Signal, Qt
 from PySide6.QtGui import QColor, QFont
 from PySide6.QtWidgets import (QWidget, QVBoxLayout, QHBoxLayout, QLabel, QPushButton, QCheckBox, QTreeWidget,
-                               QTreeWidgetItem, QHeaderView, QProgressBar)
+                               QTreeWidgetItem, QHeaderView, QProgressBar, QMenu)
 
 import seqread as S
 from theme import C
@@ -143,6 +144,7 @@ class SeqPanel(QWidget):
     picked = Signal(int)                      # a row was clicked: sequence number
     play_next = Signal()                      # "▶ now": play the queued sequence right away ([STEP>])
     cancel_next = Signal()                    # "✕": cancel the queue ([<STEP])
+    op_requested = Signal(str, int, int)      # right-click menu: ("new" | "copy" | "delete", a, b)
 
     COLS = ("#", "Name", "Bars", "BPM", "Events")
 
@@ -153,6 +155,7 @@ class SeqPanel(QWidget):
         self.lst.ready.connect(self._fill)
         self.current = None                   # MPC's current sequence number (as last shown)
         self.next = 0                         # queued next sequence (0 = none)
+        self.can_op = lambda: None            # the page sets it: None = new / copy / delete possible, else why not
 
         lay = QVBoxLayout(self)
         lay.setContentsMargins(8, 8, 4, 4)
@@ -160,7 +163,9 @@ class SeqPanel(QWidget):
         h = QLabel("SEQUENCES")
         h.setObjectName("h")
         self.unused_cb = QCheckBox("unused")
-        self.unused_cb.setToolTip("Also show the empty numbers (1 - 99)")
+        self.unused_cb.setToolTip("Also show the empty numbers after the last sequence (up to 99).\n"
+                                  "Empty numbers BETWEEN sequences are always shown (deleting leaves a gap, "
+                                  "like on the MPC).")
         self.unused_cb.toggled.connect(lambda _on: self._fill())
         again = QPushButton("↻")
         again.setToolTip("Read the list again (after making / copying / deleting sequences on the MPC)")
@@ -183,7 +188,10 @@ class SeqPanel(QWidget):
         hd.setSectionResizeMode(1, QHeaderView.Stretch)
         self.tree.itemClicked.connect(lambda it, _c: self.picked.emit(it.data(0, Qt.UserRole)))
         self.tree.setToolTip("Click a sequence: the MPC switches to it. While it plays: queued as the next sequence\n"
-                             "(click the playing one = cancel the queue). Never while recording.")
+                             "(click the playing one = cancel the queue). Never while recording.\n"
+                             "Right-click: new / copy / delete (MPC stopped, LIVE EDIT on, MIDI Screen v14).")
+        self.tree.setContextMenuPolicy(Qt.CustomContextMenu)
+        self.tree.customContextMenuRequested.connect(self._menu)
         lay.addWidget(self.tree, 1)
 
         nx = QHBoxLayout()                    # the queued "next sequence" (only while one is queued)
@@ -272,7 +280,10 @@ class SeqPanel(QWidget):
         keep = self.tree.currentItem().data(0, Qt.UserRole) if self.tree.currentItem() else None
         scroll = self.tree.verticalScrollBar().value()
         self.tree.clear()
-        nums = range(1, SEQ_MAX + 1) if self.unused_cb.isChecked() else sorted(lst.entries)
+        # 1 .. the last used number (or the MPC's current / queued one, even if it's empty): gaps stay visible,
+        # because deleting doesn't renumber. 'unused' ticked = all 99.
+        top = max([0] + list(lst.entries) + [n for n in (self.current, self.next) if n and n <= SEQ_MAX])
+        nums = range(1, (SEQ_MAX if self.unused_cb.isChecked() else top) + 1)
         dim, acc = QColor(C["text_dim"]), QColor(C["accent"])
         bold = QFont(self.tree.font())
         bold.setBold(True)
@@ -309,6 +320,56 @@ class SeqPanel(QWidget):
             e = lst.entries.get(self.next)
             self.next_lbl.setText(f"Next: {self.next:02d}" + (f" {e['name']}" if e else ""))
         self.next_row.setVisible(bool(self.next))
+
+    # ---- right-click menu: new / copy / delete (the page does the work, see op_requested)
+    def first_free(self):
+        return next((n for n in range(1, SEQ_MAX + 1) if n not in self.lst.entries), None)
+
+    def build_menu(self, num):
+        """The menu for a row (num = its sequence number, None = clicked below the rows). Its own method so tests can
+        look at it. Everything greyed out, plus the reason, when the page says it can't be done now."""
+        E = self.lst.entries
+        menu = QMenu(self)
+        e = E.get(num) if num else None
+        new_at = num if num and not e else self.first_free()
+        if new_at:
+            a = menu.addAction(f"New sequence {new_at:02d}")
+            a.setToolTip("An empty sequence like the MPC makes (its user default: length, tempo, …)")
+            a.triggered.connect(lambda _c=False, n=new_at: self.op_requested.emit("new", n, 0))
+        if e:
+            sub = menu.addMenu(f"Copy {num:02d} {e['name']} to")
+            for lo in range(1, SEQ_MAX + 1, 10):              # 01-10, 11-20, ... (99 entries in one list is too long)
+                hi = min(lo + 9, SEQ_MAX)
+                grp = sub.addMenu(f"{lo:02d} – {hi:02d}")
+                for t in range(lo, hi + 1):
+                    if t == num:
+                        continue
+                    te = E.get(t)
+                    act = grp.addAction(f"{t:02d}  " + (f"{te['name']}  (replace)" if te else "(unused)"))
+                    act.triggered.connect(lambda _c=False, t=t: self.op_requested.emit("copy", num, t))
+            d = menu.addAction(f"Delete {num:02d} {e['name']}…")
+            d.triggered.connect(lambda _c=False: self.op_requested.emit("delete", num, 0))
+        why = self.can_op()
+        if why:
+            def off(m):                                       # the copy targets inside the submenus too
+                for a in m.actions():
+                    a.setEnabled(False)
+                    if a.menu():
+                        off(a.menu())
+            off(menu)
+            menu.addSeparator()
+            menu.addAction(why).setEnabled(False)
+        return menu
+
+    def _menu(self, pos):
+        it = self.tree.itemAt(pos)
+        menu = self.build_menu(it.data(0, Qt.UserRole) if it else None)
+        if menu.actions():
+            self._popup(menu, self.tree.viewport().mapToGlobal(pos))
+
+    def _popup(self, menu, at):
+        """Open a menu (tests replace this to pick an action)."""
+        menu.exec(at)
 
     def row_text(self, num):
         """Tests: the shown texts of a sequence's row, or None when it isn't shown."""

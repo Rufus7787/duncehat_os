@@ -25,6 +25,17 @@ NOTE_STATUS = {NOTE_OK: "ok", NOTE_NOT_CURRENT: "another sequence is selected on
                NOTE_FULL: "the MPC's sequence memory is full", NOTE_BAD: "the MPC refused the request (bad request)",
                NOTE_CHANGED: "that note changed on the MPC", NOTE_PLAYING: "the MPC is playing (stop it first)"}
 NOTES_VERSION = 13               # MIDI Screen version that knows NOTE_ADD / NOTE_DEL / NOTE_MOVE
+# MIDI Screen v14: SEQ_OP = new / copy / delete a whole sequence with the OS's own routines (only while stopped).
+#   request 7D 20 id op a b sel chk, reply 7D 21 id status cur chk (cur = the MPC's sequence afterwards).
+SEQ_OP, SEQ_OP_R = 0x20, 0x21
+OP_NEW, OP_COPY, OP_DELETE, OP_COPY_OVER = 1, 2, 3, 0x12      # COPY_OVER: the target may be in use (OS deletes it)
+SEQ_USED, SEQ_EMPTY = 6, 7       # extra statuses (0 ok, 2 full, 3 bad, 5 playing as for the notes)
+SEQ_STATUS = {NOTE_OK: "ok", NOTE_FULL: "the MPC's sequence memory is full", NOTE_BAD: "the MPC refused the request",
+              NOTE_PLAYING: "the MPC is playing or recording (stop it first)",
+              SEQ_USED: "that number is already in use", SEQ_EMPTY: "that sequence is empty (unused)"}
+SEQOPS_VERSION = 14              # MIDI Screen version that knows SEQ_OP
+SEQ_NEW_SIZE = 0x1C20            # a new (user-default) sequence block
+SEQ_DUMMY = 0x881D51B8           # where the OS points for an unused number (its empty template)
 
 # ---- OS event types and key codes (sdk/mpcmod.py EVCODE: "event code", not the matrix id) ----
 EV_PRESS, EV_RELEASE, EV_WHEEL, EV_PAD = 2, 3, 6, 0x38
@@ -201,6 +212,10 @@ def decode(data):
         if chk(data, 1, n - 1) != data[n - 1]:
             return {"type": "bad"}
         return {"type": "reply", "cmd": cmd, "id": data[2], "result": data[3]}
+    if cmd == SEQ_OP_R and n >= 6:
+        if chk(data, 1, n - 1) != data[n - 1]:
+            return {"type": "bad"}
+        return {"type": "reply", "cmd": cmd, "id": data[2], "status": data[3], "cur": data[4]}
     if cmd in (NOTE_ADD_R, NOTE_DEL_R, NOTE_MOVE_R) and n >= 8:
         if chk(data, 1, n - 1) != data[n - 1]:
             return {"type": "bad"}
@@ -305,9 +320,16 @@ def encode_note_move(rid, seq, idx, expected, tick):
     return body + [chk(body, 1, len(body))]
 
 
+def encode_seq_op(rid, op, a, b, sel):
+    """SEQ_OP 0x20 (MIDI Screen v14): op = OP_NEW / OP_COPY / OP_COPY_OVER / OP_DELETE on sequence a (copy: a -> b),
+    then the MPC selects sequence sel. Every value is 1..99, so each fits in one 7-bit byte."""
+    body = [OPEN500, SEQ_OP, rid & 0x7F, op & 0x7F, a & 0x7F, b & 0x7F, sel & 0x7F]
+    return body + [chk(body, 1, len(body))]
+
+
 def reply_for(cmd):
     return {PING: PONG, PEEK: PEEK_R, POKE: POKE_R, EVENT: EVENT_R, CAPS: CAPS_R, ACTION: ACTION_R,
-            NOTE_ADD: NOTE_ADD_R, NOTE_DEL: NOTE_DEL_R, NOTE_MOVE: NOTE_MOVE_R}[cmd]
+            NOTE_ADD: NOTE_ADD_R, NOTE_DEL: NOTE_DEL_R, NOTE_MOVE: NOTE_MOVE_R, SEQ_OP: SEQ_OP_R}[cmd]
 
 
 # ------------------------------------------------------------------ MPC500 default pad notes
@@ -326,4 +348,8 @@ if __name__ == "__main__":
     assert unpack7(pack7(list(range(256)))) == list(range(256))
     d = decode([0x7D, 0x01, 5, 3] + [ord(c) for c in "001.01 x:120.0 ASq:01-Sequence01"])
     assert d["cursor"] == 2 and len(d["codes"]) == 32
+    # SEQ_OP: same bytes as the emulator test in sdk/addons/wav_midiscreen.py (copy 3 -> 30, sel 12, id 90)
+    assert encode_seq_op(90, OP_COPY, 3, 30, 12) == [0x7D, 0x20, 90, 2, 3, 30, 12, 0x20 ^ 90 ^ 2 ^ 3 ^ 30 ^ 12]
+    r = decode([0x7D, 0x21, 90, 0, 12, 0x21 ^ 90 ^ 0 ^ 12])
+    assert r["status"] == 0 and r["cur"] == 12 and r["id"] == 90, r
     print("protocol ok")

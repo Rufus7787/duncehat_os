@@ -223,6 +223,8 @@ class LinkWorker(QThread):
             body = P.encode_note_del(r.rid, *r.args)
         elif r.kind == "note_move":
             body = P.encode_note_move(r.rid, *r.args)
+        elif r.kind == "seq_op":
+            body = P.encode_seq_op(r.rid, *r.args)
         else:
             return
         r.sent_at = time.perf_counter()
@@ -583,6 +585,11 @@ class Link(QObject):
 
     def note_move(self, seq, idx, expected, tick, tag):
         self._req("note_move", (seq, idx, bytes(expected), tick), tag, tries=1, timeout=2.0)
+
+    # MIDI Screen v14: new / copy / delete a whole sequence (seqtrack.py SeqTrackPage._seq_op). tries=1: never resend
+    # (a lost reply + a second COPY could overwrite). The OS moves up to 1.6 MB of memory: allow 4 s.
+    def seq_op(self, op, a, b, sel, tag):
+        self._req("seq_op", (op, a, b, sel), tag, tries=1, timeout=4.0)
 
     def _subscribe(self):
         """MIDI Screen v11 publishes pad names, mixer and memory only while an app asks CAPS now and then."""

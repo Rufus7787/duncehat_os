@@ -17,6 +17,10 @@ on and drags in the velocity lane with a simulated mouse. Then it checks the vir
           double-click empty = add (picked track), double-click note = remove (memory back byte for byte),
           Del on a selection, Ctrl+C / click / Ctrl+V = paste; refused: playing (app side and MPC side), changed
           behind the app's back, old MIDI Screen. After every step the app's copy = a fresh read of the memory.
+    ...
+    58-64. MIDI Screen v14 SEQ_OP from the sequences list's right-click menu: new / copy / copy over (asks) /
+          delete (asks) / delete the open one; greyed out with the reason (LIVE EDIT off, playing, old MIDI Screen);
+          refused by the MPC = message + list read again.
 """
 import os
 import sys
@@ -359,7 +363,7 @@ def reads():
     return live.reader.gen
 
 
-assert L.version == 13, L.version
+assert L.version >= 13, L.version          # v13 = notes, v14 = also sequences (virtual MPC says 14)
 in_sync("start")
 r0 = reads()
 
@@ -509,7 +513,7 @@ before = blk()
 QTest.mouseDClick(grid, Qt.LeftButton, Qt.NoModifier, pt)
 settle(0.3)
 assert blk() == before and any("v13" in m for m in msgs), msgs
-wait(lambda: L.version == 13, 10, "ping again")
+wait(lambda: L.version == 14, 10, "ping again")
 print("ok  MIDI Screen v12: refused ('needs MIDI Screen v13'), version asked again")
 
 # ---- 8. LIVE EDIT off: the edge does nothing
@@ -1128,7 +1132,7 @@ assert E[3]["name"] == "Verse" and E[3]["bars"] == 4 and E[3]["tempo"] == 120.0 
 assert E[12]["events"] == 0 and E[1]["addr"] == live.seq["addr"] and E[1]["events"] == n_events()
 assert SP.lst.used == len(mpc.arena_pre) + len(mpc.seq_blk) + 4, SP.lst.used
 shown = [SP.tree.topLevelItem(i).data(0, Qt.UserRole) for i in range(SP.tree.topLevelItemCount())]
-assert shown == [1, 3, 7, 12], shown
+assert shown == list(range(1, 13)) and SP.row_text(2)[1] == "(unused)" and SP.row_text(3)[1] == "Verse", shown
 assert SP.row_text(7)[1:] == ["Chorus", "8", "95.5", str(E[7]["events"])], SP.row_text(7)
 print(f"ok  sequences list: 4 blocks walked (3, 12, 7, 1 in memory), shown 1/3/7/12 with name, bars, BPM, events; "
       f"memory {SP.mem.format()}")
@@ -1149,8 +1153,8 @@ print("ok  current sequence marked (u16 at 0x881D3B86, read with the track); MPC
 SP.unused_cb.setChecked(True)
 assert SP.tree.topLevelItemCount() == 99 and SP.row_text(2)[1] == "(unused)" and SP.row_text(99)[1] == "(unused)"
 SP.unused_cb.setChecked(False)
-assert SP.tree.topLevelItemCount() == 4
-print("ok  'unused' shows all 99 numbers, empty ones as (unused)")
+assert SP.tree.topLevelItemCount() == 12 and SP.row_text(13) is None
+print("ok  gaps between sequences always shown as (unused) (01..12); 'unused' adds 13..99")
 
 # 49. a note added from the app: the open sequence's row + memory follow without a new walk
 wait(lambda: not SP.lst.busy, 10, "re-reads from 47 done")
@@ -1285,6 +1289,156 @@ pick_seq(3, 2)
 page.sel.step = None
 assert mpc.seq_num == 1 and "Busy selecting a track" in msgs[-1], msgs
 print("ok  track select busy: sequence click refused (one DATA wheel job at a time)")
+
+# ---- 58-64. MIDI Screen v14: new / copy / delete from the sequences list (right-click), virtual MPC = the OS's rules
+import protocol as P                                      # noqa: E402
+SP._popup = lambda menu, at: None
+L.playing = mpc.playing = False
+L.rec = mpc.rec = False
+wait(lambda: not SS.busy and not page.sel.busy, 10, "selects done")
+list_read()
+asked, answer = [], [True]
+page._confirm = lambda text, title="": (asked.append(text), answer[0])[1]
+
+
+def menu_acts(num):
+    return {a.text(): a for a in actions(SP.build_menu(num)) if not a.menu() and not a.isSeparator()}
+
+
+def do(num, text_start, secs=10):
+    acts = menu_acts(num)
+    act = next((a for t, a in acts.items() if t.startswith(text_start)), None)
+    assert act is not None and act.isEnabled(), (text_start, list(acts))
+    msgs.clear()
+    act.trigger()
+    wait(lambda: page._seqop is None and not SP.lst.busy and not live.reader.busy, secs, text_start)
+    settle(0.2)
+    list_read()
+
+
+def seq_blocks():
+    return [(b[S.NUM_OFF], b[S.NAME_OFF:S.NAME_OFF + 16].split(b"\0")[0].decode(), len(b)) for b in mpc.blocks()]
+
+
+# 58. greyed out with the reason: LIVE EDIT off / playing / old MIDI Screen
+page._set_live(False)
+acts = menu_acts(3)
+assert not any(a.isEnabled() for a in acts.values()) and any("LIVE EDIT is off" in t for t in acts), list(acts)
+page._set_live(True)
+L.playing = True
+acts = menu_acts(3)
+assert not any(a.isEnabled() for a in acts.values()) and any("Stop the MPC first" in t for t in acts), list(acts)
+L.playing = False
+L.version = 13
+assert any("Needs MIDI Screen v14" in t for t in menu_acts(3))
+L.version = 14
+acts = menu_acts(3)
+assert all(a.isEnabled() for a in acts.values()), list(acts)
+assert "New sequence 02" in acts and any(t.startswith("Delete 03 Verse") for t in acts), list(acts)
+assert "30  (unused)" in acts and "07  Chorus  (replace)" in acts and "03  (unused)" not in acts, list(acts)
+print("ok  v14 menu: new (first free number) / copy to ▸ 01-10 … (unused / replace) / delete; greyed out + why: "
+      "LIVE EDIT off, playing, MIDI Screen v13")
+
+# 59. NEW 20 (from its own row): an empty 2-bar sequence at the end of the chain; the MPC stays on 01
+SP.unused_cb.setChecked(True)
+ev1, mem0 = n_events(), SP.lst.used
+do(20, "New sequence 20")
+assert seq_blocks()[-1] == (20, "Sequence20", P.SEQ_NEW_SIZE), seq_blocks()
+assert 20 in SP.lst.entries and SP.lst.entries[20]["bars"] == 2 and SP.lst.entries[20]["events"] == 0
+assert SP.lst.used == mem0 + P.SEQ_NEW_SIZE and mpc.seq_num == 1 and L.mpc_seq == 1 and n_events() == ev1
+assert any("New sequence 20: done" in m for m in msgs), msgs
+in_sync("after NEW")
+print("ok  v14 NEW 20: block at the end, list shows it (2 bars, 0 events), memory +7200 B, MPC still on 01, grid intact")
+
+# 60. COPY 3 -> 30: exact copy at the end; 01 stays open and intact
+v3 = bytes(next(b for b in mpc.blocks() if b[S.NUM_OFF] == 3))
+do(3, "30  (unused)")
+c30 = bytes(next(b for b in mpc.blocks() if b[S.NUM_OFF] == 30))
+assert c30[:S.NAME_OFF] == v3[:S.NAME_OFF] and c30[S.NUM_OFF + 1:] == v3[S.NUM_OFF + 1:]
+assert SP.lst.entries[30]["name"] == "Verse2" and SP.lst.entries[30]["events"] == 20 and mpc.seq_num == 1
+assert not asked, asked
+in_sync("after COPY")
+print("ok  v14 COPY 03 -> 30 (unused): no question, exact copy, name made unique like the OS ('Verse2'), 20 events")
+
+# 61. COPY 7 -> 3 (in use): asks; 'no' = nothing sent; 'yes' = 03 becomes a copy of 07
+before = mpc.blocks()
+answer[0] = False
+msgs.clear()
+next(a for t, a in menu_acts(7).items() if t.startswith("03  Verse")).trigger()          # '03  Verse  (replace)'
+settle(0.5)
+assert len(asked) == 1 and "Replace it with a copy of 07" in asked[0] and "ERASE/UNDO" in asked[0], asked
+assert mpc.blocks() == before and page._seqop is None
+answer[0] = True
+do(7, "03  Verse")
+nums = [n for n, _, _ in seq_blocks()]
+assert nums.count(3) == 1 and nums[-1] == 3 and SP.lst.entries[3]["name"] == "Chorus2", seq_blocks()
+in_sync("after COPY over")
+print("ok  v14 COPY 07 -> 03 (in use): asks first ('no' = nothing sent), 'yes' = the old 03 replaced by a copy of 07")
+
+# 62. DELETE 12 (asks): gone, the open sequence 01 moved down in memory and the app follows it
+asked.clear()
+addr0 = mpc.seq_addr
+do(12, "Delete 12 Break")
+assert "Delete sequence 12 (Break)" in asked[0] and 12 not in SP.lst.entries and 12 not in mpc.used_seqs()
+assert mpc.seq_addr < addr0 and live.seq["addr"] == mpc.seq_addr and SP.lst.entries[1]["addr"] == mpc.seq_addr
+SP.unused_cb.setChecked(False)
+assert SP.row_text(12)[1] == "(unused)", SP.row_text(12)                      # the gap stays visible
+SP.unused_cb.setChecked(True)
+in_sync("after DELETE")
+print("ok  v14 DELETE 12: asked first, gone; sequence 01 moved down in memory and the grid read it again at its new place")
+
+# 63. refused by the MPC (it started playing behind the app's back): message, nothing changed, list read again
+before = mpc.blocks()
+mpc.playing = True
+logs.clear()
+r0 = reads()
+do(30, "Delete 30 Verse")
+mpc.playing = False
+assert mpc.blocks() == before and "refused" in msgs[-1] and "playing" in msgs[-1], msgs
+assert any("refused by the MPC" in x for x in logs) and reads() == r0, (logs, reads(), r0)
+print("ok  v14 refused on the MPC side (app thought stopped): message stays (no re-read over it), in HISTORY too")
+wait(lambda: not L.playing, 5, "LED poll: stopped again")
+
+# 64. DELETE the open sequence: the MPC is left on the empty number 01 (like the MPC), the grid says so;
+#     NEW 01 makes it again (empty)
+do(1, "Delete 01")
+SP.unused_cb.setChecked(False)
+assert 1 not in mpc.used_seqs() and mpc.seq_num == 1 and mpc.seq_dummy
+assert SP.row_text(1)[0].startswith("▶") and SP.row_text(1)[1] == "(unused)", SP.row_text(1)   # shown without 'unused'
+SP.unused_cb.setChecked(True)
+wait(lambda: not live.reader.busy, 10, "read")
+do(1, "New sequence 01")
+assert 1 in mpc.used_seqs() and SP.lst.entries[1]["events"] == 0
+wait(lambda: live.seq and live.seq["addr"] == mpc.seq_addr and not live.reader.busy, 15, "open 01 read again")
+assert n_events() == 0
+print("ok  v14 DELETE the open 01: MPC left on the empty number (row ▶ 01 (unused) shown); NEW 01 = empty again")
+SP.unused_cb.setChecked(False)
+
+# 65. rename to a name another sequence has: refused (the MPC keeps names unique), nothing written
+page._ask_name = lambda title, cur: "Chorus"
+before = bytes(mpc.seq_blk)
+msgs.clear()
+page._rename_seq()
+settle(0.3)
+assert bytes(mpc.seq_blk) == before and any("already called 'Chorus'" in m for m in msgs), msgs
+print("ok  rename to 'Chorus' (sequence 07 has it): refused, nothing written")
+
+# 66. the MPC answers 'ok' but ends on another sequence than asked: said in the status + history (never hidden)
+real_op = mpc.seq_op
+
+
+def odd_op(body):
+    st, cur = real_op(body)
+    mpc._select(30)
+    return st, 30
+
+
+mpc.seq_op = odd_op
+logs.clear()
+do(1, "New sequence 02")
+mpc.seq_op = real_op
+assert any("the MPC is on 30 (the app asked for 01)" in m for m in msgs) and any("asked 01" in x for x in logs), (msgs, logs)
+print("ok  MPC ends on another sequence than asked: status + history say so")
 
 L.stop()
 print("ALL OK")

@@ -2196,6 +2196,10 @@ class SeqTrackPage(QWidget):
         self.seqsel = SeqSelect(link, used=lambda: set(self.seqs.lst.entries) if self.seqs.lst.used is not None
                                 else None)          # click in the sequences list -> the MPC switches / queues
         self.seqsel.done.connect(self._seqsel_done)
+        self.seqs.op_requested.connect(self._seq_op)        # right-click in the list: new / copy / delete (v14)
+        self.seqs.can_op = self._seq_op_why
+        self._seqop = None                                  # label of the SEQ_OP waiting for its answer
+        link.peek_reply.connect(self._seq_op_reply)
         self._mpc_seen = None                               # the program too, and that one rebuilds the list
         self._rebuilt_name = None                           # sequence shown last (see _rebuild)
         self._map_seen = None
@@ -2454,7 +2458,18 @@ class SeqTrackPage(QWidget):
             return
         name = self._ask_name("Rename sequence", seq["name"])
         if name is not None and name.strip() != seq["name"]:
+            other = self.name_taken(name.strip(), seq)
+            if other:
+                self.message.emit(f"Sequence {other:02d} is already called '{name.strip()}': the MPC keeps "
+                                  "sequence names unique, pick another name")
+                return
             self.live.rename_seq(name.strip())
+
+    def name_taken(self, name, seq):
+        """Number of ANOTHER sequence with exactly this name (from the list), else None. The MPC never has two
+        sequences with the same name (its copy / new bump the number in the name: firmware 884B0C14)."""
+        mine = seq["head_raw"][S.NUM_OFF] if seq.get("head_raw") and len(seq["head_raw"]) > S.NUM_OFF else None
+        return next((n for n, e in self.seqs.lst.entries.items() if e["name"] == name and n != mine), None)
 
     def _track_menu(self, pos):
         it = self.tracks.itemAt(pos)
@@ -2541,6 +2556,82 @@ class SeqTrackPage(QWidget):
         self.message.emit(f"Queueing {what} as the next sequence…" if L.playing and not L.recording
                           else f"Switching the MPC to {what}…")
         self.seqsel.select(num)
+
+    # ---- new / copy / delete a whole sequence: MIDI Screen v14 runs the OS's own routines (seqops findings).
+    # The app only checks, asks, sends ONE request and reads everything again afterwards (blocks move in memory).
+    def _seq_op_why(self):
+        """None when new / copy / delete can run now, otherwise the reason (shown greyed out in the menu)."""
+        L = self.link
+        if not L.allow_writes:
+            return "LIVE EDIT is off: switch it on (top right) to change sequences on the MPC"
+        if L.recording:
+            return "The MPC is recording: no changes now"
+        if L.playing:          # (the app's PLAY reading can lag ~1 s; the MPC checks again itself and refuses)
+            return "Stop the MPC first (new / copy / delete only while it's stopped)"
+        if (L.version or 0) < P.SEQOPS_VERSION:
+            return (f"Needs MIDI Screen v{P.SEQOPS_VERSION} on the MPC (this one says v{L.version}): "
+                    "load MIDISCR.WAV from duncehat\\build")
+        if self._seqop or self.seqsel.busy or self.sel.busy or self.live._busy_writing():
+            return "Busy with the MPC: try again in a moment"
+        if self.seqs.lst.used is None or self.seqs.lst.busy:
+            return "The sequence list isn't read yet"
+        return None
+
+    def _seq_op(self, kind, a, b):
+        why = self._seq_op_why()
+        if why:
+            self.message.emit(why)
+            return
+        L, E = self.link, self.seqs.lst.entries
+        name = lambda n: f"{n:02d} ({E[n]['name']})" if n in E else f"{n:02d}"
+        undo = "\n\nLike the MPC's own DO IT, this also clears the MPC's ERASE/UNDO of the last overdub."
+        if kind == "new":
+            op, label = P.OP_NEW, f"New sequence {a:02d}"
+        elif kind == "copy":
+            op, label = P.OP_COPY, f"Copy sequence {name(a)} to {b:02d}"
+            if b in E:
+                if not self._confirm(f"Sequence {name(b)} is in use.\nReplace it with a copy of {name(a)}?" + undo,
+                                     "Copy sequence"):
+                    return
+                op = P.OP_COPY_OVER
+        elif kind == "delete":
+            if not self._confirm(f"Delete sequence {name(a)} from the MPC?\n\nThe app has no undo for this "
+                                 "(SAVE on the MPC keeps a copy on the card)." + undo, "Delete sequence"):
+                return
+            op, label = P.OP_DELETE, f"Delete sequence {name(a)}"
+        else:
+            return
+        self._seqop = label
+        self._seqop_sel = L.mpc_seq or a
+        self.message.emit(label + "…")
+        L.seq_op(op, a, b, self._seqop_sel, "seqop")      # the MPC stays on the sequence it's on
+
+    def _seq_op_reply(self, tag, d):
+        if tag != "seqop" or not self._seqop:
+            return
+        label, self._seqop = self._seqop, None
+        if d.get("timeout"):
+            self.message.emit(f"{label}: no answer from the MPC. Reading the list again to see what happened.")
+            self.logged.emit(f"{label}: no answer (list read again)")
+        elif d.get("status") == P.NOTE_OK:
+            want, cur = getattr(self, "_seqop_sel", None), d.get("cur")
+            if want and cur and cur != want:            # should never happen: say it instead of hiding it
+                self.message.emit(f"{label}: done, but the MPC is on {cur:02d} (the app asked for {want:02d})")
+                self.logged.emit(f"{label} · MPC on {cur:02d}, asked {want:02d}")
+            else:
+                self.message.emit(f"{label}: done on the MPC")
+                self.logged.emit(label)
+        else:
+            st = d.get("status")
+            self.message.emit(f"{label}: refused · {P.SEQ_STATUS.get(st, f'status {st}')}")
+            self.logged.emit(f"{label}: refused by the MPC · {P.SEQ_STATUS.get(st, f'status {st}')}")
+        if not d.get("timeout") and d.get("cur"):
+            self.seqs.set_current(d["cur"])
+        # Read again after a change, a lost answer, or 'memory full' (a copy may have dropped the OS's hidden
+        # sequences 100/101 first = blocks moved). Other refusals changed nothing: no re-read, so its status text
+        # doesn't wipe the refusal message straight away.
+        if d.get("timeout") or d.get("status") in (P.NOTE_OK, P.NOTE_FULL):
+            self._read_again()
 
     def _seqsel_done(self, ok, text):
         self.message.emit(text)

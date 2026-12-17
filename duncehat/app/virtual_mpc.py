@@ -82,6 +82,8 @@ class VirtualMPC:
         # more sequences BEFORE the current one, so the arena is a real chain of blocks (sequences panel):
         # in creation order, not number order, like the OS keeps them
         self.arena_pre = demo_arena(self.seq_addr - seqread.ARENA_LO)
+        self.arena_post = b""            # blocks AFTER the open one (new / copied sequences go to the end of the chain)
+        self.seq_dummy = False           # True = the MPC is on an unused number (pointer on the OS's empty template)
         self.tempo = 92.0                # lives in the sequence header (+0x20, x10), like on the real MPC
         self.play_t0 = None
         # program #0 in "RAM", laid out like the real one (progedit.py / tools/prog_probe.py)
@@ -99,16 +101,117 @@ class VirtualMPC:
         self.prog = prog                 # program #0; add_program() appends more right after it (like the real RAM)
 
     def used_seqs(self):
-        """Numbers that have a block (= not 'unused'): the other demo blocks + the open one."""
+        """Numbers that have a block (= not 'unused')."""
         import seqread as S
-        nums, o = {self.seq_blk[S.NUM_OFF]}, 0
-        while o + 0x20 <= len(self.arena_pre):
-            size = int.from_bytes(self.arena_pre[o:o + 4], "little")
+        return {b[S.NUM_OFF] for b in self.blocks()}
+
+    # ---- the chain of sequence blocks (MIDI Screen v14 SEQ_OP changes it, like the OS's own routines)
+    @staticmethod
+    def _split(raw):
+        out, o = [], 0
+        while o + 4 <= len(raw):
+            size = int.from_bytes(raw[o:o + 4], "little")
             if not size:
                 break
-            nums.add(self.arena_pre[o + S.NUM_OFF])
+            out.append(bytearray(raw[o:o + size]))
             o += size
-        return nums
+        return out
+
+    def blocks(self):
+        """All blocks in memory order (the open one included, unless the MPC is on an unused number)."""
+        return self._split(self.arena_pre) + ([] if self.seq_dummy else [self.seq_blk]) + self._split(self.arena_post)
+
+    def arena_bytes(self):
+        return b"".join(bytes(b) for b in self.blocks())
+
+    def _select(self, num, blocks=None):
+        """Like the OS's select 884B0710: the sequence pointer goes to the block numbered num (or the empty template)."""
+        import struct
+        import seqread as S
+        blocks = self.blocks() if blocks is None else blocks
+        i = next((k for k, b in enumerate(blocks) if b[S.NUM_OFF] == num), None)
+        if i is None:
+            self.arena_pre, self.arena_post = b"".join(bytes(b) for b in blocks), b""
+            empty = bytearray(S.EV_OFF) + struct.pack("<I12x", S.END)
+            struct.pack_into("<I", empty, 0, len(empty))
+            struct.pack_into("<H", empty, S.BARS_OFF, 2)
+            for k in range((S.EV_OFF - S.BART_OFF) // 4):
+                struct.pack_into("<I", empty, S.BART_OFF + 4 * k, (0x60 << 24) | (k * 384))
+            self.seq_blk, self.seq_addr, self.seq_dummy = empty, P.SEQ_DUMMY, True
+        else:
+            self.arena_pre = b"".join(bytes(b) for b in blocks[:i])
+            self.arena_post = b"".join(bytes(b) for b in blocks[i + 1:])
+            self.seq_blk, self.seq_dummy = bytearray(blocks[i]), False
+            self.seq_addr = S.ARENA_LO + len(self.arena_pre)
+        self.seq_num = num
+
+    def unique_name(self, name, blocks):
+        """Like the OS (884B0C14 -> 884B93A6): while another sequence has this name, bump the number at its end
+        (HW: copy of Sequence01 -> Sequence04 when 02, 03 exist). A name without digits: '2' added (a guess: not
+        seen on the MPC yet)."""
+        import re
+        import seqread as S
+        taken = {bytes(b[S.NAME_OFF:S.NAME_OFF + 16]).split(b"\0")[0].decode("latin-1") for b in blocks}
+        while name in taken:
+            m = re.search(r"(\d+)$", name)
+            name = (name[:m.start()] + str(int(m.group(1)) + 1).zfill(len(m.group(1)))) if m else name + "2"
+            name = name[:S.NAME_MAX]
+        return name
+
+    def seq_op(self, body):
+        """MIDI Screen v14 SEQ_OP -> (status, current number). Same checks, same order as the add-on (seq_subs)."""
+        import struct
+        import seqread as S
+        cur = self.seq_num
+        if len(body) != 8 or P.chk(body, 1, 7) != body[7]:
+            return P.NOTE_BAD, cur
+        if self.playing or self.rec or self.overdub:
+            return P.NOTE_PLAYING, cur
+        op, a, b, sel = body[3:7]
+        if not (1 <= a <= 99 and 1 <= sel <= 99):
+            return P.NOTE_BAD, cur
+        blocks = self.blocks()
+        num = lambda x: x[S.NUM_OFF]
+        used = {num(x) for x in blocks}
+        free = (S.ARENA_HI - S.ARENA_LO) - sum(len(x) for x in blocks) - 4
+        if op == P.OP_NEW:
+            if a in used:
+                return P.SEQ_USED, cur
+            if free <= P.SEQ_NEW_SIZE:
+                return P.NOTE_FULL, cur
+            nb = bytearray(S.EV_OFF) + struct.pack("<I12x", S.END)     # the user-default sequence (2 bars, 120.0)
+            struct.pack_into("<I", nb, 0, len(nb))
+            nb[S.NAME_OFF:S.NAME_OFF + 16] = self.unique_name(f"Sequence{a:02d}", blocks).encode().ljust(16, b"\0")
+            nb[S.NUM_OFF] = a
+            struct.pack_into("<H", nb, S.BARS_OFF, 2)
+            struct.pack_into("<H", nb, S.TEMPO_OFF, 1200)
+            for k in range((S.TRACK_OFF - S.BART_OFF) // 4):
+                struct.pack_into("<I", nb, S.BART_OFF + 4 * k, (0x60 << 24) | (k * 384))
+            blocks.append(nb)
+        elif op in (P.OP_COPY, P.OP_COPY_OVER):
+            if a not in used:
+                return P.SEQ_EMPTY, cur
+            if not 1 <= b <= 99 or a == b:
+                return P.NOTE_BAD, cur
+            if b in used and op != P.OP_COPY_OVER:
+                return P.SEQ_USED, cur
+            src = next(x for x in blocks if num(x) == a)
+            if len(src) >= free + 4:
+                return P.NOTE_FULL, cur
+            blocks = [x for x in blocks if num(x) not in (100, 101, b)]
+            cp = bytearray(src)
+            cp[S.NUM_OFF] = b
+            nm = bytes(src[S.NAME_OFF:S.NAME_OFF + 16]).split(b"\0")[0].decode("latin-1")
+            cp[S.NAME_OFF:S.NAME_OFF + 16] = self.unique_name(nm, blocks).encode().ljust(16, b"\0")
+            blocks.append(cp)
+        elif op == P.OP_DELETE:
+            if a not in used:
+                return P.SEQ_EMPTY, cur
+            blocks = [x for x in blocks if num(x) not in (100, 101, a)]
+        else:
+            return P.NOTE_BAD, cur
+        self._select(sel, blocks)
+        return P.NOTE_OK, self.seq_num
 
     def _queue_step(self, delta):
         """Like the OS's 884B8620: from the queued one (else the playing one), go |delta| USED sequences that way;
@@ -149,7 +252,7 @@ class VirtualMPC:
                 self.on_event(P.num7(body, 3, 2), P.num7(body, 5, 2), P.num7(body, 7, 5))
                 self.sysex([P.OPEN500, P.EVENT_R, rid])
             elif cmd == P.PING:
-                self.sysex([P.OPEN500, P.PONG, rid, P.NOTES_VERSION])
+                self.sysex([P.OPEN500, P.PONG, rid, P.SEQOPS_VERSION])
             elif cmd == P.CAPS:
                 b = [P.OPEN500, P.CAPS_R, rid, 1, 3, 7, 1, 10, 1, 11, 1]
                 self.sysex(b + [P.chk(b, 1, len(b))])
@@ -168,6 +271,10 @@ class VirtualMPC:
                 if addr == P.INPUT_OBJ + P.IN_CANCEL_ON:
                     self.menu_keys_off = True
                 self.sysex([P.OPEN500, P.POKE_R, rid])
+            elif cmd == P.SEQ_OP:
+                st, cur = self.seq_op(body)
+                b = [P.OPEN500, P.SEQ_OP_R, rid, st, cur & 0x7F]
+                self.sysex(b + [P.chk(b, 1, len(b))])
             elif cmd in (P.NOTE_ADD, P.NOTE_DEL, P.NOTE_MOVE):
                 st, idx = self.note_cmd(cmd, body)
                 b = [P.OPEN500, cmd + 1, rid, st] + P.enc7(idx, 3)
@@ -270,8 +377,8 @@ class VirtualMPC:
         if self.seq_addr <= addr < self.seq_addr + len(self.seq_blk):
             off = addr - self.seq_addr
             return list(self.seq_blk[off:off + n]) + [0] * max(0, off + n - len(self.seq_blk))
-        if seqread.ARENA_LO <= addr < self.seq_addr:               # the other sequences (then the current one)
-            whole = self.arena_pre + self.seq_blk
+        if seqread.ARENA_LO <= addr < seqread.ARENA_HI:              # the whole chain, then the size-0 end word
+            whole = self.arena_bytes()
             off = addr - seqread.ARENA_LO
             return list(whole[off:off + n]) + [0] * max(0, off + n - len(whole))
         if addr == P.INPUT_OBJ + P.IN_ONESHOT:             # DO IT / CANCEL flags: on in LOAD / SAVE, like the real OS
