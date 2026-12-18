@@ -57,13 +57,20 @@ def parse_header(b):
             "events": max(0, (size - EV_OFF) // EV_SIZE - 1)}
 
 
+# Track record +0x23: 0 on every track of a NEW sequence, 1 once something was recorded on it. While it's 0 the MPC
+# skips the track on playback, even with notes in the event list (HW 2026-12-18: the app's notes in a new sequence
+# stayed silent; one OVERDUB pass changed only this byte, 0 -> 1, and they played).
+USED_OFF = 0x23
+
+
 def parse_track(b):
     """One 0x30-byte track record -> dict."""
     return {"name": cstr(b[0:16]), "program": cstr(b[0x11:0x21]), "muted": bool(b[0x29] & MUTE_BIT),
             "raw_name": bytes(b[0:TNAME_LEN]),                # as stored: a rename checks these are still there
             "type": b[0x24] if len(b) > 0x24 else 0,        # 0 DRUM, 1 MIDI (confirmed on HW)
             "chan": b[0x25] if len(b) > 0x25 else 0,        # MIDI channel, 0 = OFF
-            "b22": b[0x22] if len(b) > 0x22 else None}      # unknown: program index? (2 on DJ-Hip_Set tracks)
+            "b22": b[0x22] if len(b) > 0x22 else None,     # program index? (1 = ARUMS2 = program #1, HW 2026-12-18)
+            "used": b[USED_OFF] if len(b) > USED_OFF else 1}  # 0 = never recorded on: the MPC doesn't play the track
 
 
 # ---- names and tempo, as the MPC stores them (seen in tools/header*.bin, dumps of the real 500, 2026-12-12)
@@ -329,6 +336,7 @@ def demo_block(note_for_pad):
         hdr[o:o + 16] = f"Track{t:02d}".encode().ljust(16, b"\0")
         hdr[o + 0x11:o + 0x21] = (b"Demo_Kit" if 1 <= t <= 4 else b"OFF").ljust(16, b"\0")
         hdr[o + 0x29] = MUTE_BIT if t == 3 else 0
+        hdr[o + USED_OFF] = 1 if 1 <= t <= 4 else 0              # recorded on (the MPC plays only these)
     blk = hdr + body
     struct.pack_into("<I", blk, 0, len(blk))
     return bytes(blk)

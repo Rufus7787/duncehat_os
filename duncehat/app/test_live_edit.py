@@ -21,6 +21,9 @@ on and drags in the velocity lane with a simulated mouse. Then it checks the vir
     58-64. MIDI Screen v14 SEQ_OP from the sequences list's right-click menu: new / copy / copy over (asks) /
           delete (asks) / delete the open one; greyed out with the reason (LIVE EDIT off, playing, old MIDI Screen);
           refused by the MPC = message + list read again.
+    67-70. tracks without notes: the MPC's current track is listed anyway (new sequence), double-click with nothing
+          highlighted = first note on the MPC's track, right-click > 'Show a track without notes' pins one,
+          an add waits for the track's program table when it isn't read yet.
 """
 import os
 import sys
@@ -532,17 +535,19 @@ mpc.track = target                                    # like turning the DATA wh
 wait(lambda: L.mpc_track == target and grid.focus_track == target, 5, "app follows the MPC's track")
 assert page.rows[target].num_lbl.toolTip() and not any(page.rows[t].num_lbl.toolTip() for t in listed if t != target)
 empty = next(t for t in range(1, 49) if t not in page.rows)
-msgs.clear()
 mpc.track = empty
-wait(lambda: L.mpc_track == empty, 5, "empty track read")
-settle(0.1)
-assert any(f"track {empty:02d}" in m for m in msgs), msgs
-assert not any(r.num_lbl.toolTip() for r in page.rows.values())
+wait(lambda: L.mpc_track == empty and empty in page.rows and grid.focus_track == empty, 5,
+     "MPC's empty track listed (ghost)")
+assert page.rows[empty].num_lbl.toolTip() and page.rows[empty].cnt.text() == "0"
+assert not any(page.rows[t].num_lbl.toolTip() for t in listed)
 mpc.track = 0                                         # not a real track number: ignored
 settle(1.2)
-assert L.mpc_track == empty
-print(f"ok  MPC track change: list follows (track {target:02d} badged + focused), "
-      f"track {empty:02d} without notes = message, 0 ignored")
+assert L.mpc_track == empty and empty in page.rows
+mpc.track = target
+wait(lambda: L.mpc_track == target and empty not in page.rows and grid.focus_track == target, 5, "ghost gone again")
+assert sorted(page.rows) == listed, (sorted(page.rows), listed)
+print(f"ok  MPC track change: list follows (track {target:02d} badged + focused); track {empty:02d} without notes "
+      f"listed while the MPC is on it (0 notes, badged), gone when the MPC moves on; 0 ignored")
 
 # ---- 25. click a track in the app -> the MPC selects it ([TRACK] + DATA wheel, checked step by step)
 def click_row(num):
@@ -665,14 +670,16 @@ answer[0] = True
 msgs.clear()
 page._move_to_track(moving, 40)
 wait(lambda: any("now on track 40" in m for m in msgs), 15, "moved")
+used40 = S.TRACK_OFF + S.TRACK_SIZE * 40 + S.USED_OFF
+wait(lambda: blk()[used40] == 1 and live._bw is None, 10, "track 40 marked as recorded on")
 after = blk()
 diff = [i for i in range(len(after)) if after[i] != before[i]]
 want = [S.EV_OFF + S.EV_SIZE * e + 4 for e in evs]
-assert diff == want and all(after[i] == 40 for i in want), (diff, want)
+assert diff == sorted([used40] + want) and all(after[i] == 40 for i in want), (diff, want)
 assert 40 in page.rows and all(n.track == 40 for n in grid.pat.notes.values() if n.ev in evs)
 in_sync("moved to track 40")
-print(f"ok  {len(evs)} notes of pad {pad_label(pad)} moved {src_t:02d} -> 40: only their track bytes changed, "
-      "track 40 now in the list")
+print(f"ok  {len(evs)} notes of pad {pad_label(pad)} moved {src_t:02d} -> 40: only their track bytes changed + "
+      "track 40's 'recorded on' byte (+0x23) 0 -> 1, track 40 now in the list")
 
 asked.clear()
 other = next(t for t in sorted(page.rows) if t != 40)
@@ -1439,6 +1446,89 @@ do(1, "New sequence 02")
 mpc.seq_op = real_op
 assert any("the MPC is on 30 (the app asked for 01)" in m for m in msgs) and any("asked 01" in x for x in logs), (msgs, logs)
 print("ok  MPC ends on another sequence than asked: status + history say so")
+
+# ---- 67-70. the first note on a track without notes (a new sequence has none at all)
+# 67. go to the empty sequence 01 (NEW in test 64): the MPC's current track is listed anyway (0 notes)
+mpc._select(1)
+mpc.track = 1
+wait(lambda: live.seq and live.seq["addr"] == mpc.seq_addr and not live.reader.busy and 1 in page.rows
+     and grid.focus_track == 1, 15, "empty 01 read, its track 01 listed")
+assert n_events() == 0 and sorted(page.rows) == [1] and page.rows[1].cnt.text() == "0", sorted(page.rows)
+def used(t):
+    return blk()[S.TRACK_OFF + S.TRACK_SIZE * t + S.USED_OFF]
+
+
+assert used(1) == 0 and used(7) == 0 and used(11) == 0    # a new sequence: no track recorded on yet
+print("ok  empty sequence: the MPC's track 01 is listed (0 notes, badged, highlighted)")
+
+# 68. nothing highlighted: double-click = the note goes on the MPC's current track
+page.tracks.setCurrentRow(-1)
+page._focus(None)
+page._last_track = 5                                  # an older click elsewhere doesn't win over the MPC's track
+grid.snap = 24
+pad = 4
+grid.scroll_y = 0
+grid._clamp()
+grid.update()
+pt = QPoint(int(grid.x_of(96)) + 3, int(grid.y_of(pad) + grid.row_h / 2))
+QTest.mouseDClick(grid, Qt.LeftButton, Qt.NoModifier, pt)
+wait(lambda: not grid.busy and n_events() == 1 and live._sw is None, 10, "first note")
+e = S.parse_events(blk()[S.EV_OFF:])[0][0]
+assert (e["tick"], e["track"], e["note"]) == (96, 1, L.note_map[pad]), e
+in_sync("first note on an empty sequence")
+wait(lambda: used(1) == 1 and live._bw is None, 10, "track 01 marked as recorded on")
+print(f"ok  double-click with nothing highlighted: first note on the MPC's track 01 (tick 96, pad {pad + 1}), its "
+      f"+0x23 byte 0 -> 1 (else the MPC doesn't play it); "
+      f"{logs[-1]!r}")
+
+# 69. right-click the track list > Show a track without notes > 07: listed, highlighted, the MPC selects it;
+#     double-click adds there; the MPC moving on doesn't drop it (pinned)
+shown = []
+page._popup = lambda menu, at: shown.append(menu)    # keep the menu to look at (a real one would block)
+page._track_menu(QPoint(5, page.tracks.viewport().height() - 3))        # below the rows: empty space
+sub = next(a.menu() for a in shown[-1].actions() if a.text().startswith("Show a track"))
+bank_a = sub.actions()[0].menu()
+item = next(a for a in bank_a.actions() if a.text().startswith("A7 "))
+assert item.isEnabled() and not next(a for a in bank_a.actions() if a.text().startswith("A1 ")).isEnabled()
+item.trigger()
+wait(lambda: 7 in page.rows and grid.focus_track == 7 and not page.sel.busy and mpc.track == 7, 10, "pinned 07")
+QTest.mouseDClick(grid, Qt.LeftButton, Qt.NoModifier, QPoint(int(grid.x_of(192)) + 3, int(grid.y_of(pad) + grid.row_h / 2)))
+wait(lambda: not grid.busy and n_events() == 2 and live._sw is None, 10, "note on 07")
+assert any(x["track"] == 7 and x["tick"] == 192 for x in S.parse_events(blk()[S.EV_OFF:])[0])
+in_sync("note on pinned 07")
+wait(lambda: used(7) == 1 and live._bw is None, 10, "track 07 marked as recorded on")
+empty = 9
+page._pin_track(empty)
+wait(lambda: empty in page.rows and not page.sel.busy and mpc.track == empty, 10, "pinned 09, selected on the MPC")
+mpc.track = 1
+wait(lambda: L.mpc_track == 1 and not page.sel.busy, 10, "MPC back on 01")
+settle(0.3)
+assert empty in page.rows, sorted(page.rows)
+page._hide_track(empty)
+assert empty not in page.rows and sorted(page.rows) == [1, 7], sorted(page.rows)
+print("ok  'Show a track without notes' 07: listed + selected on the MPC, double-click adds there; an empty pinned "
+      "track stays when the MPC moves on, 'Hide' takes it away")
+
+# 70. a track whose program's pad -> note table isn't read yet: the add waits for it (right note number)
+third = P.DEFAULT_NOTES[2:48] + P.DEFAULT_NOTES[:2]
+mpc.add_program("Third_Kit", third)
+o = S.TRACK_OFF + S.TRACK_SIZE * 11 + 0x11
+mpc.seq_blk[o:o + 16] = b"Third_Kit".ljust(16, b"\0")
+page.maps.scanned = False                             # (the name list was read before Third_Kit existed)
+page._focus(None)
+page.tracks.setCurrentRow(-1)
+page.sel_cb.setChecked(False)
+mpc.track = 11
+wait(lambda: 11 in page.rows and grid.focus_track == 11, 10, "ghost 11")
+page._add_note(pad, 288)
+wait(lambda: n_events() == 3 and live._sw is None, 15, "add after the program table")
+e = next(x for x in S.parse_events(blk()[S.EV_OFF:])[0] if x["track"] == 11)
+assert e["note"] == third[pad], (e["note"], third[pad])
+in_sync("add on Third_Kit")
+wait(lambda: used(11) == 1 and live._bw is None, 10, "track 11 marked as recorded on")
+page.sel_cb.setChecked(True)
+print(f"ok  empty track 11 plays Third_Kit (not read yet): the add waited for its table, note {third[pad]} "
+      f"(Third_Kit's pad {pad + 1})")
 
 L.stop()
 print("ALL OK")

@@ -418,6 +418,21 @@ class LiveSeq(QObject):
         return self.write_fields([(off, tr["raw_name"], new)],
                                  f"Track {t:02d} '{tr['name']}' renamed to '{name}' on the MPC", after=apply)
 
+    def mark_used(self, t, done=None):
+        """Set track t's 'recorded on' byte (+0x23) to 1 if it's 0, else the MPC doesn't play its notes (a new
+        sequence's tracks all start at 0). Guarded like the other writes. done(ok)."""
+        tr = self.seq["tracks"].get(t) if self.seq else None
+        if not tr or tr.get("used", 1):
+            if done:
+                done(True)
+            return True
+
+        def apply():
+            tr["used"] = 1
+        return self.write_fields([(S.TRACK_OFF + S.TRACK_SIZE * t + S.USED_OFF, b"\0", b"\1")],
+                                 f"Track {t:02d} marked as recorded on (else the MPC doesn't play it)",
+                                 done=done, after=apply)
+
     def length_cut(self, bars):
         """Shortening to `bars`: (note dicts that would be cut off, number of other events cut off)."""
         end = bars * S.BAR_TICKS
@@ -2264,6 +2279,9 @@ class SeqTrackPage(QWidget):
         self.seqs.can_op = self._seq_op_why
         self._seqop = None                                  # label of the SEQ_OP waiting for its answer
         link.peek_reply.connect(self._seq_op_reply)
+        self._pinned = {}                                   # tracks without notes shown by hand: track -> record
+        self._ghost = None                                  # the MPC's current track, listed although it has no notes
+        self._pending_add = None                            # an add waiting for its track's program table
         self._mpc_seen = None                               # the program too, and that one rebuilds the list
         self._rebuilt_name = None                           # sequence shown last (see _rebuild)
         self._map_seen = None
@@ -2316,6 +2334,13 @@ class SeqTrackPage(QWidget):
     # ---- building the view
     def _rebuild(self):
         seq = self.live.seq
+        if not seq or seq["name"] != self._rebuilt_name:
+            self._pinned = {}                    # another sequence: its own empty tracks
+        if seq:
+            for t, rec in self._pinned.items():  # a re-read only lists tracks WITH notes: put the pinned ones back
+                seq["tracks"].setdefault(t, rec)
+            if self._ghost not in seq["tracks"]:
+                self._ghost = None
         if seq:
             p, lost = build_pattern(seq, self.link, self.maps)
             self._header()
@@ -2345,6 +2370,76 @@ class SeqTrackPage(QWidget):
         self.grid._clamp()
         self.grid.fit()
         self.grid.update()
+        self._ghost_check()                      # the MPC's track without notes: list it too (read async)
+
+    # ---- tracks without notes in the list (the MPC's current one = 'ghost'; others pinned by hand)
+    def _used_tracks(self):
+        """Tracks that have notes (the solo only looks at these; empty listed tracks are just placeholders)."""
+        seq = self.live.seq
+        return {n["track"] for n in seq["notes"]} if seq else set()
+
+    def _real_tracks(self, seq):
+        used = self._used_tracks()
+        return {t: tr for t, tr in seq["tracks"].items() if t in used}
+
+    def _ghost_check(self):
+        """Keep the MPC's current track in the list even without notes (a new sequence has none at all), so you
+        can see it, pick it and double-click its first note in. The ghost goes again when the MPC moves to another
+        track and it still has no notes (tracks pinned by hand stay)."""
+        seq, t = self.live.seq, self.link.mpc_track
+        if not seq:
+            return
+        g = self._ghost
+        if g is not None and g != t:
+            self._ghost = None
+            if g in seq["tracks"] and g not in self._used_tracks() and g not in self._pinned:
+                del seq["tracks"][g]
+                self._refresh(select_idx=[n.ev for n in self.grid.selected() if n.ev is not None])
+        if t is None or not 1 <= t <= S.TRACKS or t in seq["tracks"]:
+            return
+        if self.link.recording:                  # no PEEKs while recording (they'd land in the sequence)
+            return
+        self._show_track(t)
+
+    def _show_track(self, t, done=None, pin=False):
+        """Read track t's record (program, type, name) and list it without notes. done(ok) afterwards."""
+        seq = self.live.seq
+        if not seq:
+            if done:
+                done(False)
+            return
+        if t in seq["tracks"]:
+            if pin and t not in self._used_tracks():
+                self._pinned[t] = seq["tracks"][t]
+                if self._ghost == t:
+                    self._ghost = None
+            if done:
+                done(True)
+            return
+        if self.live._tr is not None:            # another track record is being read: one at a time
+            QTimer.singleShot(150, lambda: self._show_track(t, done, pin))
+            return
+
+        def got(rec):
+            s = self.live.seq
+            ok = rec is not None and s is seq
+            if ok and not pin and t != self.link.mpc_track:
+                ok = False                       # the MPC moved on meanwhile: that one gets its own read
+            if ok and pin:
+                self._pinned[t] = s["tracks"].get(t, rec)
+                if self._ghost == t:
+                    self._ghost = None
+            if ok and t not in s["tracks"]:
+                s["tracks"][t] = rec
+                if not pin:
+                    self._ghost = t
+                self._want_maps()                # its program's pad -> note table (for adding notes)
+                self._refresh(select_idx=[n.ev for n in self.grid.selected() if n.ev is not None])
+                if pin or t == self.link.mpc_track:
+                    self._focus(t)
+            if done:
+                done(ok)
+        self.live.read_track(t, got)
 
     # ---- sequence name, tempo, track names (LiveSeq.write_fields)
     def _header(self):
@@ -2538,13 +2633,51 @@ class SeqTrackPage(QWidget):
     def _track_menu(self, pos):
         it = self.tracks.itemAt(pos)
         seq = self.live.seq
-        if not it or not seq:
+        if not seq:
             return
-        num = it.data(Qt.UserRole)
         menu = QMenu(self)
-        act = menu.addAction(f"Rename track {num:02d}…")
-        act.triggered.connect(lambda: self._rename_track(num))
+        if it:
+            num = it.data(Qt.UserRole)
+            act = menu.addAction(f"Rename track {num:02d}…")
+            act.triggered.connect(lambda: self._rename_track(num))
+            if num in self._pinned and num not in self._used_tracks():
+                act = menu.addAction(f"Hide track {num:02d} (no notes)")
+                act.triggered.connect(lambda: self._hide_track(num))
+            menu.addSeparator()
+        sub = menu.addMenu("Show a track without notes")
+        for b, bank in enumerate("ABCD"):
+            bm = sub.addMenu(f"{bank}1 – {bank}12  (tracks {b * 12 + 1:02d}–{b * 12 + 12:02d})")
+            for i in range(1, 13):
+                t = b * 12 + i
+                a = bm.addAction(f"{bank}{i}  ·  {t:02d}" + ("  (listed)" if t in seq["tracks"] else ""))
+                a.setEnabled(t not in seq["tracks"])
+                a.triggered.connect(lambda _c=False, t=t: self._pin_track(t))
         self._popup(menu, self.tracks.viewport().mapToGlobal(pos))
+
+    def _pin_track(self, t):
+        """Right-click > Show a track without notes: list it, highlight it (and select it on the MPC)."""
+        def done(ok):
+            if not ok:
+                self.message.emit(f"Couldn't read track {t:02d} from the MPC")
+                return
+            self._focus(t)
+            if self.sel_cb.isChecked() and t != self.link.mpc_track:
+                self.select_on_mpc(t)
+            self.message.emit(f"Track {t:02d} listed · double-click in the grid to add its first note")
+        self.message.emit(f"Reading track {t:02d}…")
+        self._show_track(t, done, pin=True)
+
+    def _hide_track(self, t):
+        seq = self.live.seq
+        self._pinned.pop(t, None)
+        if seq and t in seq["tracks"] and t not in self._used_tracks() and t != self.link.mpc_track:
+            del seq["tracks"][t]
+            focus = self.grid.focus_track
+            self._refresh(select_idx=[n.ev for n in self.grid.selected() if n.ev is not None])
+            if focus != t:
+                self._focus(focus)
+        elif t == self.link.mpc_track:
+            self._ghost = t                      # the MPC is on it: stays listed until the MPC moves on
 
     def _popup(self, menu, at):
         """Open a menu (tests replace this to pick an action)."""
@@ -2576,6 +2709,9 @@ class SeqTrackPage(QWidget):
         if self.live.seq:
             keep = [n.ev for n in self.grid.selected() if n.ev is not None]
             self._refresh(select_idx=keep)
+        add, self._pending_add = self._pending_add, None
+        if add:
+            self._add_note(*add)
 
     def _read_again(self):
         self.maps.reset()                                   # programs may have changed on the MPC too
@@ -2751,13 +2887,12 @@ class SeqTrackPage(QWidget):
         self._mpc_seen = t
         self._mark_mpc()
         self._pads_context()
+        self._ghost_check()                      # drops the old empty ghost, lists this one if it has no notes
         if t in self.rows:
             self._focus(t)
-        else:
-            seq = self.live.seq
-            tr = seq["tracks"].get(t) if seq else None
-            name = tr["name"] if tr and tr.get("name") else f"Track{t:02d}"
-            self.message.emit(f"MPC is on track {t:02d} ({name}): no notes on it yet, so it's not in the list")
+        elif self.live.seq and 1 <= t <= S.TRACKS:
+            self.message.emit(f"MPC is on track {t:02d}: no notes on it yet · double-click in the grid to add the "
+                              "first one")
 
     def _fill_tracks(self):
         self.tracks.blockSignals(True)
@@ -2815,7 +2950,7 @@ class SeqTrackPage(QWidget):
         We don't know the mutes from before it, so 'solo off' then unmutes every track."""
         if seq["name"] in self.solo:
             return
-        tracks = seq["tracks"]
+        tracks = self._real_tracks(seq)
         playing = [t for t, tr in tracks.items() if not tr["muted"]]
         if len(tracks) < 3 or len(playing) != 1:
             return
@@ -2832,7 +2967,7 @@ class SeqTrackPage(QWidget):
         if st and not self.live._mw and getattr(self, "_solo_pending", None) is None:
             # The MPC is the boss: a remembered solo only counts while its mutes are still there
             # (soloed tracks playing, every other track muted). Changed on the MPC itself? Then forget it.
-            tracks = seq["tracks"]
+            tracks = self._real_tracks(seq)
             if not st["on"] or any(tr["muted"] == (t in st["on"]) for t, tr in tracks.items()):
                 self.solo.pop(seq["name"], None)
                 self._save_solo()
@@ -2893,7 +3028,7 @@ class SeqTrackPage(QWidget):
             self._solo_pending = set(new)
             self._show_solo(new, waiting=True)
             return True
-        tracks, key = seq["tracks"], seq["name"]
+        tracks, key = self._real_tracks(seq), seq["name"]
         st = self.solo.get(key)
         if not new and not st:
             return True
@@ -3071,9 +3206,22 @@ class SeqTrackPage(QWidget):
             self.message.emit(f"{label} · writing to the MPC…")
         return started
 
+    def _mark_used(self, tracks):
+        """After notes landed on these tracks: make sure the MPC plays them (track record +0x23, one at a time)."""
+        seq = self.live.seq
+        todo = [t for t in sorted(set(tracks)) if seq and seq["tracks"].get(t, {}).get("used", 1) == 0]
+        if not todo:
+            return
+        if self.live._busy_writing() or self.live.reader.busy:
+            QTimer.singleShot(150, lambda: self._mark_used(todo))
+            return
+        t = todo[0]
+        self.live.mark_used(t, done=lambda ok: ok and self._mark_used(todo[1:]))
+
     def _structure_done(self, ok, failed, select):
         g = self.grid
         g.busy = False
+        self._mark_used(o["track"] for o in ok if o["op"] == "add")
         keep = {o["n"]["idx"] for o in ok if select and o["op"] in ("add", "move") and o.get("n")}
         self._refresh(keep)
         t, self._after_focus = getattr(self, "_after_focus", None), None
@@ -3103,18 +3251,54 @@ class SeqTrackPage(QWidget):
         self.seqs.update_current(seq)            # sequences list: this sequence's event count + memory
 
     def _track_for_new(self):
-        """The track new notes go on: the picked track in the list, else the track of the last clicked note."""
+        """The track new notes go on: the highlighted track, else the MPC's current track (also when it has no notes
+        yet: it gets read first), else the track of the last clicked note."""
         seq = self.live.seq
-        for t in (self.grid.focus_track, self._last_track):
-            if t is not None and seq and t in seq["tracks"]:
-                return t
+        if not seq:
+            return None
+        g, mpc = self.grid.focus_track, self.link.mpc_track
+        if g is not None and g in seq["tracks"]:
+            return g
+        if mpc is not None and 1 <= mpc <= S.TRACKS:
+            return mpc
+        if self._last_track is not None and self._last_track in seq["tracks"]:
+            return self._last_track
         return None
+
+    def _prog_waiting(self, track):
+        """Is this track's own pad -> note table still being read? (Then a new note would get the note number of
+        the MPC's current program's pad, which may be another sound.)"""
+        tr = self.live.seq["tracks"].get(track) or {}
+        prog = (tr.get("program") or "").strip()
+        if not prog or prog.upper() == "OFF" or self.maps.note_map(prog) is not None:
+            return False
+        if prog == (self.pads.live.prog_name or "").strip():
+            return False                         # the MPC's current program: link.note_map is its table
+        if self.maps.scanned and prog not in self.maps.index:
+            return False                         # the MPC has no program by that name: current one, as before
+        self.maps.load([prog])
+        return True
 
     def _add_note(self, pad, tick, level=0):
         g = self.grid
+        self._pending_add = None
         track = self._track_for_new()
         if track is None:
             self.message.emit("Pick a track first (click it in the track list): the new note goes on that track")
+            return
+        if track not in self.live.seq["tracks"]:            # no notes yet: read its record (program, type) first
+            self.message.emit(f"Reading track {track:02d} (no notes yet)…")
+
+            def then(ok):
+                if ok:
+                    self._add_note(pad, tick, level)
+                else:
+                    self.message.emit(f"Couldn't read track {track:02d} from the MPC: nothing added")
+            self._show_track(track, then, pin=True)
+            return
+        if self._prog_waiting(track):
+            self._pending_add = (pad, tick, level)
+            self.message.emit(f"Reading track {track:02d}'s program first…")
             return
         length = max(1, min(g.snap if g.snap > 1 else PPQ // 4, self.live.length - tick))
         op = {"op": "add", "tick": tick, "track": track, "note": self._note_for(track, pad), "vel": self._last_vel,
@@ -3247,6 +3431,8 @@ class SeqTrackPage(QWidget):
         if ok and seq and target not in seq["tracks"]:
             seq["tracks"][target] = rec             # it has notes now: show it in the list
         self._refresh(select_idx=ok)
+        if ok:
+            self._mark_used([target])
         if ok:
             self._focus(target)                         # show where they went
         if ok and not failed:
