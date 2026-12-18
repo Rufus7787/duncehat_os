@@ -30,12 +30,13 @@ from PySide6.QtWidgets import (QWidget, QVBoxLayout, QHBoxLayout, QLabel, QPushB
 
 import protocol as P
 import seqread as S
-from grid import GridView, pad_label, HEADER_W, ARROW_W
+from grid import GridView, pad_label, HEADER_W, ARROW_W, RULER_H
 from model import Note, Pattern, Project, PPQ
 from PySide6.QtGui import QPainter, QColor, QPen
 from PySide6.QtCore import QRectF, QPointF, QEvent
 from theme import C, ui_font
 from progedit import PadPanel
+from chroma import Audition                 # plays one pad at any pitch (retune it, hit it, put the tune back)
 from seqlist import SeqPanel
 
 BARS_WAIT_MS = 700            # length box: same idea (shortening may ask a question: wait for the last click)
@@ -1540,6 +1541,9 @@ class LiveGrid(GridView):
     paste_requested = Signal(int)        # tick (the paste marker)
     move_requested = Signal(list, int)   # [Note, ...], target track (right-click menu)
     copy_requested = Signal(list, int)   # same, but copy (adds notes: MPC stopped, MIDI Screen v13)
+    roll_requested = Signal(int)         # double-click on a pad name: open its piano roll
+    roll_closed = Signal()               # ◂ PADS / Esc: back to all pads
+    roll_key = Signal(int, bool)         # piano roll keyboard: semitone, down / up
     cursor_tick = None               # paste marker (tick) or None
     live_clip = []                   # copied notes: [{"dt", "pad", "len", "vel", "track"}]
     busy = False                     # set by the page while a write job runs
@@ -1740,6 +1744,15 @@ class LiveGrid(GridView):
                 self._vel_paint(pos)
                 self.update()
             return
+        if self.roll is not None and pos.x() < HEADER_W:
+            if pos.y() < RULER_H:                          # "◂ PADS" in the corner: back to all pads
+                self.close_roll()
+            elif g.top() < pos.y() < g.bottom() and e.button() == Qt.LeftButton:
+                tune = self.tune_at(pos.y())[1]            # a key of the keyboard: hear the pad at that pitch
+                if tune is not None:
+                    self.drag = {"mode": "key", "tune": tune}
+                    self._key(tune, True)
+            return
         if pos.x() < HEADER_W and g.top() < pos.y() < g.bottom():
             pad, tune = self.tune_at(pos.y())
             if (pos.x() >= HEADER_W - ARROW_W - 6 and tune is None and 0 <= pad < 48
@@ -1801,6 +1814,8 @@ class LiveGrid(GridView):
             self.drag = d
             super().mouseReleaseEvent(e)
             self.drag = None
+        elif d and d.get("mode") == "key":
+            self._key(d["tune"], False)
         elif d and d.get("mode") == "vel":
             notes = self.pat.notes
             edits = [(notes[i], d["before"][i]) for i in d["touched"] if i in notes and notes[i].vel != d["before"][i]]
@@ -1818,6 +1833,13 @@ class LiveGrid(GridView):
 
     def mouseMoveEvent(self, e):
         m = self.drag.get("mode") if self.drag else None
+        if m == "key":                                   # glide over the keyboard with the button held
+            tune = self.tune_at(e.position().y())[1]
+            if tune is not None and tune != self.drag["tune"]:
+                self._key(self.drag["tune"], False)
+                self.drag["tune"] = tune
+                self._key(tune, True)
+            return
         if m == "box":
             d, pos = self.drag, e.position()
             d["p1"] = pos
@@ -1840,7 +1862,8 @@ class LiveGrid(GridView):
             super().mouseMoveEvent(e)                # hover highlight
             pos = e.position()
             arrow = None                             # the ▸ / ▾ button under the mouse
-            if HEADER_W - ARROW_W - 6 <= pos.x() < HEADER_W and self.grid_rect().top() < pos.y() < self.grid_rect().bottom():
+            if (self.roll is None and HEADER_W - ARROW_W - 6 <= pos.x() < HEADER_W
+                    and self.grid_rect().top() < pos.y() < self.grid_rect().bottom()):
                 pad, tune = self.tune_at(pos.y())
                 if tune is None and (pad in self.unfolded or pad in self.tuned_pads()):
                     arrow = pad
@@ -1869,7 +1892,14 @@ class LiveGrid(GridView):
     def mouseDoubleClickEvent(self, e):
         """Double-click: on an empty spot = add a note there, on a note = remove it (the page checks the rest)."""
         pos = e.position()
-        if e.button() != Qt.LeftButton or not self.grid_rect().contains(pos):
+        g = self.grid_rect()
+        if (e.button() == Qt.LeftButton and self.roll is None and pos.x() < HEADER_W - ARROW_W - 6
+                and g.top() < pos.y() < g.bottom()):
+            pad, tune = self.tune_at(pos.y())           # double-click a pad name: its piano roll
+            if tune is None and 0 <= pad < 48:
+                self.roll_requested.emit(pad)
+            return
+        if e.button() != Qt.LeftButton or not g.contains(pos):
             return
         self.drag = None
         n = self.note_at(pos)
@@ -1878,6 +1908,10 @@ class LiveGrid(GridView):
                 self.delete_requested.emit([n])
             return
         pad, tune = self.tune_at(pos.y())
+        if self.roll is not None and (tune is None or not S.TUNE_MIN <= tune <= S.TUNE_MAX):
+            self.refused.emit("A note holds at most ±12 semitones of its own (the MPC's note tune byte): the darker "
+                              "rows are for listening only")
+            return
         if 0 <= pad < 48:
             t = max(0, min(self.pat.length - 1, self.snap_tick(self.tick_of(pos.x()), "floor")))
             self.add_requested.emit(pad, t, S.tune_byte(tune) if tune is not None else 0)
@@ -1897,6 +1931,19 @@ class LiveGrid(GridView):
 
     # ---- a highlighted track = only its notes can be picked (Rufus 2026-12-15: deleting the copies on track 05 also
     # deleted track 01's originals lying exactly under them, because selections ignored the highlight)
+    # ---- piano roll keyboard
+    def _key(self, tune, on):
+        (self.roll_down.add if on else self.roll_down.discard)(tune)
+        self.roll_key.emit(tune, on)
+        self.update()
+
+    def close_roll(self):
+        for t in list(self.roll_down):
+            self._key(t, False)
+        self.leave_roll()
+        self.active_pad = None
+        self.roll_closed.emit()
+
     def pickable(self, n):
         return self.focus_track is None or n.track == self.focus_track
 
@@ -1964,6 +2011,9 @@ class LiveGrid(GridView):
 
     def keyPressEvent(self, e):
         if self._shift_changed(e):
+            return
+        if e.key() == Qt.Key_Escape and not self.drag and self.roll is not None:
+            self.close_roll()
             return
         if e.key() == Qt.Key_Escape and not self.drag:
             self.sel = set()
@@ -2305,6 +2355,11 @@ class SeqTrackPage(QWidget):
         self.grid.bounds_for = lambda evs: self.live.move_bounds(evs)
         self.grid.refused.connect(self.message)
         self.grid.add_requested.connect(self._add_note)
+        self.aud = Audition(link)                    # piano roll keyboard: the pad at any pitch (chroma.py)
+        self.aud.message.connect(self.message)
+        self.grid.roll_requested.connect(self._open_roll)
+        self.grid.roll_closed.connect(self._roll_closed)
+        self.grid.roll_key.connect(self._roll_key)
         self.grid.delete_requested.connect(self._delete_notes)
         self.grid.paste_requested.connect(self._paste)
         self.grid.move_requested.connect(self._move_to_track)
@@ -2347,13 +2402,46 @@ class SeqTrackPage(QWidget):
         self.pads.set_active(True)
         self.link.set_led_interval(500)          # LEDs matter less here: half the LED reads (traffic budget)
         self.seqs.refresh()
+        self.aud.fix_leftover()                  # a pad left retuned by a session that ended badly
         super().showEvent(e)
 
     def hideEvent(self, e):
+        self.aud.restore()                       # never leave a pad retuned behind our back
         self.live.active = False
         self.pads.set_active(False)
         self.link.set_led_interval(250)
         super().hideEvent(e)
+
+    # ---- piano roll (FL Studio style): one pad of the highlighted track, a keyboard on the left
+    def _open_roll(self, pad):
+        if not self.live.seq:
+            return
+        g = self.grid
+        track = g.focus_track if g.focus_track is not None else self._track_for_new()
+        if track is None:
+            self.message.emit("Click a track first: the piano roll shows one pad of one track")
+            return
+        if g.focus_track != track:
+            self._focus(track)
+        g.enter_roll(pad)
+        g.set_active_pad(pad)
+        self.aud.select(pad)
+        self.message.emit(f"Piano roll · pad {pad_label(pad)} · track {track:02d} · keys on the left = hear it · "
+                          f"double-click = add a note · drag a note up/down = retune · Esc or \u25c2 PADS = back")
+
+    def _roll_closed(self):
+        self.aud.restore()
+        self.message.emit("All pads again")
+
+    def _roll_key(self, tune, on):
+        if on:
+            self.aud.press(tune, self._last_vel or 100)
+        else:
+            self.aud.release(tune, bool(self.grid.roll_down))
+
+    def shutdown(self):
+        """The app closes: put a retuned pad back before the link stops."""
+        self.aud.restore_now()
 
     def _set_live(self, on):
         if on == self.link.allow_writes:

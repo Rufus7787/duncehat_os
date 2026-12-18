@@ -36,9 +36,13 @@ SNAPS = [("1/4", 96), ("1/8", 48), ("1/8T", 32), ("1/16", 24), ("1/16T", 16), ("
 HEADER_W = 168
 RULER_H = 30
 ROW_MIN, ROW_MAX = 14, 44   # pad row height range (vertical zoom)
+ROLL_ROW_MIN, ROLL_ROW = 6, 12   # piano roll: its own row height (73 rows have to fit), smallest and starting value
+KEY_W = 96                  # piano roll: width of the keyboard's white keys (the rest of the column = octave labels)
 ARROW_W = 24                # the ▸ / ▾ button at the right end of a pad name (unfold the 12 LEVELS tune rows)
 VEL_H = 84
 BANK_COLS = ["#e8c94a", "#45c8f5", "#9dff3a", "#ff7a5c"]
+ROLL_RANGE = 36             # piano roll: semitone rows +36 .. -36 (the pad tune field's limit; a note holds ±12)
+BLACK = {1, 3, 6, 8, 10}    # semitone (mod 12) of a black key; the pad's own pitch (0) is drawn as a C
 
 
 def pad_label(i):
@@ -153,6 +157,10 @@ class GridView(QWidget):
         self.show_names = True
         self.focus_track = None        # MPC track to highlight (None = all tracks look the same)
         self.unfolded = set()          # pads shown with one row per semitone of tune (12 LEVELS Tune)
+        self.roll = None               # piano roll: this pad's notes on one row per semitone, nothing else shown
+        self.roll_down = set()         # piano roll: keys held on the keyboard (drawn pressed)
+        self._roll_saved = None        # (unfolded, scroll_y, row_h) from before the roll, put back when it closes
+        self.roll_row_h = ROLL_ROW     # the roll's own zoom, kept between rolls
         self.hover_arrow = None        # pad whose ▸ / ▾ button the mouse is on
         self._lay = None               # cached row layout (see _layout)
         self.hide_muted = False        # SEQ + TRACK "hide muted": notes of muted MPC tracks not drawn
@@ -189,7 +197,10 @@ class GridView(QWidget):
     # Nothing unfolded = exactly the old even rows.
     @property
     def sub_h(self):
-        """Height of one tune row: about 2/3 of a pad row, so it grows and shrinks with the vertical zoom."""
+        """Height of one tune row: about 2/3 of a pad row, so it grows and shrinks with the vertical zoom.
+        In the piano roll the semitone rows ARE the rows: full height."""
+        if self.roll is not None:
+            return self.row_h
         return max(11, int(round(self.row_h * 0.68)))
 
     def tune_rows(self, pad):
@@ -202,6 +213,16 @@ class GridView(QWidget):
     def _layout(self):
         """{"top": [content y of each pad's own row, 49 entries (the last = total height)], "rows": {pad: [tunes]}}.
         Cached; thrown away on every paint (except during a drag, so rows don't jump under the mouse)."""
+        if self.roll is not None:
+            # Piano roll: the same layout shape with only the roll pad, so all the tune-row code (y_of_tune, tune_at,
+            # note_rect, dragging) works unchanged. Its own row sits just above the top (out of sight), its 73
+            # semitone rows start at content y 0.
+            key = ("roll", self.roll, self.row_h)
+            if self._lay is None or self._lay["key"] != key:
+                h, rows = self.row_h, list(range(ROLL_RANGE, -ROLL_RANGE - 1, -1))
+                top = [-h] * (self.roll + 1) + [len(rows) * h] * (48 - self.roll)     # 49 entries
+                self._lay = {"key": key, "top": top, "rows": {self.roll: rows}}
+            return self._lay
         key = (id(self.pat), len(self.pat.notes), tuple(sorted(self.unfolded)), self.row_h)
         if self._lay is None or self._lay["key"] != key:
             top, y, rows = [], 0, {}
@@ -229,6 +250,8 @@ class GridView(QWidget):
         return RULER_H + self._layout()["top"][max(0, min(48, pad))] - self.scroll_y
 
     def pad_of(self, y):
+        if self.roll is not None:                       # piano roll: there is only one pad
+            return self.roll
         if not self.unfolded:
             return int((y - RULER_H + self.scroll_y) // self.row_h)
         c = y - RULER_H + self.scroll_y
@@ -282,9 +305,10 @@ class GridView(QWidget):
         y = self.grid_rect().center().y() if y is None else y
         pad = max(0, min(47, self.pad_of(y)))
         frac = (y - self.y_of(pad)) / max(1, self.block_h(pad) if self.unfolded else self.row_h)
-        new = max(ROW_MIN, min(ROW_MAX, int(round(self.row_h * f))))
+        lo = ROLL_ROW_MIN if self.roll is not None else ROW_MIN
+        new = max(lo, min(ROW_MAX, int(round(self.row_h * f))))
         if new == self.row_h:
-            new = max(ROW_MIN, min(ROW_MAX, self.row_h + (1 if f > 1 else -1)))
+            new = max(lo, min(ROW_MAX, self.row_h + (1 if f > 1 else -1)))
         self.row_h = new
         self._lay = None
         h = self.block_h(pad) if self.unfolded else self.row_h
@@ -296,6 +320,35 @@ class GridView(QWidget):
     def arrow_rect(self, pad):
         """The ▸ / ▾ button of a pad (in its own row, at the right end of the name column)."""
         return QRectF(HEADER_W - ARROW_W - 4, self.y_of(pad) + 3, ARROW_W, self.row_h - 6)
+
+    # ---- piano roll (FL Studio style): one pad, its notes on semitone rows, a keyboard on the left
+    def enter_roll(self, pad):
+        if self.roll is None:
+            self._roll_saved = (set(self.unfolded), self.scroll_y, self.row_h)
+            self.row_h = self.roll_row_h
+        self.roll = pad
+        self.unfolded = {pad}
+        self.roll_down = set()
+        self._lay = None
+        self.sel = set()
+        self.scroll_y = ROLL_RANGE * self.row_h - (self.grid_rect().height() - self.row_h) / 2   # the 0 row in the middle
+        self._clamp()
+        self._sync_bars()
+        self.update()
+
+    def leave_roll(self):
+        if self.roll is None:
+            return
+        unf, sy, rh = self._roll_saved or (set(), 0, self.row_h)
+        self.roll_row_h, self.row_h = self.row_h, rh          # remember the roll's zoom, back to the pads' zoom
+        self.roll, self._roll_saved = None, None
+        self.unfolded, self.roll_down = unf, set()
+        self._lay = None
+        self.sel = set()
+        self.scroll_y = sy
+        self._clamp()
+        self._sync_bars()
+        self.update()
 
     def toggle_unfold(self, pad):
         """Show / hide a pad's tune rows; the pad's own row stays where it is on screen."""
@@ -309,6 +362,8 @@ class GridView(QWidget):
 
     def visible_notes(self):
         notes = self.pat.sorted()
+        if self.roll is not None:                       # piano roll: this pad, the highlighted track
+            notes = [n for n in notes if n.pad == self.roll and (self.focus_track is None or n.track == self.focus_track)]
         return [n for n in notes if not self.pat.is_muted(n)] if self.hide_muted else notes
 
     def lane_scope(self, n):
@@ -367,6 +422,8 @@ class GridView(QWidget):
         self.scroll_x = max(0.0, min(self.scroll_x, max(0.0, self.pat.length - self.grid_rect().width() / self.ppt + 40 / self.ppt)))
 
     def ensure_bank_visible(self, bank):
+        if self.roll is not None:
+            return
         self.scroll_y = self.y_of(bank * 12) - RULER_H + self.scroll_y
         self._clamp()
         self._sync_bars()
@@ -410,7 +467,13 @@ class GridView(QWidget):
             p.fillRect(QRectF(HEADER_W, y, g.width(), self.row_h), base)
             for k, t in enumerate(self._layout()["rows"].get(pad, ()) if self.unfolded else ()):
                 yy = self.y_of(pad) + self.row_h + self.sub_h * k      # tune rows: darker, the 0 row a bit lighter
+                if yy + self.sub_h < RULER_H or yy > g.bottom():
+                    continue
                 sub = QColor("#1d1d22") if t == 0 else QColor("#0f0f12") if k % 2 else QColor("#121215")
+                if self.roll is not None:                 # piano roll: black-key rows darker, like FL Studio
+                    sub = QColor("#22222a") if t == 0 else QColor("#121216") if t % 12 in BLACK else QColor("#1a1a20")
+                    if not TUNE_MIN <= t <= TUNE_MAX:     # a note can't hold this much tune: hear it, can't write it
+                        sub = sub.darker(170)
                 p.fillRect(QRectF(HEADER_W, yy, g.width(), self.sub_h), sub)
                 if t % 12 == 0:
                     p.fillRect(QRectF(HEADER_W, yy, g.width(), 1), QColor(BANK_COLS[band]).darker(260))
@@ -496,6 +559,9 @@ class GridView(QWidget):
         p.setClipRect(QRectF(0, RULER_H, HEADER_W, g.height()))
         now = time.perf_counter()
         for pad in range(first, last + 1):
+            if self.roll is not None:
+                self._paint_keys(p, g)
+                break
             y = self.y_of(pad)
             band = pad // 12
             r = QRectF(0, y, HEADER_W - 1, self.row_h)
@@ -540,8 +606,14 @@ class GridView(QWidget):
         p.fillRect(QRectF(0, 0, self.width(), RULER_H), QColor("#111114"))
         p.setPen(QColor(C["text_dim"]))
         p.setFont(ui_font(10, True))
-        p.drawText(QRectF(8, 0, HEADER_W - 12, RULER_H), Qt.AlignVCenter | Qt.AlignLeft,
-                   f"{self.pat.name}  ·  {self.pat.bars} bars")
+        if self.roll is not None:                 # piano roll: the way back + which pad / track
+            p.setPen(QColor(C["accent"]))
+            p.drawText(QRectF(8, 0, HEADER_W - 12, RULER_H), Qt.AlignVCenter | Qt.AlignLeft,
+                       f"\u25c2 PADS   {pad_label(self.roll)}" + (f" · T{self.focus_track:02d}"
+                                                                 if self.focus_track is not None else ""))
+        else:
+            p.drawText(QRectF(8, 0, HEADER_W - 12, RULER_H), Qt.AlignVCenter | Qt.AlignLeft,
+                       f"{self.pat.name}  ·  {self.pat.bars} bars")
         p.save()
         p.setClipRect(QRectF(HEADER_W, 0, self.width() - HEADER_W, RULER_H))
         if self.loop:
@@ -619,6 +691,33 @@ class GridView(QWidget):
             p.setBrush(qc("danger") if self.playing else qc("accent"))
             p.setPen(Qt.NoPen)
             p.drawPolygon([QPointF(x - 6, 0), QPointF(x + 6, 0), QPointF(x, 9)])
+
+    def _paint_keys(self, p, g):
+        """Piano roll: a vertical keyboard in the name column, one key per semitone row. 0 = the pad's own pitch."""
+        rows = self._layout()["rows"][self.roll]
+        h = self.row_h
+        x0 = HEADER_W - 1 - KEY_W                         # keys on the right, against the grid; labels on their left
+        name = self.link.pad_names[self.roll] if self.show_names else ""
+        for k, t in enumerate(rows):
+            y = self.y_of_tune(self.roll, t)
+            if y + h < RULER_H or y > g.bottom():
+                continue
+            far = not TUNE_MIN <= t <= TUNE_MAX
+            down = t in self.roll_down
+            white = QColor(C["accent"]) if down else QColor("#b9b6ad") if far else QColor("#e9e6dd")
+            p.fillRect(QRectF(x0, y, KEY_W, h), white)
+            if t % 12 in BLACK:                           # black key: dark bar over the left 62%
+                dark = QColor(C["accent"]).darker(130) if down else QColor("#26262b") if far else QColor("#1b1b1e")
+                p.fillRect(QRectF(x0, y + 0.5, KEY_W * 0.62, h - 1), dark)
+            if t % 12 in (0, 5):                          # line between E-F and B-C, like a real keyboard
+                p.fillRect(QRectF(x0, y + h - 1, KEY_W, 1), QColor("#8d8a82"))
+            if t % 12 == 0:                               # octave labels left of the keys, the pad's name at 0
+                p.setPen(QColor(C["text"]) if t == 0 else QColor(C["text_dim"]))
+                p.setFont(ui_font(max(8, min(11, h - 1)), t == 0))
+                label = (name[:9] if name else "pad") + "  0" if t == 0 else f"{t:+d}".replace("-", "\u2212")
+                p.drawText(QRectF(4, y - 4, x0 - 8, h + 8), Qt.AlignVCenter | Qt.AlignRight, label)
+        r0 = self.y_of_tune(self.roll, 0)                 # the pad's own pitch: red mark on the key's left edge
+        p.fillRect(QRectF(x0, r0, 3, h), QColor(C["danger"]))
 
     # ---- mouse
     def mousePressEvent(self, e):

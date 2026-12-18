@@ -9,10 +9,13 @@ duncehat.py - duncehatOS: the MPC500 on your desktop.
     python duncehat.py --daw      also show DAW mode (the old ADVANCED grid; parked, see below)
     python duncehat.py --seq-debug   print what the SEQ + TRACK watch sees (pointer, header changes, mutes)
 
-Modes (Ctrl+1 / Ctrl+2, or the switch at the top):
+Modes (Ctrl+1 / Ctrl+2 / Ctrl+3, or the switch at the top):
   MPC MODE     the front panel, every control clickable; it drives the real MPC (press H for keyboard stickers)
   SEQ + TRACK  the MPC's own sequence, LIVE: tracks, mutes, notes, playhead (seqtrack.py). The MPC is the boss.
-  DAW          (--daw only, Ctrl+3) app-only patterns: grid editor, MIDI import/export, project files.
+               The LCD mirror and the most-used MPC keys sit in a strip at the top (like FL Studio 11's toolbar),
+               so the sequence gets the whole width.
+  HISTORY      every MPC action and every edit, full size (click an edit to jump back to it)
+  DAW          (--daw only, Ctrl+4) app-only patterns: grid editor, MIDI import/export, project files.
                Parked on 2026-12-12 so it doesn't get in the way; comes back later as "DAW mode"
                (build in the app, bounce to the MPC over USB).
 """
@@ -145,44 +148,69 @@ class SampleView(QWidget):
                        f"start {self.trim['start']}   end {self.trim['end']}   len {self.trim['length']}")
 
 
-class MiniRemote(QWidget):
-    """The keys you need most, next to the grid: menus, cursor, wheel (scroll on the LCD), DO IT / CANCEL, transport."""
+class TopRemote(QWidget):
+    """The MPC keys you need most, in one strip across the top of the window (like FL Studio 11's toolbar):
+    LCD mirror | menus | cursor | DATA wheel, CANCEL, DO IT | transport. Thin lines separate the groups."""
 
-    def __init__(self, link):
+    GROUPS = [
+        ("MPC menus", [("MODE", "MODE"), ("MAIN", "SEQUENCE"), ("TRACK", "TRACK"), ("PARAMS", "PARAMS")]),
+        ("Cursor", [("◀", "CURSOR_LEFT"), ("▲", "CURSOR_UP"), ("▼", "CURSOR_DOWN"), ("▶", "CURSOR_RIGHT")]),
+        ("DATA wheel (or scroll on the LCD)", [("−", -1), ("+", +1)]),
+        ("", [("CANCEL", "FULL_LEVEL"), ("DO IT", "LEVELS_12")]),
+        ("Transport", [("■ STOP", "STOP"), ("▶ PLAY", "PLAY"), ("● REC+PLAY", "REC_PLAY"), ("|◀ START", "PLAY_START")]),
+    ]
+
+    def __init__(self, link, lcd):
         super().__init__()
         self.link = link
-        g = QGridLayout(self)
-        g.setContentsMargins(0, 0, 0, 0)
-        g.setSpacing(4)
-        keys = [
-            [("MODE", "MODE"), ("MAIN", "SEQUENCE"), ("TRACK", "TRACK"), ("PARAMS", "PARAMS")],
-            [("◀", "CURSOR_LEFT"), ("▲", "CURSOR_UP"), ("▼", "CURSOR_DOWN"), ("▶", "CURSOR_RIGHT")],
-            [("−", -1), ("+", +1), ("CANCEL", "FULL_LEVEL"), ("DO IT", "LEVELS_12")],
-            [("■ STOP", "STOP"), ("▶ PLAY", "PLAY"), ("● REC+PLAY", "REC_PLAY"), ("|◀ START", "PLAY_START")],
-        ]
-        for r, row in enumerate(keys):
-            for c, (label, key) in enumerate(row):
-                b = QPushButton(label + (" ▾" if key == "MODE" else ""))
-                b.setFocusPolicy(Qt.NoFocus)
-                b.setMinimumHeight(26)
-                if key == "MODE":           # MODE is "hold + pad": pick the mode from a list instead
-                    menu = QMenu(b)
-                    for k, name in enumerate(("SLIDER", "LOAD", "SAVE", "RECORD", "TRIM", "PROGRAM", "MIDI/SYNC",
-                                              "OTHER", "EFFECT", "SEQ EDIT", "STEP EDIT", "SONG")):
-                        menu.addAction(f"{k + 1:>2}  {name}",
-                                       lambda k=k, n=name: (self.link.select_mode(k), self.link.sent.emit(f"MODE + PAD {k + 1} ({n})")))
-                    b.setMenu(menu)
-                    g.addWidget(b, r, c)
-                    continue
-                if isinstance(key, int):
-                    b.clicked.connect(lambda _=False, d=key: (self.link.wheel(d), self.link.sent.emit(f"DATA {d:+d}")))
-                    b.setAutoRepeat(True)
-                    b.setToolTip("DATA wheel (or scroll on the LCD)")
-                else:
-                    b.clicked.connect(lambda _=False, k=key: self.link.tap(k))
-                if key in ("REC_PLAY",):
-                    b.setStyleSheet(f"color: {C['danger']};")
-                g.addWidget(b, r, c)
+        self.setObjectName("remote")
+        self.setAttribute(Qt.WA_StyledBackground, True)      # without this a plain QWidget ignores its background
+        self.setStyleSheet(f"#remote {{ background: {C['chrome']}; border-bottom: 1px solid {C['line']}; }}"
+                           f" QPushButton {{ padding: 4px 9px; }}")
+        lay = QHBoxLayout(self)
+        lay.setContentsMargins(12, 4, 12, 4)
+        lay.setSpacing(4)
+        lay.addWidget(lcd)
+        for tip, keys in self.GROUPS:
+            if tip:                      # a group with a name starts with a separator line
+                lay.addSpacing(8)
+                lay.addWidget(self._sep())
+                lay.addSpacing(8)
+            else:
+                lay.addSpacing(6)
+            for label, key in keys:
+                lay.addWidget(self._button(label, key, tip))
+        lay.addStretch(1)
+
+    def _sep(self):
+        f = QFrame()
+        f.setFixedSize(1, 34)
+        f.setStyleSheet(f"background: {C['line']};")
+        return f
+
+    def _button(self, label, key, tip):
+        b = QPushButton(label)                           # MODE gets Qt's own menu arrow
+        b.setFocusPolicy(Qt.NoFocus)                     # keys stay with the grid
+        b.setFixedHeight(32)
+        if len(label) == 1:
+            b.setFixedWidth(34)                          # arrows and -/+ : small square keys
+        if tip:
+            b.setToolTip(tip)
+        if key == "MODE":                                # MODE is "hold + pad": pick the mode from a list instead
+            menu = QMenu(b)
+            for k, name in enumerate(("SLIDER", "LOAD", "SAVE", "RECORD", "TRIM", "PROGRAM", "MIDI/SYNC",
+                                      "OTHER", "EFFECT", "SEQ EDIT", "STEP EDIT", "SONG")):
+                menu.addAction(f"{k + 1:>2}  {name}",
+                               lambda k=k, n=name: (self.link.select_mode(k), self.link.sent.emit(f"MODE + PAD {k + 1} ({n})")))
+            b.setMenu(menu)
+        elif isinstance(key, int):                       # DATA -1 / +1, repeats while held
+            b.clicked.connect(lambda _=False, d=key: (self.link.wheel(d), self.link.sent.emit(f"DATA {d:+d}")))
+            b.setAutoRepeat(True)
+        else:
+            b.clicked.connect(lambda _=False, k=key: self.link.tap(k))
+        if key == "REC_PLAY":
+            b.setStyleSheet(f"color: {C['danger']};")
+        return b
 
 
 class MainWindow(QMainWindow):
@@ -205,7 +233,7 @@ class MainWindow(QMainWindow):
         brand.setStyleSheet("font-size: 17px; font-weight: 900; font-style: italic; letter-spacing: 1px;")
         tl.addWidget(brand)
         tl.addSpacing(18)
-        self.switch = ModeSwitch(self.set_mode, ("MPC MODE", "SEQ + TRACK") + (("DAW",) if daw else ()))
+        self.switch = ModeSwitch(self.set_mode, ("MPC MODE", "SEQ + TRACK", "HISTORY") + (("DAW",) if daw else ()))
         tl.addWidget(self.switch)
         tl.addSpacing(18)
         self.led = Led()
@@ -242,34 +270,27 @@ class MainWindow(QMainWindow):
         ml.setContentsMargins(10, 8, 10, 4)
         ml.addWidget(self.panel, 1)
 
-        # --- SEQ + TRACK page: the live sequence + LCD mirror, mini remote and history on the side
-        self.seqpage = SeqTrackPage(self.link)
-        side = QWidget()
-        side.setMinimumWidth(300)
-        side.setMaximumWidth(460)
-        sl = QVBoxLayout(side)
-        sl.setContentsMargins(10, 8, 10, 8)
-        h1 = QLabel("MPC  ·  LIVE")
-        h1.setObjectName("h")
-        sl.addWidget(h1)
+        # --- the strip under the top bar: LCD mirror + the most-used MPC keys (SEQ + TRACK and HISTORY)
         self.mirror = LcdWidget()
-        self.mirror.setFixedHeight(84)
+        self.mirror.setFixedSize(242, 55)                # the LCD keeps a 4.4 : 1 shape
         self.mirror.wheel_turned.connect(lambda d: (self.link.wheel(d), self.link.sent.emit(f"DATA {d:+d}")))
         self.mirror.setToolTip("Live copy of the MPC's LCD. Scroll on it = DATA wheel.")
-        sl.addWidget(self.mirror)
-        sl.addWidget(MiniRemote(self.link))
-        sl.addSpacing(6)
+        self.remote = TopRemote(self.link, self.mirror)
+
+        # --- SEQ + TRACK page: the live sequence gets the whole width now
+        self.seqpage = SeqTrackPage(self.link)
+
+        # --- HISTORY page: its own tab, full size
         self.history = HistoryPanel(self.project.history)
-        sl.addWidget(self.history, 1)
-        split = QSplitter(Qt.Horizontal)
-        split.addWidget(self.seqpage)
-        split.addWidget(side)
-        split.setStretchFactor(0, 1)
-        split.setSizes([1200, 360])
+        hist_page = QWidget()
+        hl = QVBoxLayout(hist_page)
+        hl.setContentsMargins(16, 10, 16, 10)
+        hl.addWidget(self.history)
 
         self.stack = QStackedWidget()
         self.stack.addWidget(mpc_page)
-        self.stack.addWidget(split)
+        self.stack.addWidget(self.seqpage)
+        self.stack.addWidget(hist_page)
 
         # --- DAW page (parked: only with --daw)
         self.gridpage = None
@@ -319,6 +340,7 @@ class MainWindow(QMainWindow):
         rl.setContentsMargins(0, 0, 0, 0)
         rl.setSpacing(0)
         rl.addWidget(top)
+        rl.addWidget(self.remote)
         rl.addWidget(self.stack, 1)
         rl.addWidget(bottom)
         self.setCentralWidget(root)
@@ -340,9 +362,10 @@ class MainWindow(QMainWindow):
                 sig.connect(self.say)
         self.seqpage.logged.connect(lambda text: self.project.history.log(text, "mpc"))
 
-        keys = [("Ctrl+1", lambda: self.set_mode(0)), ("Ctrl+2", lambda: self.set_mode(1)), ("F11", self._fullscreen)]
+        keys = [("Ctrl+1", lambda: self.set_mode(0)), ("Ctrl+2", lambda: self.set_mode(1)),
+                ("Ctrl+3", lambda: self.set_mode(2)), ("F11", self._fullscreen)]
         if daw:
-            keys += [("Ctrl+3", lambda: self.set_mode(2)), ("Ctrl+Z", self._undo), ("Ctrl+Y", self._redo),
+            keys += [("Ctrl+4", lambda: self.set_mode(3)), ("Ctrl+Z", self._undo), ("Ctrl+Y", self._redo),
                      ("Ctrl+Shift+Z", self._redo)]
             QShortcut(QKeySequence("Space"), self.gridpage, activated=self.gridpage.toggle_play,
                       context=Qt.WidgetWithChildrenShortcut)
@@ -433,10 +456,12 @@ class MainWindow(QMainWindow):
             return
         self.stack.setCurrentIndex(i)
         self.switch.set(i)
-        (self.panel, self.seqpage.grid, self.gridpage.grid if self.gridpage else None)[i].setFocus()
+        self.remote.setVisible(i in (1, 2))        # MPC MODE has the whole panel already
+        (self.panel, self.seqpage.grid, self.history.list, self.gridpage.grid if self.gridpage else None)[i].setFocus()
         self.say(("MPC MODE · click anything · press H for keyboard stickers",
                   "SEQ + TRACK · the MPC's sequence, live · click a track to highlight it, a note to see what it is"
                   + ("" if self.link.allow_writes else " · read-only"),
+                  "HISTORY · everything you did on the MPC and in the app · click an edit (✎) to jump back to it",
                   "DAW (parked) · grid: click to add, drag to move, right-click to delete, Ctrl+wheel to zoom")[i])
 
     def _bank_follow(self):
@@ -558,13 +583,16 @@ class MainWindow(QMainWindow):
             "  Ctrl+drag = select box, Alt+drag = copy, Ctrl+wheel = zoom, Q = quantize, Ctrl+D = duplicate.\n"
             "• ▶ plays the pattern through the MPC's sounds. ● records what you hit on the MPC's pads.\n"
             "• Export a MIDI file from the pattern menu (⋯) and LOAD it on the MPC.\n"
-            "• History: every edit, click one to jump back. Ctrl+Z / Ctrl+Y.\n\n"
-            "Ctrl+1 / Ctrl+2 switch modes (Ctrl+3 = DAW with --daw) · F11 full screen"))
+            "• History (DAW side panel): every edit, click one to jump back. Ctrl+Z / Ctrl+Y.\n\n"
+            "HISTORY\n"
+            "• Every MPC action and every edit, in its own tab. Untick 'MPC actions' to see only your edits.\n\n"
+            "Ctrl+1 / Ctrl+2 / Ctrl+3 switch modes (Ctrl+4 = DAW with --daw) · F11 full screen"))
 
     def closeEvent(self, e):
         if self.gridpage:
             self.gridpage.set_playing(False)
         self._autosave()
+        self.seqpage.shutdown()                    # piano roll: put a retuned pad back before the link stops
         self.link.all_notes_off()
         self.link.stop()
         super().closeEvent(e)
