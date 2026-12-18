@@ -1530,5 +1530,79 @@ page.sel_cb.setChecked(True)
 print(f"ok  empty track 11 plays Third_Kit (not read yet): the add waited for its table, note {third[pad]} "
       f"(Third_Kit's pad {pad + 1})")
 
+# ---- 71. program for a track (right-click a track > Program for track NN): name +0x11, number +0x22 and +0x2B
+from PySide6.QtWidgets import QMenu                   # noqa: E402
+page.maps.scan()
+wait(lambda: page.maps.scanned and not page.maps.busy, 10, "program names")
+progs = dict((n, i) for i, n in page.maps.programs())
+assert "Other_Kit" in progs and "Third_Kit" in progs, progs
+rec7 = S.TRACK_OFF + S.TRACK_SIZE * 7
+
+
+menus = []                                            # keep the menus alive (else Qt deletes their actions)
+
+
+def prog_menu(t):
+    m = QMenu()
+    menus.append(m)
+    page._program_menu(m, t)
+    return {a.text().split()[0]: a for a in m.actions()}
+
+
+acts = prog_menu(7)
+assert "OFF" in acts and acts["OFF"].isChecked() if blk()[rec7 + 0x11:rec7 + 0x14] == b"OFF" else True
+before = blk()
+page._set_live(False)
+acts["Other_Kit"].trigger()
+settle(0.3)
+assert blk() == before                                # LIVE EDIT off: nothing written
+page._set_live(True)
+acts = prog_menu(7)
+acts["Other_Kit"].trigger()
+wait(lambda: blk()[rec7 + 0x22] == progs["Other_Kit"] and live._bw is None, 10, "program written")
+after = blk()
+diff = [i - rec7 for i in range(len(after)) if after[i] != before[i]]
+assert all(0x11 <= d <= 0x2B for d in diff), [hex(d) for d in diff]
+assert after[rec7 + 0x11:rec7 + 0x21] == b"Other_Kit".ljust(16, b"\0") and after[rec7 + 0x2B] == progs["Other_Kit"]
+wait(lambda: page.maps.note_map("Other_Kit") is not None and not page.maps.busy, 10, "maps")
+settle(0.3)
+assert rows(7) == want(7, other_map), "track 07's notes not on Other_Kit's rows"
+assert page.rows[7].prog.text() == "Other_Kit" and prog_menu(7)["Other_Kit"].isChecked()
+in_sync("program changed")
+page._mute_clicked(7, True)                           # our own mute write (+0x29 lies inside the program span)
+wait(lambda: blk()[rec7 + 0x29] & S.MUTE_BIT and live._mw is None and live._bw is None, 10, "muted 07")
+prog_menu(7)["Third_Kit"].trigger()
+wait(lambda: blk()[rec7 + 0x22] == progs["Third_Kit"] and live._bw is None, 10, "program after a mute")
+page._mute_clicked(7, False)
+wait(lambda: not blk()[rec7 + 0x29] & S.MUTE_BIT and live._mw is None, 10, "unmuted 07")
+# 71b. a track never recorded on (+0x23 = 0): giving it a program marks it as used too (else the MPC ignores it)
+page._pin_track(12)
+wait(lambda: 12 in page.rows and not page.sel.busy, 10, "pinned 12")
+rec12 = S.TRACK_OFF + S.TRACK_SIZE * 12
+assert blk()[rec12 + S.USED_OFF] == 0
+prog_menu(12)["Other_Kit"].trigger()
+wait(lambda: blk()[rec12 + 0x22] == progs["Other_Kit"] and live._bw is None, 10, "program on 12")
+assert blk()[rec12 + S.USED_OFF] == 1 and live.seq["tracks"][12]["used"] == 1
+print("ok  program on never-recorded track 12: +0x23 set to 1 in the same write (like the MPC's Program assign)")
+
+# 72. program of the MPC's CURRENT track: the app re-picks the track (one step away + back) so the MPC loads it
+page.sel_cb.setChecked(True)
+mpc.page, mpc.trk_field = "MAIN", 0
+mpc.track = 7
+wait(lambda: L.mpc_track == 7 and grid.focus_track == 7 and not page.sel.busy, 10, "MPC on 07")
+seen = []
+real_select = page.sel.select
+page.sel.select = lambda v: (seen.append(v), real_select(v))[1]
+prog_menu(7)["Other_Kit"].trigger()
+wait(lambda: seen == [8, 7] and not page.sel.busy and mpc.track == 7 and L.mpc_track == 7, 20, "re-picked 07")
+page.sel.select = real_select
+assert blk()[rec7 + 0x22] == progs["Other_Kit"]
+print("ok  program change on the MPC's current track: app re-picked it (08 and back to 07) so the MPC loads it")
+prog_menu(7)["OFF"].trigger()
+wait(lambda: blk()[rec7 + 0x22] == 0 and blk()[rec7 + 0x2B] == 0 and live._bw is None, 10, "OFF")
+assert blk()[rec7 + 0x11:rec7 + 0x21] == b"OFF".ljust(16, b"\0")
+print(f"ok  program for track 07: Other_Kit (#{progs['Other_Kit']}) -> name, +0x22, +0x2B written (nothing else), "
+      "notes on its rows, list + menu follow; after our own mute too (Third_Kit); OFF -> 'OFF' / 0; LIVE EDIT off = nothing written")
+
 L.stop()
 print("ALL OK")

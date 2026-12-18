@@ -418,6 +418,43 @@ class LiveSeq(QObject):
         return self.write_fields([(off, tr["raw_name"], new)],
                                  f"Track {t:02d} '{tr['name']}' renamed to '{name}' on the MPC", after=apply)
 
+    @staticmethod
+    def _raw_sync(tr):
+        """Bring the record copy up to date with what our own writes changed (mute bit +0x29, used +0x23, name), so
+        a guarded write over a longer span compares against the bytes the MPC really has now."""
+        raw = bytearray(tr["raw"])
+        raw[0x29] = (raw[0x29] | S.MUTE_BIT) if tr["muted"] else (raw[0x29] & ~S.MUTE_BIT & 0xFF)
+        raw[S.USED_OFF] = tr.get("used", raw[S.USED_OFF])
+        if "raw_name" in tr:
+            raw[0:S.TNAME_LEN] = tr["raw_name"]
+        tr["raw"] = bytes(raw)
+
+    def set_track_program(self, t, name, idx, done=None):
+        """Give track t another program: name (+0x11), number (+0x22 and its copy +0x2B), one guarded write.
+        Also fine while the MPC plays (only the track record changes, like a mute)."""
+        tr = self.seq["tracks"].get(t) if self.seq else None
+        if not tr or "raw" not in tr:
+            self.message.emit(f"Track {t:02d}: its record wasn't read yet, press ↻ first")
+            return False
+        self._raw_sync(tr)
+        lo, hi = S.PROG_SPAN
+        old = tr["raw"][lo:hi]
+        new = S.program_bytes(tr["raw"], name, idx)
+        if new == old:
+            if done:
+                done(True)
+            return True
+        off = S.TRACK_OFF + S.TRACK_SIZE * t
+
+        def apply():
+            raw = bytearray(tr["raw"])
+            raw[lo:hi] = new
+            tr["raw"] = bytes(raw)
+            tr["program"], tr["b22"], tr["used"] = name, idx, raw[S.USED_OFF]
+        return self.write_fields([(off + lo, old, new)],
+                                 f"Track {t:02d} program {tr.get('program') or '?'} → {name} on the MPC",
+                                 done=done, after=apply)
+
     def mark_used(self, t, done=None):
         """Set track t's 'recorded on' byte (+0x23) to 1 if it's 0, else the MPC doesn't play its notes (a new
         sequence's tracks all start at 0). Guarded like the other writes. done(ok)."""
@@ -1380,6 +1417,18 @@ class ProgMaps(QObject):
     def note_map(self, prog):
         return self.maps.get(self._key(prog))
 
+    def programs(self):
+        """[(number, name)] of the MPC's programs, in slot order (after scan())."""
+        return sorted((i, n) for n, i in self.index.items())
+
+    def scan(self):
+        """Read the program names (once); ready fires when done."""
+        if self.scanned or self.busy:
+            return
+        self.busy, self.new = True, True
+        self.i, self.empty = 0, 0
+        self._ask_name()
+
     def load(self, names):
         need = {self._key(n) for n in names if self._key(n) and self._key(n).upper() != "OFF"}
         self.need |= {n for n in need if n not in self.maps}
@@ -2282,6 +2331,7 @@ class SeqTrackPage(QWidget):
         self._pinned = {}                                   # tracks without notes shown by hand: track -> record
         self._ghost = None                                  # the MPC's current track, listed although it has no notes
         self._pending_add = None                            # an add waiting for its track's program table
+        self._bounce = None                                 # track to come back to after a re-pick (program change)
         self._mpc_seen = None                               # the program too, and that one rebuilds the list
         self._rebuilt_name = None                           # sequence shown last (see _rebuild)
         self._map_seen = None
@@ -2640,6 +2690,7 @@ class SeqTrackPage(QWidget):
             num = it.data(Qt.UserRole)
             act = menu.addAction(f"Rename track {num:02d}…")
             act.triggered.connect(lambda: self._rename_track(num))
+            self._program_menu(menu.addMenu(f"Program for track {num:02d}"), num)
             if num in self._pinned and num not in self._used_tracks():
                 act = menu.addAction(f"Hide track {num:02d} (no notes)")
                 act.triggered.connect(lambda: self._hide_track(num))
@@ -2653,6 +2704,39 @@ class SeqTrackPage(QWidget):
                 a.setEnabled(t not in seq["tracks"])
                 a.triggered.connect(lambda _c=False, t=t: self._pin_track(t))
         self._popup(menu, self.tracks.viewport().mapToGlobal(pos))
+
+    def _program_menu(self, sub, t):
+        """The MPC's programs (from ProgMaps' name scan) + OFF; the track's current one is ticked."""
+        tr = self.live.seq["tracks"].get(t) or {}
+        cur = (tr.get("program") or "").strip()
+        if not self.maps.scanned:
+            a = sub.addAction("reading the MPC's program list… (open this menu again in a moment)")
+            a.setEnabled(False)
+            self.maps.scan()
+            return
+        for idx, name in [(0, "OFF")] + self.maps.programs():
+            a = sub.addAction(f"{name}" + (f"   #{idx}" if idx else ""))
+            a.setCheckable(True)
+            a.setChecked(name == cur)
+            a.triggered.connect(lambda _c=False, n=name, i=idx: self._set_program(t, n, i))
+
+    def _set_program(self, t, name, idx):
+        tr = self.live.seq["tracks"].get(t) if self.live.seq else None
+        if not tr or (tr.get("program") or "").strip() == name:
+            return
+
+        def done(ok):
+            if not ok:
+                return
+            self._want_maps()                     # its notes go to the new program's pad rows
+            self._refresh(select_idx=[n.ev for n in self.grid.selected() if n.ev is not None])
+            self._focus(t)
+            self._pads_context()
+            self.message.emit(f"Track {t:02d} now plays {name}")
+            if t == self.link.mpc_track:
+                self._repick(t)                   # the MPC's pads keep the old program until the track is picked
+        if self.live.set_track_program(t, name, idx, done=done):
+            self.message.emit(f"Track {t:02d}: program → {name}…")
 
     def _pin_track(self, t):
         """Right-click > Show a track without notes: list it, highlight it (and select it on the MPC)."""
@@ -3088,7 +3172,26 @@ class SeqTrackPage(QWidget):
         self.message.emit(f"Selecting track {num:02d} on the MPC…")
         self.sel.select(num)
 
+    def _repick(self, t):
+        """The MPC loads the current track's program into the pads only when a track gets picked (firmware 884B86D6:
+        by name, into 0x8847CBF8 / 0x8847CBFC). So after a program change on its current track: one step away and
+        back, with the same checked track select as a click in the list."""
+        if self.link.recording or self.sel.busy or self.seqsel.busy:
+            self.message.emit(f"Pick track {t:02d} again on the MPC to make its pads play the new program")
+            return
+        self._bounce = t
+        self.sel.select(t + 1 if t < S.TRACKS else t - 1)
+
     def _sel_done(self, ok, text):
+        back, self._bounce = self._bounce, None
+        if back is not None:
+            if ok:
+                self.message.emit(f"Re-picking track {back:02d} on the MPC (loads its new program)…")
+                self.sel.select(back)
+            else:
+                self.message.emit(f"Pick track {back:02d} again on the MPC to make its pads play the new program "
+                                  f"({text})")
+            return
         self.message.emit(text)
         if not ok:
             self.logged.emit("Track select: " + text)

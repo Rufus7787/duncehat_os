@@ -62,6 +62,28 @@ def parse_header(b):
 # stayed silent; one OVERDUB pass changed only this byte, 0 -> 1, and they played).
 USED_OFF = 0x23
 
+# Track program (HW 2026-12-18, Program assign track 02 DJ-Hip_Set -> DRUMS changed exactly these): name at +0x11
+# (16 bytes, zero-filled), program number at +0x22 AND a copy at +0x2B. Number = the program's slot in RAM
+# (PROG_BASE + n * PROG_STRIDE, same as the PADS panel's index); OFF = name "OFF", number 0.
+# Firmware 2026-12-18: picking a track (884B86D6) loads its program BY NAME into the current program
+# (0x8847CBF8 / 0x8847CBFC), but only when +0x23 = 1; with 0 it keeps the current program. The OS's own
+# Program assign (param 0x20012) first marks the track as used (884B0D84), then writes number + name.
+PNAME_OFF, PIDX_OFF, PIDX2_OFF = 0x11, 0x22, 0x2B
+PNAME_LEN = 16
+PROG_SPAN = (PNAME_OFF, PIDX2_OFF + 1)                 # one guarded write covers 0x11 .. 0x2B (27 bytes)
+
+
+def program_bytes(raw, name, idx):
+    """New bytes for record[0x11:0x2C] with program `name` (number idx), everything else in that span kept."""
+    lo, hi = PROG_SPAN
+    b = bytearray(raw[lo:hi])
+    b[0:PNAME_LEN] = name.encode("latin-1")[:PNAME_LEN].ljust(PNAME_LEN, b"\0")
+    b[PIDX_OFF - lo] = idx & 0xFF
+    b[PIDX2_OFF - lo] = idx & 0xFF
+    if name != "OFF":
+        b[USED_OFF - lo] = 1          # like the OS's Program assign (884B0D84): a track with +0x23 = 0 ignores its program
+    return bytes(b)
+
 
 def parse_track(b):
     """One 0x30-byte track record -> dict."""
@@ -70,7 +92,8 @@ def parse_track(b):
             "type": b[0x24] if len(b) > 0x24 else 0,        # 0 DRUM, 1 MIDI (confirmed on HW)
             "chan": b[0x25] if len(b) > 0x25 else 0,        # MIDI channel, 0 = OFF
             "b22": b[0x22] if len(b) > 0x22 else None,     # program index? (1 = ARUMS2 = program #1, HW 2026-12-18)
-            "used": b[USED_OFF] if len(b) > USED_OFF else 1}  # 0 = never recorded on: the MPC doesn't play the track
+            "used": b[USED_OFF] if len(b) > USED_OFF else 1,  # 0 = never recorded on: the MPC doesn't play the track
+            "raw": bytes(b[:TRACK_SIZE])}                     # the whole record: guarded writes compare against it
 
 
 # ---- names and tempo, as the MPC stores them (seen in tools/header*.bin, dumps of the real 500, 2026-12-12)
