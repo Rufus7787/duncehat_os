@@ -1,15 +1,19 @@
 #!/usr/bin/env python3
 """48 LEVELS (duncehatOS add-on) -> duncehat/build/LEVEL48.WAV
 
-12 LEVELS, but over all four pad banks: A01..D12 = 48 levels of the assigned pad. Step 1 = Type Velo only:
-    stock  Velo: velocity = 127 * (k+1) / 12,  k = pad 0..11 (the bank you hit is ignored)
-    48 LVL Velo: velocity = 127 * (k+1) / 48,  k = bank * 12 + pad = 0..47  (A01 = 2 ... D12 = 127)
-Type Tune stays stock for now (that needs the octave byte, next step). With 12 LEVELS off nothing changes at all.
+12 LEVELS, but over all four pad banks: A01..D12 = 48 levels of the assigned pad.
+    Velo: velocity = 127 * (k+1) / 48,  k = bank * 12 + pad = 0..47  (A01 = 2 ... D12 = 127; stock: 12 steps per bank)
+    Tune: semitone s = k - (assigned pad % 12) + T, so bank A = stock and B / C / D continue 1 / 2 / 3 octaves up.
+          The note gets s like the duncehatOS app writes it: |s| <= 12 -> tune byte +0x0B = s*10, octave +0x0C = 0;
+          beyond -> octave = whole 12s, tune byte = the rest. Playing it back needs OCTNOTES (wav_octnotes.py) ON.
+          Live, the octave is heard through OCTNOTES' pitch hook too (its G, set around the live voice trigger).
+With 12 LEVELS off nothing changes at all.
 
 MODE -> OTHER -> "48 Levels":
-    row 0  "48 LEVELS     ON"   (OFF / ON field: the wheel, or DO IT, switches the hook)
-    row 1  status: "ON  Velo:48 lvls" / "OFF  DO IT = ON" / "OS MISMATCH" / "NO LOADER AREA"
-The page is only for status: the hook works whatever page is open. Default ON as soon as the add-on is loaded.
+    row 0  "48 LEVELS     ON"   (OFF / ON field: the wheel, or DO IT, switches the hooks)
+    row 1  status: "ON  Velo+Tune 48" / "ON  no OCTNOTES" (Tune-48 live octave and playback need it) /
+                   "OFF  DO IT = ON" / "OS MISMATCH" / "NO LOADER AREA"
+The page is only for status: the hooks work whatever page is open. Default ON as soon as the add-on is loaded.
 
 HOW (firmware RE 2026-12-19, OS 1.31, RAM = file offset + 0x8849495C; see claude/48levels-findings-2026-12-19.md)
   * Pad press 0x884E5736 already sends pad48 = pad + 12 * bank to the sequencer. 0x884B81B0 = the 12 LEVELS
@@ -24,7 +28,16 @@ HOW (firmware RE 2026-12-19, OS 1.31, RAM = file offset + 0x8849495C; see claude
     Uses r0-r3 only (caller-saved; the OS translator saves r8-r14 and clobbers r0-r7 + MACL itself).
   * Parked at B + 0x5FE00 (after OCTNOTES at B+0x5FC00..+0x200, before the FX buffer at B+0x60000): survives the HUB
     uninstalling this add-on when its WAV leaves the sample list. Before touching anything the add-on checks the
-    translator's first 18 OS words and the 4 literals; any surprise = "OS MISMATCH", nothing written.
+    translator's first 18 OS words, the literals and the recorder words; any surprise = "OS MISMATCH", nothing written.
+  * v2 adds (Tune-48):
+    - V: the live press path's voice-trigger literal 0x884B7C88 (loaded only at 0x884B7B5E) -> wrapper: OCTNOTES' G =
+      clamp(L, -3, 3) * 1200 during the call (PR parked in RAM, stack untouched), then 0. GADDR = 0 (no OCTNOTES v1
+      blob + patch B found) -> plain tail-jump.
+    - R: recorder 0x884B9E42..0x884B9E4B ('mov #0,r0' + 4 x 'mov.b r0,@(12..15,r13)', the new event in r13) ->
+      'mov.l @(0x884B9E48),r2 / jmp @r2 / nop / .long P+R'. R writes +0x0C = L when T48 left a pending octave for this
+      note (D: L, LN, F; F consumed), else 0, and +0x0D..+0x0F = 0 like the OS. Clobbers r0/r2 like the OS code.
+    - Not wrapped yet: the note repeat voice triggers (0x884B75B0, 0x884B7928): with note repeat the recorded notes get
+      their octave, the live sound does not.
   * Never writes flash. Power-off = stock behaviour again.
 
 Run:  python3 sdk/addons/wav_level48.py   (builds the WAV and runs the emulator test; needs OPEN500_FIRMWARE)
@@ -44,7 +57,13 @@ S_OBJ = 0x8849C98C                    # pad / 12 LEVELS state object
 SEQ_PROG = 0xAF0                      # seq + 0xAF0 = current program pointer (translator 0x884B8206..0x884B8214)
 PAD2NOTE = 0x1ED8                     # program + 0x1ED8 + pad = MIDI note
 PARK_OFF = 0x5FE00
-MAGIC, VERSION = 0x3134384C, 1        # 'L481'
+MAGIC, VERSION = 0x3134384C, 2        # 'L481' v2 = Velo + Tune
+TRIG = 0x884C2E1A                     # voice trigger
+LIT_V = 0x884B7C88                    # live press path's voice-trigger literal (loaded only at 0x884B7B5E)
+R_SITE = 0x884B9E42                   # recorder: 'mov #0,r0 / mov.b r0,@(12..15,r13)' (5 words, 0x884B9E48 aligned)
+ORIG_R = [0xE000, 0x80DC, 0x80DD, 0x80DE, 0x80DF]
+OCT_PARK, OCT_MAGIC, OCT_VER, OCT_G, OCT_S = 0x5FC00, 0x3154434F, 1, 0x80, 0x5A   # OCTNOTES v1 blob (wav_octnotes.py)
+OCT_SITE = 0x884C34CC                 # OCTNOTES patch B: D201 422B 0009 0009 .long Poct+S
 NLEV = 48
 VTAB = [127 * (k + 1) // NLEV for k in range(NLEV)]
 
@@ -55,6 +74,7 @@ class Blob:
     def label(self, n): self.items.append(('label', n))
     def bt(self, n): self.items.append(('br', 0x8900, n))
     def bf(self, n): self.items.append(('br', 0x8B00, n))
+    def bra(self, n): self.items.append(('bra', 0xA000, n))
     def mova(self, n): self.items.append(('mova', n))
     def movl(self, n, rn): self.items.append(('movl', n, rn))
     def movw(self, n, rn): self.items.append(('movw', n, rn))
@@ -71,11 +91,13 @@ class Blob:
                     while pc % 4: out.append(0x0009); pc += 2
                     continue
                 if k == 'long': out += [it[1] & 0xFFFF, it[1] >> 16]; pc += 4; continue
-                t = labels.get(it[-1] if k in ('br', 'mova') else it[1], 0)
+                t = labels.get(it[-1] if k in ('br', 'bra', 'mova') else it[1], 0)
                 fin = labels.get('_final')
                 if k in ('w', 'short'): word = it[1]
                 elif k == 'br':
                     d = (t - (pc + 4)) // 2; assert -128 <= d < 128 or not fin; word = it[1] | (d & 0xFF)
+                elif k == 'bra':
+                    d = (t - (pc + 4)) // 2; assert -2048 <= d < 2048; word = 0xA000 | (d & 0xFFF)
                 elif k in ('mova', 'movl'):
                     d = (t - ((pc & ~3) + 4)) // 4
                     if fin: assert t % 4 == 0 and 0 <= d < 256, (it, hex(t), hex(pc))
@@ -99,35 +121,96 @@ def make_blob():
     b.movl('SADDR', 1)                              # mov.l SADDR,r1     r1 = S
     b.w(0x5012)                                     # mov.l @(8,r1),r0   12 LEVELS on?
     b.w(0x2008)                                     # tst   r0,r0
-    b.bt('tail')                                    # off: the OS does nothing either -> let it
+    b.bt('tail')                                    # off: let the OS do (nothing)
     b.w(0x5014)                                     # mov.l @(16,r1),r0  type
     b.w(0x2008)                                     # tst   r0,r0
-    b.bf('tail')                                    # Tune (or other): stock translator
+    b.bt('common')                                  # Velo
+    b.w(0x8801)                                     # cmp/eq #1,r0       Tune?
+    b.bf('tail')                                    # something else: stock
+    b.label('common')
     b.w(0x6250)                                     # mov.b @r5,r2       k = pad48
     b.w(0x622C)                                     # extu.b r2,r2
     b.w(0xE300 | (NLEV - 1))                        # mov   #47,r3
-    b.w(0x3236)                                     # cmp/hi r3,r2       T = k > 47 (unsigned)
+    b.w(0x3236)                                     # cmp/hi r3,r2       T = k > 47
     b.bf('k_ok')
-    b.w(0x6233)                                     # mov   r3,r2        clamp (never happens: pad48 <= 47)
+    b.w(0x6233)                                     # mov   r3,r2
     b.label('k_ok')
     b.w(0x841C)                                     # mov.b @(12,r1),r0  assigned pad
     b.w(0x6303)                                     # mov   r0,r3
     b.w(0x633C)                                     # extu.b r3,r3
     b.w(0x2530)                                     # mov.b r3,@r5       *pad = assigned pad
     b.movw('POFF', 0)                               # mov.w POFF,r0      0xAF0
-    b.w(0x014E)                                     # mov.l @(r0,r4),r1  r1 = current program
+    b.w(0x044E)                                     # mov.l @(r0,r4),r4  r4 = current program (seq not needed after)
     b.movw('NOFF', 0)                               # mov.w NOFF,r0      0x1ED8
     b.w(0x303C)                                     # add   r3,r0
-    b.w(0x001C)                                     # mov.b @(r0,r1),r0  note of the assigned pad
+    b.w(0x004C)                                     # mov.b @(r0,r4),r0  note of the assigned pad
     b.w(0x2700)                                     # mov.b r0,@r7       *note
+    b.mova('D')                                     # mova  D,r0
+    b.w(0x6403)                                     # mov   r0,r4        r4 = &D (L, LN, F)
+    b.w(0xE000)                                     # mov   #0,r0
+    b.w(0x8040)                                     # mov.b r0,@(0,r4)   L = 0
+    b.w(0x8042)                                     # mov.b r0,@(2,r4)   F = 0
     b.w(0x6060)                                     # mov.b @r6,r0       velocity
     b.w(0x2008)                                     # tst   r0,r0
     b.bt('done')                                    # release: the OS returns here too
+    b.w(0x5014)                                     # mov.l @(16,r1),r0  type again
+    b.w(0x2008)                                     # tst   r0,r0
+    b.bt('velo')
+    # ---- Tune: s = k48 - pad%12 + T (bank A = stock), split like the app: |s| <= 12 -> octave 0 ----
+    b.w(0x6033)                                     # mov   r3,r0        assigned pad
+    b.w(0xE30C)                                     # mov   #12,r3
+    b.label('m12')
+    b.w(0x3032)                                     # cmp/hs r3,r0       T = r0 >= 12
+    b.bf('m12d')
+    b.bra('m12')
+    b.w(0x3038)                                     # sub   r3,r0        (delay slot)
+    b.label('m12d')
+    b.w(0x3208)                                     # sub   r0,r2        r2 = k48 - pad%12
+    b.w(0xE014)                                     # mov   #20,r0
+    b.w(0x001C)                                     # mov.b @(r0,r1),r0  T (signed; mov.b @(disp) only reaches 15)
+    b.w(0x320C)                                     # add   r0,r2        r2 = s
+    b.w(0xE100)                                     # mov   #0,r1        octave
+    b.w(0x3237)                                     # cmp/gt r3,r2       T = s > 12
+    b.bf('neg')
+    b.label('pl')
+    b.w(0x3233)                                     # cmp/ge r3,r2       T = s >= 12
+    b.bf('split')
+    b.w(0x72F4)                                     # add   #-12,r2
+    b.bra('pl')
+    b.w(0x7101)                                     # add   #1,r1        (delay slot)
+    b.label('neg')
+    b.w(0xE3F4)                                     # mov   #-12,r3
+    b.w(0x3327)                                     # cmp/gt r2,r3       T = -12 > s
+    b.bf('split')
+    b.label('nl')
+    b.w(0x3323)                                     # cmp/ge r2,r3       T = -12 >= s
+    b.bf('split')
+    b.w(0x720C)                                     # add   #12,r2
+    b.bra('nl')
+    b.w(0x71FF)                                     # add   #-1,r1       (delay slot)
+    b.label('split')
+    b.w(0x6023)                                     # mov   r2,r0
+    b.w(0x4008)                                     # shll2 r0
+    b.w(0x302C)                                     # add   r2,r0
+    b.w(0x4000)                                     # shll  r0           r0 = rest * 10
+    b.w(0x53F1)                                     # mov.l @(4,r15),r3  &value
+    b.w(0x2300)                                     # mov.b r0,@r3
+    b.w(0x63F2)                                     # mov.l @r15,r3      &type
+    b.w(0xE000)                                     # mov   #0,r0
+    b.w(0x2300)                                     # mov.b r0,@r3       type = 0 (tune), like the OS
+    b.w(0x6013)                                     # mov   r1,r0
+    b.w(0x8040)                                     # mov.b r0,@(0,r4)   L = octave
+    b.w(0x6070)                                     # mov.b @r7,r0
+    b.w(0x8041)                                     # mov.b r0,@(1,r4)   LN = note
+    b.w(0xE001)                                     # mov   #1,r0
+    b.w(0x8042)                                     # mov.b r0,@(2,r4)   F = 1 (pending for the recorder)
+    b.w(0x000B); b.w(0x0009)                        # rts / nop
+    b.label('velo')
     b.w(0x60F2)                                     # mov.l @r15,r0      &type
     b.w(0xE300)                                     # mov   #0,r3
-    b.w(0x2030)                                     # mov.b r3,@r0       type = 0
+    b.w(0x2030)                                     # mov.b r3,@r0
     b.w(0x50F1)                                     # mov.l @(4,r15),r0  &value
-    b.w(0x2030)                                     # mov.b r3,@r0       value = 0
+    b.w(0x2030)                                     # mov.b r3,@r0
     b.mova('VT')                                    # mova  VT,r0
     b.w(0x032C)                                     # mov.b @(r0,r2),r3  VT[k]
     b.w(0x2630)                                     # mov.b r3,@r6       *vel
@@ -135,19 +218,96 @@ def make_blob():
     b.w(0x000B); b.w(0x0009)                        # rts / nop
     b.label('tail')
     b.movl('ORIG', 1)                               # mov.l ORIG,r1
-    b.w(0x412B); b.w(0x0009)                        # jmp @r1 / nop     (r4-r7, stack, PR as the caller left them)
+    b.w(0x412B); b.w(0x0009)                        # jmp @r1 / nop
+    # ---- V: live press voice trigger (literal 0x884B7C88, jsr at 0x884B7B60): OCTNOTES' G = L*1200 during the call
+    b.label('V')
+    b.movl('GADDR', 2)                              # mov.l GADDR,r2     OCTNOTES' G (0 = not there)
+    b.w(0x2228)                                     # tst   r2,r2
+    b.bt('vt')
+    b.mova('D')                                     # mova  D,r0
+    b.w(0x6100)                                     # mov.b @r0,r1       L
+    b.w(0xE303)                                     # mov   #3,r3
+    b.w(0x3137)                                     # cmp/gt r3,r1
+    b.bf('v1')
+    b.w(0x6133)                                     # mov   r3,r1
+    b.label('v1')
+    b.w(0xE3FD)                                     # mov   #-3,r3
+    b.w(0x3317)                                     # cmp/gt r1,r3
+    b.bf('v2')
+    b.w(0x6133)                                     # mov   r3,r1
+    b.label('v2')                                   # r3 = r1 * 1200 (shifts, as OCTNOTES)
+    b.w(0x6313); b.w(0x6013)                        # mov r1,r3 / mov r1,r0
+    b.w(0x4000); b.w(0x330C)                        # shll r0 / add r0,r3        3x
+    b.w(0x4008); b.w(0x330C)                        # shll2 r0 / add r0,r3       11x
+    b.w(0x4008); b.w(0x4000); b.w(0x330C)           # shll2 r0 / shll r0 / add    75x
+    b.w(0x4308); b.w(0x4308)                        # shll2 r3 x2                 1200x
+    b.w(0x2232)                                     # mov.l r3,@r2       G = octave cents
+    b.mova('SAVEPR')                                # mova  SAVEPR,r0
+    b.w(0x012A)                                     # sts   pr,r1
+    b.w(0x2012)                                     # mov.l r1,@r0
+    b.movl('TRIGA', 1)                              # mov.l TRIGA,r1
+    b.w(0x410B); b.w(0x0009)                        # jsr @r1 / nop     r4-r7 + stack as the OS gave them
+    b.w(0x6303)                                     # mov   r0,r3
+    b.movl('GADDR', 2)
+    b.w(0xE100)                                     # mov   #0,r1
+    b.w(0x2212)                                     # mov.l r1,@r2       G = 0
+    b.mova('SAVEPR')
+    b.w(0x6102)                                     # mov.l @r0,r1
+    b.w(0x412A)                                     # lds   r1,pr
+    b.w(0x000B)                                     # rts
+    b.w(0x6033)                                     # mov   r3,r0        (delay slot)
+    b.label('vt')
+    b.movl('TRIGA', 1)
+    b.w(0x412B); b.w(0x0009)                        # jmp @r1 / nop
+    # ---- R: recorder 0x884B9E42 (r13 = new event): +0x0C = L if pending for this note, +0x0D..+0x0F = 0 ----
+    b.label('R')
+    b.w(0x2F16)                                     # mov.l r1,@-r15
+    b.mova('D')
+    b.w(0x6203)                                     # mov   r0,r2        r2 = &D
+    b.w(0xE100)                                     # mov   #0,r1        value for +0x0C
+    b.w(0x8422)                                     # mov.b @(2,r2),r0   F
+    b.w(0x2008)                                     # tst   r0,r0
+    b.bt('rw')
+    b.w(0x84D6)                                     # mov.b @(6,r13),r0  event note
+    b.w(0x600C)                                     # extu.b r0,r0
+    b.w(0x6103)                                     # mov   r0,r1
+    b.w(0x8421)                                     # mov.b @(1,r2),r0   LN
+    b.w(0x600C)                                     # extu.b r0,r0
+    b.w(0x3010)                                     # cmp/eq r1,r0
+    b.bf('rz')
+    b.w(0x8420)                                     # mov.b @(0,r2),r0   L
+    b.w(0x6103)                                     # mov   r0,r1
+    b.w(0xE000)                                     # mov   #0,r0
+    b.w(0x8022)                                     # mov.b r0,@(2,r2)   F = 0 (used)
+    b.bra('rw')
+    b.w(0x0009)
+    b.label('rz')
+    b.w(0xE100)                                     # mov   #0,r1
+    b.label('rw')
+    b.w(0x6013)                                     # mov   r1,r0
+    b.w(0x80DC)                                     # mov.b r0,@(12,r13)
+    b.w(0xE000)                                     # mov   #0,r0
+    b.w(0x80DD); b.w(0x80DE); b.w(0x80DF)           # +13..+15 = 0, as the OS
+    b.w(0x61F6)                                     # mov.l @r15+,r1
+    b.movl('RETR', 2)
+    b.w(0x422B); b.w(0x0009)                        # jmp @r2 / nop     back to 0x884B9E4C
     b.label('POFF'); b.short(SEQ_PROG)
     b.label('NOFF'); b.short(PAD2NOTE)
     b.align4()
     b.label('SADDR'); b.long(S_OBJ)
     b.label('ORIG'); b.long(TRANS)
+    b.label('TRIGA'); b.long(TRIG)
+    b.label('RETR'); b.long(R_SITE + 10)
+    b.label('GADDR'); b.long(0)                     # set by the add-on: OCTNOTES' G, or 0
+    b.label('SAVEPR'); b.long(0)
+    b.label('D'); b.long(0)                         # +0 L (octave), +1 LN (note), +2 F (pending)
     b.label('VT')
     for i in range(0, NLEV, 2): b.short(VTAB[i] | (VTAB[i + 1] << 8))
     words = b.assemble()
     return words, b.labels
 
 BLOB, BL = make_blob()
-T_OFF = BL['T']
+T_OFF, V_OFF, R_OFF, GADDR_OFF, D_OFF = BL['T'], BL['V'], BL['R'], BL['GADDR'], BL['D']
 assert len(BLOB) * 2 <= 0x200
 
 # OS signature: the translator's first 18 words (prologue, S lookup, k = pad % 12, S+12 / program note lookup)
@@ -161,19 +321,31 @@ pg.other_menu("48 Levels")
 pg.label("48 LEVELS", 0, 0)
 STL = pg.dlabel(0, 1, 16)
 WANT = pg.choice(" ", 12, 0, ["OFF", "ON"], default=1)
-STATUS = pg.alloc_slot(0)          # 1 ON, 2 OFF, 3 OS MISMATCH, 4 NO LOADER AREA
+STATUS = pg.alloc_slot(0)          # 1 ON, 2 OFF, 3 OS MISMATCH, 4 NO LOADER AREA, 5 ON without OCTNOTES
 SHOWN = pg.alloc_slot(-1)
 CNT = pg.alloc_slot(0)
 PARK = pg.alloc_slot(0)
 CHECK_EVERY = 32
-TEXTS = {1: "ON  Velo:48 lvls", 2: "OFF  DO IT = ON", 3: "OS MISMATCH", 4: "NO LOADER AREA"}
+TEXTS = {1: "ON  Velo+Tune 48", 2: "OFF  DO IT = ON", 3: "OS MISMATCH", 4: "NO LOADER AREA", 5: "ON  no OCTNOTES"}
+
+UNITS = [(x, TRANS, T_OFF) for x in LITS] + [(LIT_V, TRIG, V_OFF)]   # literal, OS value, our blob offset
+OUR_R3 = [0xD201, 0x422B, 0x0009]                                   # mov.l @(0x884B9E48),r2 / jmp @r2 / nop ; .long P+R
 
 def subs(m):
     a = m.a
     a.movl_pool('lv_end', 2); a.jmp(2); a.nop()
     m.pool_jump()
 
-    # ---- lv_sync: hook to the wanted state; STATUS = result. Uses r0-r7, saves r8-r11 ----
+    # ---- lv_eqw: r4 = address, r5 = halfword table, r6 = count -> r0 = 1 if all equal. r0-r6 ----
+    a.deflabel('lv_eqw')
+    l = m.newlabel('eq'); bad = m.newlabel('eqbad')
+    a.deflabel(l)
+    a.movw_ld(4, 0); a.extu_w(0, 0); a.movw_ld(5, 1); a.extu_w(1, 1); a.cmpeq(1, 0); a.bf_lbl(bad)
+    a.add_imm(2, 4); a.add_imm(2, 5); a.dt(6); a.bf_lbl(l)
+    a.rts(); a.mov_imm(1, 0)
+    a.deflabel(bad); a.rts(); a.mov_imm(0, 0)
+
+    # ---- lv_sync: hooks to the wanted state; STATUS = result. Uses r0-r7, saves r8-r11 ----
     a.deflabel('lv_sync')
     a.stsl_pr()
     for r in (8, 9, 10, 11): a.movl_st_dec(r, 15)
@@ -185,21 +357,26 @@ def subs(m):
     a.movl_ld_disp(1, 4, 0); m.imm32(SIG2, 3); a.cmpeq(3, 0); m.bf_far(noload)
     m.imm32(PARK_OFF, 8); a.add_rr(2, 8); m.imm32(0xDFFFFFFF, 1); a.and_rr(1, 8)     # r8 = P (cached alias)
     st(m, 8, PARK)
-    # OS signature
+    # OS signature: the translator's first words
     m.imm32(TRANS, 4); a.movl_pool('lv_sig', 5); a.mov_imm(len(SIGW), 6)
-    l = m.newlabel('eq'); a.deflabel(l)
-    a.movw_ld(4, 0); a.extu_w(0, 0); a.movw_ld(5, 1); a.extu_w(1, 1); a.cmpeq(1, 0); m.bf_far(mism)
-    a.add_imm(2, 4); a.add_imm(2, 5); a.dt(6); a.bf_lbl(l)
-    # count literals: r9 = original, r10 = ours
+    a.movl_pool('lv_eqw', 2); a.jsr(2); a.nop(); a.tst_rr(0, 0); m.bt_far(mism)
+    # literals: r9 = original, r10 = ours
     a.mov_imm(0, 9); a.mov_imm(0, 10)
-    m.imm32(T_OFF, 11); a.add_rr(8, 11)                                     # r11 = P + T
-    a.movl_pool('lv_lits', 5); a.mov_imm(len(LITS), 6)
+    a.movl_pool('lv_units', 5); a.mov_imm(len(UNITS), 6)
     l = m.newlabel('cl'); a.deflabel(l)
-    a.movl_ld(5, 1); a.movl_ld(1, 3)
-    m.imm32(TRANS, 4); a.cmpeq(4, 3); n1 = m.newlabel('n1'); a.bf_lbl(n1); a.add_imm(1, 9); a.deflabel(n1)
-    a.cmpeq(11, 3); n2 = m.newlabel('n2'); a.bf_lbl(n2); a.add_imm(1, 10); a.deflabel(n2)
-    a.add_imm(4, 5); a.dt(6); a.bf_lbl(l)
-    a.mov_rm_rn(9, 0); a.add_rr(10, 0); a.cmp_imm(len(LITS)); m.bf_far(mism)     # a literal we don't know
+    a.movl_ld(5, 1); a.movl_ld(1, 3)                                    # r3 = literal now
+    a.movl_ld_disp(5, 4, 4); a.cmpeq(4, 3); n1 = m.newlabel('n1'); a.bf_lbl(n1); a.add_imm(1, 9); a.deflabel(n1)
+    a.movl_ld_disp(5, 8, 4); a.add_rr(8, 4); a.cmpeq(4, 3); n2 = m.newlabel('n2'); a.bf_lbl(n2); a.add_imm(1, 10); a.deflabel(n2)
+    a.add_imm(12, 5); a.dt(6); a.bf_lbl(l)
+    # recorder site
+    m.imm32(R_SITE, 4); a.movl_pool('lv_origr', 5); a.mov_imm(5, 6)
+    a.movl_pool('lv_eqw', 2); a.jsr(2); a.nop(); a.tst_rr(0, 0); n3 = m.newlabel('n3'); a.bt_lbl(n3); a.add_imm(1, 9)
+    a.deflabel(n3)
+    m.imm32(R_SITE, 4); a.movl_pool('lv_ourr', 5); a.mov_imm(3, 6)
+    a.movl_pool('lv_eqw', 2); a.jsr(2); a.nop(); a.tst_rr(0, 0); n4 = m.newlabel('n4'); a.bt_lbl(n4)
+    m.imm32(R_SITE + 6, 1); a.movl_ld(1, 3); m.imm32(R_OFF, 4); a.add_rr(8, 4); a.cmpeq(4, 3); a.bf_lbl(n4); a.add_imm(1, 10)
+    a.deflabel(n4)
+    a.mov_rm_rn(9, 0); a.add_rr(10, 0); a.cmp_imm(len(UNITS) + 1); m.bf_far(mism)   # something we don't know
     # blob current?
     a.mov_imm(0, 7)
     a.movl_ld(8, 3); m.imm32(MAGIC, 4); a.cmpeq(4, 3); l5 = m.newlabel('l5'); a.bf_lbl(l5)
@@ -207,10 +384,9 @@ def subs(m):
     a.deflabel(l5)
     ld(m, WANT, 0); a.extu_b(0, 0)
     a.tst_rr(10, 10); allorig = m.newlabel('allorig'); m.bt_far(allorig)
-    # some or all ours: wanted, all ours and blob current -> ON; otherwise unhook (retry next time)
     a.tst_rr(0, 0); unh = m.newlabel('unh'); m.bt_far(unh)
     a.tst_rr(7, 7); m.bt_far(unh)
-    a.mov_rm_rn(10, 0); a.cmp_imm(len(LITS)); m.bf_far(unh)
+    a.mov_rm_rn(10, 0); a.cmp_imm(len(UNITS) + 1); m.bf_far(unh)
     a.bra_lbl(on); a.nop()
     a.deflabel(unh)
     a.movl_pool('lv_unhook', 2); a.jsr(2); a.nop()
@@ -219,8 +395,20 @@ def subs(m):
     a.deflabel(allorig)
     a.tst_rr(0, 0); m.bt_far(off)
     a.movl_pool('lv_hook', 2); a.jsr(2); a.nop()
-    a.bra_lbl(on); a.nop()
-    a.deflabel(on); a.mov_imm(1, 0); a.bra_lbl(done); a.nop()
+    a.deflabel(on)
+    # ON: GADDR = OCTNOTES' G if its blob v1 + patch B are in, else 0 (live octave not possible) -> status 1 / 5
+    a.mov_rm_rn(8, 9); m.imm32(OCT_PARK - PARK_OFF, 1); a.add_rr(1, 9)  # r9 = Poct
+    a.mov_imm(0, 10)
+    nog = m.newlabel('nog')
+    a.movl_ld(9, 3); m.imm32(OCT_MAGIC, 4); a.cmpeq(4, 3); m.bf_far(nog)
+    a.movl_ld_disp(9, 4, 3); a.mov_imm(OCT_VER, 4); a.cmpeq(4, 3); m.bf_far(nog)
+    m.imm32(OCT_SITE, 1); a.movw_ld(1, 3); a.extu_w(3, 3); m.imm32(0xD201, 4); a.cmpeq(4, 3); m.bf_far(nog)
+    a.movl_ld_disp(1, 8, 3); m.imm32(OCT_S, 4); a.add_rr(9, 4); a.cmpeq(4, 3); m.bf_far(nog)
+    m.imm32(OCT_G, 10); a.add_rr(9, 10)
+    a.deflabel(nog)
+    m.imm32(GADDR_OFF, 1); a.add_rr(8, 1); a.movl_st(10, 1)
+    a.tst_rr(10, 10); a.mov_imm(1, 0); ok1 = m.newlabel('ok1'); a.bf_lbl(ok1); a.mov_imm(5, 0); a.deflabel(ok1)
+    a.bra_lbl(done); a.nop()
     a.deflabel(off); a.mov_imm(2, 0); a.bra_lbl(done); a.nop()
     a.deflabel(mism); a.mov_imm(3, 0); a.bra_lbl(done); a.nop()
     a.deflabel(noload); a.mov_imm(4, 0)
@@ -230,31 +418,54 @@ def subs(m):
     a.ldsl_pr(); a.rts(); a.nop()
     m.pool_jump()
 
-    # ---- lv_hook (r8 = P, r11 = P + T): copy the blob, then the 4 literals (one atomic store each) ----
+    # ---- lv_hook (r8 = P): blob, then the recorder site (interrupts blocked), then the literals (atomic stores) ----
     a.deflabel('lv_hook')
     a.movl_pool('lv_blob', 4); a.mov_rm_rn(8, 5); m.imm32(len(BLOB), 6)
     l = m.newlabel('cp'); a.deflabel(l)
     a.movw_ldinc(4, 0); a.movw_st(0, 5); a.add_imm(2, 5); a.dt(6); a.bf_lbl(l)
-    a.movl_pool('lv_lits', 5); a.mov_imm(len(LITS), 6)
+    m.imm32(R_OFF, 3); a.add_rr(8, 3)                                   # r3 = P + R
+    m.imm32(R_SITE, 4); m.imm32(OUR_R3[0], 0); m.imm32(OUR_R3[1], 1); m.imm32(OUR_R3[2], 5)
+    a.stc_sr(7); a.mov_rm_rn(7, 6); m.imm32(0xF0, 2); a.or_rr(2, 6)
+    a.deflabel('lv_m0')
+    a.ldc_sr(6)
+    a.movw_st(0, 4); a.add_imm(2, 4)                                    # 9E42 mov.l @(9E48),r2
+    a.movw_st(1, 4); a.add_imm(2, 4)                                    # 9E44 jmp @r2
+    a.movw_st(5, 4); a.add_imm(2, 4)                                    # 9E46 nop
+    a.movl_st(3, 4)                                                     # 9E48 .long P+R
+    a.ldc_sr(7)
+    a.deflabel('lv_m1')
+    a.movl_pool('lv_units', 5); a.mov_imm(len(UNITS), 6)
     l = m.newlabel('hl'); a.deflabel(l)
-    a.movl_ld(5, 1); a.movl_st(11, 1); a.add_imm(4, 5); a.dt(6); a.bf_lbl(l)
+    a.movl_ld(5, 1); a.movl_ld_disp(5, 8, 3); a.add_rr(8, 3); a.movl_st(3, 1); a.add_imm(12, 5); a.dt(6); a.bf_lbl(l)
     a.rts(); a.nop()
     m.pool_jump()
 
-    # ---- lv_unhook: the 4 literals back to the OS translator. Blob stays parked ----
+    # ---- lv_unhook: literals back first (atomic), then the recorder words (interrupts blocked). Blob stays ----
     a.deflabel('lv_unhook')
-    m.imm32(TRANS, 3)
-    a.movl_pool('lv_lits', 5); a.mov_imm(len(LITS), 6)
+    a.movl_pool('lv_units', 5); a.mov_imm(len(UNITS), 6)
     l = m.newlabel('ul'); a.deflabel(l)
-    a.movl_ld(5, 1); a.movl_st(3, 1); a.add_imm(4, 5); a.dt(6); a.bf_lbl(l)
+    a.movl_ld(5, 1); a.movl_ld_disp(5, 4, 3); a.movl_st(3, 1); a.add_imm(12, 5); a.dt(6); a.bf_lbl(l)
+    m.imm32(R_SITE, 4); m.imm32(ORIG_R[0], 0); m.imm32(ORIG_R[1], 1); m.imm32(ORIG_R[2], 2)
+    m.imm32(ORIG_R[3], 3); m.imm32(ORIG_R[4], 5)
+    a.stc_sr(7); a.mov_rm_rn(7, 6); m.imm32(0xF0, 9); a.or_rr(9, 6)
+    a.deflabel('lv_m2')
+    a.ldc_sr(6)
+    for r in (0, 1, 2, 3, 5): a.movw_st(r, 4); a.add_imm(2, 4)
+    a.ldc_sr(7)
+    a.deflabel('lv_m3')
     a.rts(); a.nop()
     m.pool_jump()
 
     # ---- data ----
-    a.deflabel('lv_lits')
-    for v in LITS: a._emit(v & 0xFFFF); a._emit(v >> 16)
+    a.deflabel('lv_units')
+    for ad, ov, of in UNITS:
+        for v in (ad, ov, of): a._emit(v & 0xFFFF); a._emit(v >> 16)
     a.deflabel('lv_sig')
     for w in SIGW: a._emit(w)
+    a.deflabel('lv_origr')
+    for w in ORIG_R: a._emit(w)
+    a.deflabel('lv_ourr')
+    for w in OUR_R3: a._emit(w)
     a.deflabel('lv_blob')
     for w in BLOB: a._emit(w)
     for k, t in TEXTS.items():
@@ -307,97 +518,167 @@ pg.on_doit(doit)
 
 
 # ================================================================ emulator test
+def split(s):
+    """the app's rule: |s| <= 12 -> octave 0; beyond: octave = whole 12s (toward 0), tune = the rest"""
+    if -12 <= s <= 12: return 0, s
+    o = int(s / 12); return o, s - 12 * o
+
 def _test(out):
     from testkit import PageTest
     fwb = open(FW_FILE, 'rb').read(); FBASE = 0x8849495C
     t = PageTest(pg, out); h, e = t.h, t.e
     r16 = lambda ad: e.rd(ad, 2)
     lits = lambda: [h.ram_r32(x) for x in LITS]
-    B = h.ram_r32(MGR + 4); P = (B + PARK_OFF) & 0xDFFFFFFF
+    rsite = lambda: [r16(R_SITE + 2 * k) for k in range(5)]
+    B = h.ram_r32(MGR + 4); P = (B + PARK_OFF) & 0xDFFFFFFF; POCT = (B + OCT_PARK) & 0xDFFFFFFF
+    sgn = lambda v, bits=8: v - (1 << bits) if v >> (bits - 1) else v
 
     # 0. no OS code in the emulator's RAM: OS MISMATCH, nothing written
     t.fire(CHECK_EVERY + 2)
-    assert h.ram_r32(STATUS) == 3 and lits() == [0] * 4, (h.ram_r32(STATUS), lits())
+    assert h.ram_r32(STATUS) == 3 and lits() == [0] * 4 and rsite() == [0] * 5, (h.ram_r32(STATUS), lits())
     print("  ok 0: OS code not there -> OS MISMATCH, nothing written")
 
     def load_os(a0, a1):
         for ad in range(a0, a1, 2): h.ram_w16(ad, struct.unpack('<H', fwb[ad - FBASE:ad - FBASE + 2])[0])
     RANGES = ((0x884B81B0, 0x884B8470), (0x884E56B8, 0x884E56BE), (0x884E58D0, 0x884E58D4),
-              (0x884B7AB0, 0x884B7AC0)) + tuple((x, x + 4) for x in LITS)
+              (0x884B7AB0, 0x884B7AC0), (0x884B7B50, 0x884B7B70), (0x884B9E30, 0x884B9E60), (LIT_V, LIT_V + 4)) + \
+             tuple((x, x + 4) for x in LITS)
     for r in RANGES: load_os(*r)
-    assert lits() == [TRANS] * 4 and [r16(TRANS + 2 * k) for k in range(len(SIGW))] == SIGW
+    assert lits() == [TRANS] * 4 and h.ram_r32(LIT_V) == TRIG and rsite() == ORIG_R
     before = {ad: r16(ad) for r in RANGES for ad in range(*r, 2)}
 
-    # 1. hooks by itself (default ON): only the 4 literals change, blob parked
+    # 1. hooks by itself (default ON); OCTNOTES not there -> "ON  no OCTNOTES", GADDR = 0
     t.fire(CHECK_EVERY + 2)
-    assert h.ram_r32(STATUS) == 1, h.ram_r32(STATUS)
-    assert h.ram_r32(PARK) == P and h.ram_r32(P) == MAGIC and [r16(P + 2 * k) for k in range(len(BLOB))] == BLOB
-    assert lits() == [P + T_OFF] * 4
+    assert h.ram_r32(STATUS) == 5, h.ram_r32(STATUS)
+    assert h.ram_r32(PARK) == P and h.ram_r32(P) == MAGIC and h.ram_r32(P + 4) == VERSION
+    assert lits() == [P + T_OFF] * 4 and h.ram_r32(LIT_V) == P + V_OFF
+    assert rsite()[:3] == OUR_R3 and h.ram_r32(R_SITE + 6) == P + R_OFF and h.ram_r32(P + GADDR_OFF) == 0
     changed = {ad for ad, v in before.items() if r16(ad) != v}
-    assert changed <= {x + d for x in LITS for d in (0, 2)}, [hex(x) for x in sorted(changed)]
-    print("  ok 1: hooked: 4 literals -> T48 %08x (blob %d bytes at P=%08x), no OS code changed" % (P + T_OFF, len(BLOB) * 2, P))
+    allowed = {x + d for x in LITS + [LIT_V] for d in (0, 2)} | set(range(R_SITE, R_SITE + 10, 2))
+    assert changed <= allowed, [hex(x) for x in sorted(changed)]
+    # fake OCTNOTES v1 (blob header + its patch B) -> status 1, GADDR = its G
+    h.ram_w32(POCT, OCT_MAGIC); h.ram_w32(POCT + 4, OCT_VER)
+    for k, w in enumerate([0xD201, 0x422B, 0x0009, 0x0009]): h.ram_w16(OCT_SITE + 2 * k, w)
+    h.ram_w32(OCT_SITE + 8, POCT + OCT_S)
+    t.fire(CHECK_EVERY + 1)
+    assert h.ram_r32(STATUS) == 1 and h.ram_r32(P + GADDR_OFF) == POCT + OCT_G
+    print("  ok 1: hooked: 4 translator literals -> T48, voice literal -> V, recorder site -> R (blob %d bytes);"
+          " without OCTNOTES 'ON  no OCTNOTES', with it GADDR = its G" % (len(BLOB) * 2))
 
-    # 2. the live press/release call site 0x884B7AB6..0x884B7ABC with the real OS translator vs T48
+    # 2. the live press/release call site with the real OS translator vs T48
     SEQ, PROG, FR = 0x88350000, 0x88360000, 0x88370000
     h.ram_w32(SEQ + SEQ_PROG, PROG)
     for i in range(48): e.wr(PROG + PAD2NOTE + i, 35 + i, 1)
+    D = P + D_OFF
     def call(lit_val, on, apad, typ, T, pad48, vel):
         h.ram_w32(0x884B7C6C, lit_val)
         e.wr(S_OBJ + 8, on, 4); e.wr(S_OBJ + 12, apad, 1); e.wr(S_OBJ + 16, typ, 4); e.wr(S_OBJ + 20, T & 0xFF, 1)
         e.wr(FR + 24, pad48, 1); e.wr(FR + 28, vel, 1); e.wr(FR + 32, 0xEE, 1); e.wr(FR + 36, 0xAA, 1); e.wr(FR + 40, 0xBB, 1)
-        e.wr(FR, FR + 36, 4); e.wr(FR + 4, FR + 40, 4)
+        e.wr(FR, FR + 36, 4); e.wr(FR + 4, FR + 40, 4); e.wr(D, 0x0000EE01, 4)
         regs = [0x33330000 + i for i in range(16)]
         regs[4] = SEQ; regs[5] = FR + 24; regs[6] = FR; regs[7] = FR + 32; regs[15] = FR
         e.r = regs[:]; e.pc = 0x884B7AB6; e.pr = 0xDEADBEEE; e.maxsteps = 5000
         assert e.run(stop_pc=0x884B7ABC), "call site did not come back"
         for i in range(8, 16): assert e.r[i] == regs[i], "r%d changed" % i
-        return tuple(e.rd(FR + o, 1) for o in (24, 28, 32, 36, 40))      # pad, vel, note, type, value
+        return tuple(e.rd(FR + o, 1) for o in (24, 28, 32, 36, 40)), tuple(e.rd(D + k, 1) for k in range(3))
     OURS = P + T_OFF
     n = 0
     for on in (0, 1):
         for typ in (0, 1):
             for apad in (0, 5, 13, 47):
-                for T in (-12, -3, 0, 7):
+                for T in (-12, -3, 0, 7, 12):
                     for pad48 in range(48):
                         for vel in (0, 100):
-                            os_r = call(TRANS, on, apad, typ, T, pad48, vel)
-                            our = call(OURS, on, apad, typ, T, pad48, vel)
-                            if on and typ == 0:
-                                want = (apad, VTAB[pad48] if vel else 0, 35 + apad, 0 if vel else 0xAA, 0 if vel else 0xBB)
-                                assert our == want, (on, typ, apad, T, pad48, vel, our, want, os_r)
-                                if vel: assert os_r[1] == 127 * (pad48 % 12 + 1) // 12   # stock = 12 steps (HW-measured)
+                            os_r, _ = call(TRANS, on, apad, typ, T, pad48, vel)
+                            our, d = call(OURS, on, apad, typ, T, pad48, vel)
+                            if not on:
+                                assert our == os_r and d == (1, 0xEE, 0), (our, os_r, d)
+                            elif not vel:
+                                assert our == (apad, 0, 35 + apad, 0xAA, 0xBB) == os_r and d == (0, 0xEE, 0), (our, os_r, d)
+                            elif typ == 0:
+                                assert our == (apad, VTAB[pad48], 35 + apad, 0, 0) and d == (0, 0xEE, 0), (our, d)
                             else:
-                                assert our == os_r, (on, typ, apad, T, pad48, vel, our, os_r)
+                                s = pad48 - apad % 12 + T; o, rest = split(s)
+                                assert our == (apad, vel, 35 + apad, 0, (rest * 10) & 0xFF), (apad, T, pad48, our, s)
+                                assert d == (o & 0xFF, 35 + apad, 1), (apad, T, pad48, d, s)
+                                if pad48 < 12 and -12 <= s <= 12: assert our == os_r      # bank A, in range = stock
                             n += 1
     h.ram_w32(0x884B7C6C, OURS)
-    print("  ok 2: %d calls through the real call site: Velo = 48 steps over A01..D12 (%d..%d), pad/note = assigned pad,"
-          " release untouched; 12 LEVELS off and Tune exactly as the OS" % (n, VTAB[0], VTAB[-1]))
+    print("  ok 2: %d calls through the real call site: Velo 48 steps; Tune s = k48 - pad%%12 + T split into tune byte"
+          " + octave (bank A in range = stock bytes), pending for the recorder; off / release as the OS" % n)
 
-    # 3. DO IT = off: literals back to the OS, blob stays; DO IT again = on
+    # 3. recorder: run the real 0x884B9E3A..0x884B9E4C with the R patch
+    EV = 0x88380000; ST = 0x88390000
+    def rec(note, F, L, LN):
+        for k in range(16): e.wr(EV + k, 0x77, 1)
+        e.wr(EV + 6, note, 1); e.wr(ST + 44, 0x33, 1); e.wr(D, (L & 0xFF) | (LN << 8) | (F << 16), 4)
+        regs = [0x44440000 + i for i in range(16)]; regs[13] = EV; regs[15] = ST
+        e.r = regs[:]; e.pc = 0x884B9E3A; e.pr = 0xDEADBEEE; e.maxsteps = 500
+        assert e.run(stop_pc=0x884B9E4C), "recorder did not come back"
+        for i in (1, 3, 4, 5, 6, 8, 9, 10, 11, 12, 13, 14, 15): assert e.r[i] == regs[i], "r%d changed" % i
+        assert e.rd(EV + 11, 1) == 0x33 and [e.rd(EV + k, 1) for k in (13, 14, 15)] == [0, 0, 0]
+        return sgn(e.rd(EV + 12, 1)), e.rd(D + 2, 1)
+    assert rec(40, 1, 2, 40) == (2, 0) and rec(40, 1, -3, 40) == (-3, 0)
+    assert rec(40, 0, 2, 40) == (0, 0) and rec(41, 1, 2, 40) == (0, 1)
+    print("  ok 3: recorder: +0x0C = octave only for the pending note (then consumed), else 0; +0x0B as the OS, "
+          "registers except r0/r2 untouched")
+
+    # 4. live voice trigger: run 0x884B7B5E..0x884B7B64 with a probe trigger that records G and its stack/args
+    PROBE = 0x88310000; G = POCT + OCT_G
+    def probe(s):
+        s.movl_pool(G, 1); s.movl_ld(1, 0); s.movl_pool(PROBE, 1); s.movl_st(0, 1)
+        s.movl_ld(15, 0); s.movl_st_disp(0, 4, 1)
+        s.movl_st_disp(4, 8, 1); s.movl_st_disp(5, 12, 1); s.movl_st_disp(6, 16, 1); s.movl_st_disp(7, 20, 1)
+        s.rts(); s.mov_imm(0x5A, 0)
+    t.stub(TRIG, probe)
+    def live(L, gaddr=G):
+        h.ram_w32(P + GADDR_OFF, gaddr); e.wr(D, L & 0xFF, 1); e.wr(G, 0x77777777, 4)
+        STK = 0x88340000; e.wr(STK, 0xC0FFEE11, 4)
+        regs = [0x55550000 + i for i in range(16)]; regs[15] = STK; regs[4] = 0x8848CD78; regs[1] = 0x12
+        e.r = regs[:]; e.pc = 0x884B7B5E; e.pr = 0xDEADBEEE; e.maxsteps = 2000
+        assert e.run(stop_pc=0x884B7B64), "live press did not get back after the voice trigger"
+        for i in range(8, 16): assert e.r[i] == regs[i], "r%d changed" % i
+        assert e.r[0] == 0x5A and e.rd(PROBE + 4, 4) == 0xC0FFEE11 and e.rd(PROBE + 20, 4) == 0x12
+        assert e.rd(PROBE + 8, 4) == 0x8848CD78
+        return sgn(e.rd(PROBE, 4), 32), e.rd(G, 4)
+    for L, want in ((0, 0), (1, 1200), (2, 2400), (-1, -1200), (3, 3600), (4, 3600), (-5, -3600)):
+        g, after = live(L); assert g == want and (gaddr_after := after) in (0,), (L, g, after)
+    g, after = live(2, 0); assert g == 0x77777777 - (1 << 32) or g == 0x77777777, g      # no OCTNOTES: G untouched
+    h.ram_w32(P + GADDR_OFF, G)
+    print("  ok 4: live voice trigger: OCTNOTES' G = octave*1200 (clamped -3..+3) during the call, 0 after; stack,"
+          " r4-r7 and r8-r15 as the OS left them; without OCTNOTES G is left alone")
+
+    # 5. DO IT = off: everything back to the OS bytes, blob stays; DO IT again = on
     t.open(); t.doit(); t.fire(2)
-    assert h.ram_r32(STATUS) == 2 and lits() == [TRANS] * 4 and t.label(STL, 16).rstrip() == TEXTS[2]
-    assert all(r16(ad) == v for ad, v in before.items()) and h.ram_r32(P) == MAGIC
+    assert h.ram_r32(STATUS) == 2 and lits() == [TRANS] * 4 and h.ram_r32(LIT_V) == TRIG and rsite() == ORIG_R
+    assert t.label(STL, 16).rstrip() == TEXTS[2] and all(r16(ad) == v for ad, v in before.items())
     t.doit(); t.fire(2)
     assert h.ram_r32(STATUS) == 1 and lits() == [OURS] * 4 and t.label(STL, 16).rstrip() == TEXTS[1]
-    print("  ok 3: DO IT off -> OS bytes exactly back (blob kept); DO IT on -> hooked again; label follows")
+    print("  ok 5: DO IT off -> OS bytes exactly back (blob kept); DO IT on -> hooked again; label follows")
 
-    # 4. stale blob version -> unhook, then re-hook (page closed)
-    h.ram_w32(P + 4, 99); t.close(); t.fire(CHECK_EVERY + 1)
-    assert h.ram_r32(STATUS) == 2 and lits() == [TRANS] * 4
+    # 6. v1 blob (the add-on before Tune) hooked -> unhook, re-hook with v2
+    h.ram_w32(P + 4, 1); t.close(); t.fire(CHECK_EVERY + 1)
+    assert h.ram_r32(STATUS) == 2 and lits() == [TRANS] * 4 and rsite() == ORIG_R
     t.fire(CHECK_EVERY + 1)
     assert h.ram_r32(STATUS) == 1 and h.ram_r32(P + 4) == VERSION and lits() == [OURS] * 4
-    print("  ok 4: stale blob version -> unhooked, then re-hooked with the current one (from inactive)")
+    print("  ok 6: old blob version -> unhooked, then re-hooked with v2 (from inactive)")
 
-    # 5. half state (one literal back) -> all back, then hooked; unknown literal / OS words -> OS MISMATCH
-    h.ram_w32(LITS[2], TRANS); t.fire(CHECK_EVERY + 1); assert lits() == [TRANS] * 4
+    # 7. half states and unknown bytes
+    h.ram_w32(LIT_V, TRIG); t.fire(CHECK_EVERY + 1); assert lits() == [TRANS] * 4 and rsite() == ORIG_R
     t.fire(CHECK_EVERY + 1); assert h.ram_r32(STATUS) == 1
     h.ram_w32(LITS[1], 0x12345678); t.fire(CHECK_EVERY + 1)
     assert h.ram_r32(STATUS) == 3 and h.ram_r32(LITS[1]) == 0x12345678 and h.ram_r32(LITS[0]) == OURS
     h.ram_w32(LITS[1], OURS); t.fire(CHECK_EVERY + 1); assert h.ram_r32(STATUS) == 1
-    h.ram_w16(TRANS + 20, 0x1234); t.fire(CHECK_EVERY + 1)
-    assert h.ram_r32(STATUS) == 3 and lits() == [OURS] * 4
-    h.ram_w16(TRANS + 20, SIGW[10]); t.fire(CHECK_EVERY + 1); assert h.ram_r32(STATUS) == 1
-    print("  ok 5: half-done hook repaired; unknown literal or OS words -> OS MISMATCH, nothing written")
+    t.open(); t.doit(); t.fire(2); assert h.ram_r32(STATUS) == 2
+    h.ram_w16(R_SITE + 4, 0x1234); t.doit(); t.fire(2)
+    assert h.ram_r32(STATUS) == 3 and lits() == [TRANS] * 4 and r16(R_SITE + 4) == 0x1234
+    h.ram_w16(R_SITE + 4, ORIG_R[2]); t.fire(CHECK_EVERY + 1); assert h.ram_r32(STATUS) == 1
+    print("  ok 7: half-done hooks repaired; unknown literal or OS words -> OS MISMATCH, nothing written")
+
+    L = pg.a.labels
+    n_on = (L['lv_m1'] - L['lv_m0']) // 2; n_off = (L['lv_m3'] - L['lv_m2']) // 2
+    assert n_on < 40 and n_off < 40, (n_on, n_off)
+    print("  ok 8: interrupts blocked for %d instructions (hook) / %d (unhook)" % (n_on, n_off))
 
 if __name__ == '__main__':
     here = os.path.dirname(os.path.abspath(__file__))
