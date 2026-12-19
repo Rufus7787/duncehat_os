@@ -12,6 +12,13 @@ them rebuild events field by field, which would drop it).
     python octave_probe.py check "SAVE+LOAD"   the same, and the result goes into octave_probe_log.md with that label
     python octave_probe.py clear         put 00 00 back in every marked note (the MPC doesn't care either way)
 
+With the OCTNOTES add-on (sdk/addons/wav_octnotes.py, MODE -> OTHER -> "Octave Notes"):
+    python octave_probe.py status        are the hooks in? (reads the note player's literal 0x884B6550)
+    python octave_probe.py octave 1      first note of the current sequence: +0x0C = +1 (one octave up)
+    python octave_probe.py octave -2 4   first note on track 04: two octaves down
+    python octave_probe.py octave 1 4 --all    every note on track 04 (easy to hear); `clear` puts them all back to 0
+    Listen test: octave 1 -> play: that note one octave higher? OFF on the page -> normal again, ON -> higher again.
+
 Close duncehat.py first (one MIDI user). Only RAM is written (POKE), like every edit in the app.
 
 Test plan (write down what `check` says after each step):
@@ -32,6 +39,8 @@ sys.path.insert(0, HERE)
 from seq_probe import MidiPeek, P              # noqa: E402
 
 CURSEQ, EV_OFF, EV, END = 0x8847CBC8, 0x1C10, 16, 0x7FFFFFFF
+LIT_A, TRIG, OCT_MAGIC = 0x884B6550, 0x884C2E1A, b"OCT1"      # see sdk/addons/wav_octnotes.py
+W_OFF = 8                                                   # wrapper offset inside the parked blob
 MARK = bytes([0x5A, 0xA5])
 STATE = os.path.join(HERE, "octave_probe.json")
 LOG = os.path.join(HERE, "octave_probe_log.md")
@@ -74,13 +83,47 @@ def show(e):
     return f"tick {tick:6d}  track {track:02d}  note {note:3d}  vel {vel:3d}  spare {e[12:16].hex(' ')}"
 
 
+def hook_status(mpc):
+    """'ON (blob v1 at 0x...)', 'OFF (stock literal)' or 'UNKNOWN literal 0x...'"""
+    lit = struct.unpack("<I", mpc.peek(LIT_A, 4))[0]
+    if lit == TRIG:
+        return "OFF (stock voice-trigger literal: add-on not loaded, or switched OFF)"
+    head = mpc.peek(lit - W_OFF, 8)
+    if head[:4] == OCT_MAGIC:
+        return f"ON (blob v{struct.unpack_from('<I', head, 4)[0]} at 0x{lit - W_OFF:08X})"
+    return f"UNKNOWN literal 0x{lit:08X}"
+
+
 def main():
     cmd = sys.argv[1] if len(sys.argv) > 1 else ""
-    if cmd not in ("set", "check", "clear"):
+    if cmd not in ("set", "check", "clear", "status", "octave"):
         sys.exit(__doc__)
     mpc = Mpc()
+    if cmd == "status":
+        print("OCTNOTES hooks:", hook_status(mpc))
+        return
     _blk, evs = events(mpc)
     notes = [(a, e) for a, e in evs if e[5] == 0x90]
+    if cmd == "octave":
+        args = [x for x in sys.argv[2:] if x != "--all"]
+        every = "--all" in sys.argv
+        if not args:
+            sys.exit("octave N [track] [--all]   (N = -3..+3)")
+        octv = int(args[0])
+        if not -3 <= octv <= 3:
+            sys.exit("the add-on plays -3..+3 (bigger values are clamped): use -3..+3")
+        want = int(args[1]) if len(args) > 1 else None
+        pick = [(a, e) for a, e in notes if want is None or e[4] == want]
+        if not pick:
+            sys.exit("no note found" + (f" on track {want:02d}" if want else ""))
+        if not every:
+            pick = pick[:1]
+        print("OCTNOTES hooks:", hook_status(mpc))
+        for a, e in pick:
+            mpc.poke(a + 12, bytes([octv & 0xFF]))
+        back = mpc.peek(pick[0][0], 16)
+        print(f"{len(pick)} note(s) set to octave {octv:+d}; first:", show(back))
+        return
     if cmd == "set":
         want = int(sys.argv[2]) if len(sys.argv) > 2 else None
         pick = next(((a, e) for a, e in notes if want is None or e[4] == want), None)
