@@ -29,10 +29,11 @@ from PySide6.QtWidgets import (QWidget, QVBoxLayout, QHBoxLayout, QComboBox, QSp
 from model import Note, NotesEdit, SetAttr, Pattern, PPQ
 import bisect
 
-from seqread import SeqReader, tune_of, tune_label, TUNE_MIN, TUNE_MAX
+from seqread import SeqReader, tune_of, tune_label, tune_min, tune_max
 from theme import C, qc, ui_font
 
-SNAPS = [("1/4", 96), ("1/8", 48), ("1/8T", 32), ("1/16", 24), ("1/16T", 16), ("1/32", 12), ("off", 1)]
+SNAPS = [("1/4", 96), ("1/8", 48), ("1/8T", 32), ("1/16", 24), ("1/16T", 16), ("1/32", 12), ("1/32T", 8), ("off", 1)]
+SWING_SNAPS = (48, 24, 12)  # swing works on straight 1/8, 1/16, 1/32 (like the MPC's Timing Correct)
 HEADER_W = 168
 RULER_H = 30
 ROW_MIN, ROW_MAX = 14, 44   # pad row height range (vertical zoom)
@@ -41,7 +42,7 @@ KEY_W = 96                  # piano roll: width of the keyboard's white keys (th
 ARROW_W = 24                # the ▸ / ▾ button at the right end of a pad name (unfold the 12 LEVELS tune rows)
 VEL_H = 84
 BANK_COLS = ["#e8c94a", "#45c8f5", "#9dff3a", "#ff7a5c"]
-ROLL_RANGE = 36             # piano roll: semitone rows +36 .. -36 (the pad tune field's limit; a note holds ±12)
+ROLL_RANGE = 36             # piano roll: semitone rows +36 .. -36 (a note holds ±12, ±36 with the OCTNOTES add-on)
 BLACK = {1, 3, 6, 8, 10}    # semitone (mod 12) of a black key; the pad's own pitch (0) is drawn as a C
 
 
@@ -144,6 +145,7 @@ class GridView(QWidget):
         self.scroll_x = 0.0            # in ticks
         self.scroll_y = 0              # in pixels
         self.snap = 24
+        self.swing = 50                # 50 = straight; 54..75 = every 2nd grid line later (MPC swing, SEQ + TRACK)
         self.sel = set()
         self.drag = None
         self.hover_note = None
@@ -164,6 +166,8 @@ class GridView(QWidget):
         self.hover_arrow = None        # pad whose ▸ / ▾ button the mouse is on
         self._lay = None               # cached row layout (see _layout)
         self.hide_muted = False        # SEQ + TRACK "hide muted": notes of muted MPC tracks not drawn
+        self.fold = False              # Fold (Ableton style): pads without notes get no row (see fold_hidden)
+        self._last_h = None            # content height at the last paint (fold / focus changes: scrollbar follows)
         self.vel_hint = "drag bars up/down\n(selected notes first)"
         self.setFocusPolicy(Qt.StrongFocus)
         self.setMouseTracking(True)
@@ -205,9 +209,9 @@ class GridView(QWidget):
 
     def tune_rows(self, pad):
         """Semitone rows of an unfolded pad, top to bottom: the tunes its notes use (and 0), one spare row above and
-        below so a note can be dragged further, kept inside TUNE_MIN..TUNE_MAX."""
+        below so a note can be dragged further, kept inside tune_min()..tune_max()."""
         tunes = {int(round(tune_of(n.level))) for n in self.pat.notes.values() if n.pad == pad} | {0}
-        hi, lo = min(TUNE_MAX, max(tunes) + 1), max(TUNE_MIN, min(tunes) - 1)
+        hi, lo = min(tune_max(), max(tunes) + 1), max(tune_min(), min(tunes) - 1)
         return list(range(hi, lo - 1, -1))
 
     def _layout(self):
@@ -223,21 +227,48 @@ class GridView(QWidget):
                 top = [-h] * (self.roll + 1) + [len(rows) * h] * (48 - self.roll)     # 49 entries
                 self._lay = {"key": key, "top": top, "rows": {self.roll: rows}}
             return self._lay
-        key = (id(self.pat), len(self.pat.notes), tuple(sorted(self.unfolded)), self.row_h)
+        key = (id(self.pat), len(self.pat.notes), tuple(sorted(self.unfolded)), self.row_h,
+               self.fold, self.focus_track, self.hide_muted)
         if self._lay is None or self._lay["key"] != key:
             top, y, rows = [], 0, {}
+            hidden = self.fold_hidden()
             for pad in range(48):
                 top.append(y)
+                if pad in hidden:                  # folded away: no height (its top = the next row's top)
+                    continue
                 y += self.row_h
                 if pad in self.unfolded:
                     rows[pad] = self.tune_rows(pad)
                     y += self.sub_h * len(rows[pad])
             top.append(y)
-            self._lay = {"key": key, "top": top, "rows": rows}
+            self._lay = {"key": key, "top": top, "rows": rows, "hidden": hidden}
         return self._lay
 
+    # ---- Fold: hide the pad rows that have no notes (Rufus 2026-12-19: B06..B10 '—' rows = most of the scrolling)
+    def fold_counts(self, n):
+        """Does note n keep its pad's row when folded? Here: every note you can see. (SEQ + TRACK: the highlighted
+        track's notes only.)"""
+        return True
+
+    def fold_hidden(self):
+        """Pads that get no row: Fold on, not in the piano roll, no counted note, not unfolded. No notes at all =
+        nothing hidden (an empty track still shows its 48 rows to draw in)."""
+        if not self.fold or self.roll is not None:
+            return frozenset()
+        used = {n.pad for n in self._shown_notes() if self.fold_counts(n)}
+        if not used:
+            return frozenset()
+        return frozenset(range(48)) - used - set(self.unfolded)
+
+    def _varrows(self):
+        """Rows not all the same height (unfolded tune rows or folded pads): go through the layout."""
+        return bool(self.unfolded) or (self.fold and self.roll is None)
+
+    def is_hidden(self, pad):
+        return pad in self._layout().get("hidden", ()) if self._varrows() else False
+
     def content_h(self):
-        return self._layout()["top"][48] if self.unfolded else 48 * self.row_h
+        return self._layout()["top"][48] if self._varrows() else 48 * self.row_h
 
     def block_h(self, pad):
         """Height of a pad's whole block (its row + its tune rows)."""
@@ -245,14 +276,14 @@ class GridView(QWidget):
         return lay["top"][pad + 1] - lay["top"][pad]
 
     def y_of(self, pad):
-        if not self.unfolded:
+        if not self._varrows():
             return RULER_H + pad * self.row_h - self.scroll_y
         return RULER_H + self._layout()["top"][max(0, min(48, pad))] - self.scroll_y
 
     def pad_of(self, y):
         if self.roll is not None:                       # piano roll: there is only one pad
             return self.roll
-        if not self.unfolded:
+        if not self._varrows():
             return int((y - RULER_H + self.scroll_y) // self.row_h)
         c = y - RULER_H + self.scroll_y
         top = self._layout()["top"]
@@ -277,11 +308,50 @@ class GridView(QWidget):
         t = max(rows[-1], min(rows[0], int(round(tune))))
         return self.y_of(pad) + self.row_h + self.sub_h * rows.index(t)
 
+    def line_step(self):
+        """Ticks between the grid's vertical lines: the snap, else a beat, else (zoomed far out) a bar."""
+        if self.grid_lines_shown():
+            return self.snap
+        return PPQ if PPQ * self.ppt >= 6 else PPQ * self.pat.beats
+
+    def grid_lines_shown(self):
+        """Are the snap's own lines drawn? Not when the grid is off, or when they'd be under 3 px apart."""
+        return self.snap > 1 and self.snap * self.ppt >= 3
+
+    def swung(self):
+        return self.swing != 50 and self.snap in SWING_SNAPS
+
     def snap_tick(self, t, mode="round"):
         s = self.snap
         if s <= 1:
             return int(round(t))
+        if self.swung():                 # MPC swing: lines at k * 2s and k * 2s + 2s * swing%
+            pair = 2 * s
+            off = int(round(pair * self.swing / 100))
+            k = int(t // pair)
+            cands = [(k - 1) * pair + off, k * pair, k * pair + off, (k + 1) * pair]
+            if mode == "round":
+                return int(min(cands, key=lambda c: (abs(c - t), c)))
+            return int(max(c for c in cands if c <= t))
         return int((round(t / s) if mode == "round" else int(t // s)) * s)
+
+    def line_ticks(self, t0, t1):
+        """Ticks of the grid's vertical lines from t0 to t1 (swung when swing is on)."""
+        step = self.line_step()
+        if step == self.snap and self.swung():
+            pair = 2 * step
+            off = int(round(pair * self.swing / 100))
+            k = max(0, int(t0) // pair)
+            while k * pair <= t1:
+                yield k * pair
+                if k * pair + off <= t1:
+                    yield k * pair + off
+                k += 1
+            return
+        t = (int(t0) // step) * step
+        while t <= t1:
+            yield t
+            t += step
 
     def note_rect(self, n):
         if n.pad in self.unfolded:
@@ -304,14 +374,14 @@ class GridView(QWidget):
         """Vertical zoom (row height) by factor f; the pad at screen y (default: the middle) stays where it is."""
         y = self.grid_rect().center().y() if y is None else y
         pad = max(0, min(47, self.pad_of(y)))
-        frac = (y - self.y_of(pad)) / max(1, self.block_h(pad) if self.unfolded else self.row_h)
+        frac = (y - self.y_of(pad)) / max(1, self.block_h(pad) if self._varrows() else self.row_h)
         lo = ROLL_ROW_MIN if self.roll is not None else ROW_MIN
         new = max(lo, min(ROW_MAX, int(round(self.row_h * f))))
         if new == self.row_h:
             new = max(lo, min(ROW_MAX, self.row_h + (1 if f > 1 else -1)))
         self.row_h = new
         self._lay = None
-        h = self.block_h(pad) if self.unfolded else self.row_h
+        h = self.block_h(pad) if self._varrows() else self.row_h
         self.scroll_y += self.y_of(pad) + frac * h - y
         self._clamp()
         self._sync_bars()
@@ -361,6 +431,14 @@ class GridView(QWidget):
         self.update()
 
     def visible_notes(self):
+        notes = self._shown_notes()
+        if not self.fold or self.roll is not None:      # Fold off, or the piano roll (never folded)
+            return notes
+        hidden = self._layout().get("hidden", ())      # folded pads: their notes have no row, so no note either
+        return [n for n in notes if n.pad not in hidden] if hidden else notes
+
+    def _shown_notes(self):
+        """The notes to draw before Fold: the piano roll's pad / track, minus muted tracks when hide muted is on."""
         notes = self.pat.sorted()
         if self.roll is not None:                       # piano roll: this pad, the highlighted track
             notes = [n for n in notes if n.pad == self.roll and (self.focus_track is None or n.track == self.focus_track)]
@@ -444,6 +522,11 @@ class GridView(QWidget):
     def paintEvent(self, _):
         if not self.drag:
             self._lay = None                     # notes may have changed: lay the rows out again
+            h = self.content_h()
+            if h != self._last_h:                # fold / highlighted track / hide muted changed the rows
+                self._last_h = h
+                self._clamp()
+                self._sync_bars()
         tuned = self.tuned_pads()
         p = QPainter(self)
         p.setRenderHint(QPainter.Antialiasing)
@@ -458,9 +541,14 @@ class GridView(QWidget):
         first = max(0, self.pad_of(RULER_H))
         last = min(47, self.pad_of(g.bottom()))
         bank_now = self.link.bank
+        prev_band = None
         for pad in range(first, last + 1):
+            if self.is_hidden(pad):
+                continue
             y = self.y_of(pad)
             band = pad // 12
+            new_band = band != prev_band
+            prev_band = band
             base = QColor("#141417") if (pad % 2) else QColor("#17171b")
             if band == bank_now:
                 base = base.lighter(112)
@@ -472,12 +560,12 @@ class GridView(QWidget):
                 sub = QColor("#1d1d22") if t == 0 else QColor("#0f0f12") if k % 2 else QColor("#121215")
                 if self.roll is not None:                 # piano roll: black-key rows darker, like FL Studio
                     sub = QColor("#22222a") if t == 0 else QColor("#121216") if t % 12 in BLACK else QColor("#1a1a20")
-                    if not TUNE_MIN <= t <= TUNE_MAX:     # a note can't hold this much tune: hear it, can't write it
+                    if not tune_min() <= t <= tune_max():  # a note can't hold this much tune: hear it, can't write it
                         sub = sub.darker(170)
                 p.fillRect(QRectF(HEADER_W, yy, g.width(), self.sub_h), sub)
                 if t % 12 == 0:
                     p.fillRect(QRectF(HEADER_W, yy, g.width(), 1), QColor(BANK_COLS[band]).darker(260))
-            if pad % 12 == 0:
+            if pad % 12 == 0 or (new_band and self.fold and pad != first):   # bank line (folded: at its first row)
                 p.fillRect(QRectF(0, y, self.width(), 1.5), QColor(BANK_COLS[band]).darker(170))
         # out-of-pattern area
         xe = self.x_of(length)
@@ -488,11 +576,9 @@ class GridView(QWidget):
             lx0, lx1 = self.x_of(self.loop[0]), self.x_of(self.loop[1])
             p.fillRect(QRectF(lx0, RULER_H, lx1 - lx0, g.height()), QColor(234, 208, 79, 14))
         # vertical lines
-        step = self.snap if self.snap > 1 else 6
-        while step * self.ppt < 6:
-            step *= 2
-        t = (int(self.scroll_x) // step) * step
-        while t <= min(length, self.tick_of(self.width())):
+        # Grid lines = exactly the snap (Rufus 2026-12-19: 1/32 showed 1/16 lines, "off" still showed lines: the old
+        # code doubled the step until lines were 6 px apart). Too close to draw, or Grid off: only beats (and bars).
+        for t in self.line_ticks(self.scroll_x, min(length, self.tick_of(self.width()))):
             x = self.x_of(t)
             if x >= HEADER_W:
                 if t % bar == 0:
@@ -502,7 +588,6 @@ class GridView(QWidget):
                 else:
                     p.setPen(QPen(QColor("#232328"), 1.0))
                 p.drawLine(QPointF(x, RULER_H), QPointF(x, g.bottom()))
-            t += step
         # notes
         for n in self.visible_notes():
             r = self.note_rect(n)
@@ -562,6 +647,8 @@ class GridView(QWidget):
             if self.roll is not None:
                 self._paint_keys(p, g)
                 break
+            if self.is_hidden(pad):
+                continue
             y = self.y_of(pad)
             band = pad // 12
             r = QRectF(0, y, HEADER_W - 1, self.row_h)
@@ -569,7 +656,7 @@ class GridView(QWidget):
             if hot:
                 a = max(0, 1 - (now - self.flash[pad]) / 0.35)
                 p.fillRect(r, QColor(234, 208, 79, int(120 * a)))
-            p.fillRect(QRectF(0, y + 2, 3, (self.block_h(pad) if self.unfolded else self.row_h) - 4),
+            p.fillRect(QRectF(0, y + 2, 3, (self.block_h(pad) if self._varrows() else self.row_h) - 4),
                        QColor(BANK_COLS[band]))
             p.setPen(QColor(BANK_COLS[band]) if band == bank_now else QColor(C["text_dim"]))
             p.setFont(ui_font(11, True))
@@ -702,7 +789,7 @@ class GridView(QWidget):
             y = self.y_of_tune(self.roll, t)
             if y + h < RULER_H or y > g.bottom():
                 continue
-            far = not TUNE_MIN <= t <= TUNE_MAX
+            far = not tune_min() <= t <= tune_max()
             down = t in self.roll_down
             white = QColor(C["accent"]) if down else QColor("#b9b6ad") if far else QColor("#e9e6dd")
             p.fillRect(QRectF(x0, y, KEY_W, h), white)

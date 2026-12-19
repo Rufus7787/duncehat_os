@@ -58,6 +58,7 @@ class VirtualMPC:
         self.bank = 0
         self.page = "MAIN"
         self.mem = {}                    # bytes written with POKE
+        self.tc_word = (2 << 13) | (50 << 6)     # Timing Correct 1/16, swing 50% (P.TC_WORD)
         self.menu_keys_off = False
         self.field = 1               # MAIN: 0 = bar, 1 = tempo, 2 = sequence
         self.list_pos = 0
@@ -264,6 +265,9 @@ class VirtualMPC:
                     v = (nib[2 * k] << 4) | nib[2 * k + 1]
                     if self.seq_addr <= addr + k < self.seq_addr + len(self.seq_blk):
                         self.seq_blk[addr + k - self.seq_addr] = v      # writes into the sequence (mute...)
+                    elif P.TC_WORD <= addr + k < P.TC_WORD + 2:
+                        sh = 8 * (addr + k - P.TC_WORD)
+                        self.tc_word = (self.tc_word & ~(0xFF << sh)) | (v << sh)
                     elif P.PROG_BASE <= addr + k < P.PROG_BASE + len(self.prog):
                         self.prog[addr + k - P.PROG_BASE] = v           # writes into program #0 (pad panel)
                     else:
@@ -370,6 +374,11 @@ class VirtualMPC:
 
     def peek(self, addr, n):
         import seqread
+        if addr == seqread.LIT_A:                          # note player's voice-trigger literal: stock, or the
+            lit = 0x88F5FC08 if getattr(self, "octnotes", False) else seqread.TRIG    # OCTNOTES wrapper (test flag)
+            return list(lit.to_bytes(4, "little"))[:n]
+        if getattr(self, "octnotes", False) and addr == 0x88F5FC00:
+            return list(seqread.OCT_MAGIC + (1).to_bytes(4, "little"))[:n]
         if addr == seqread.CURSEQ:
             return list(self.seq_addr.to_bytes(4, "little"))[:n]
         if addr == 0x8847CBD0:                               # play pointer: next event to play
@@ -402,6 +411,8 @@ class VirtualMPC:
             return b[:n]
         if addr == P.PROG_IDX:
             return [0, 0][:n]
+        if P.TC_WORD <= addr < P.TC_WORD + 2:
+            return ([self.tc_word & 0xFF, self.tc_word >> 8][addr - P.TC_WORD:] + [0] * n)[:n]
         if P.NEXT_SEQ <= addr < P.NEXT_SEQ + 2:
             q = self.next_seq or 0
             return ([q & 0xFF, q >> 8][addr - P.NEXT_SEQ:] + [0] * n)[:n]

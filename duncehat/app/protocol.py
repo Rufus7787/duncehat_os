@@ -106,6 +106,23 @@ CUR_SEQ = 0x881D3B86
 # 0 = nothing queued. Set by the OS's 884B8620 (skips empty sequences; 0 = cancel), used and cleared at the loop end
 # by the sequencer (884B695C: calls the select-sequence function 884B7E5C with it).
 NEXT_SEQ = 0x8847CBF0
+# MPC Timing Correct + Swing (the [TIMING CORRECT] window; one global setting, not per sequence). Firmware RE
+# 2026-12-19: OS parameter 0x10019 / 0x1001A, getter 0x884F1C22 -> settings object 0x884BF7B0() = 0x88483F88,
+# u16 at +0x1A: bits 13-15 = TC index 0..6, bits 6-12 = swing 50..75 (setter 0x884F14D4 clamps to those).
+TC_WORD = 0x88483FA2
+TC_TICKS = [48, 32, 24, 16, 12, 8, 1]  # index -> ticks: 1/8, 1/8(3), 1/16, 1/16(3), 1/32, 1/32(3), OFF
+SWING_TICKS = (48, 24, 12)            # swing only works with 1/8, 1/16, 1/32 (manual)
+
+
+def tc_unpack(word):
+    """(ticks, swing) of the TC word, or None when it doesn't look like one."""
+    idx, swing = word >> 13, (word >> 6) & 0x7F
+    return (TC_TICKS[idx], swing) if idx < len(TC_TICKS) and 50 <= swing <= 75 else None
+
+
+def tc_pack(word, ticks, swing):
+    """The TC word with another TC / swing; the other bits (0-5) as they were."""
+    return (word & 0x003F) | (max(50, min(75, int(swing))) << 6) | (TC_TICKS.index(ticks) << 13)
 
 
 # ------------------------------------------------------------------ number codecs

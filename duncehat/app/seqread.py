@@ -35,9 +35,13 @@ MUTE_BIT = 0x80
 PEEK_MAX = 32
 # Where the fields sit inside one 16-byte note event (see EVENT_FMT): live note edits write only these bytes.
 EV_FIELDS = {"tick": (0, 4), "track": (4, 1), "type": (5, 1), "note": (6, 1), "vel": (7, 1), "len": (8, 2),
-             "level": (0x0B, 1)}
+             "level": (0x0B, 2)}
+# "level" = the u16 at +0x0B: low byte = 12 LEVELS tune (+0x0B), high byte = octave (+0x0C, OCTNOTES add-on). The two
+# bytes sit side by side, so every edit path that copies / compares / POKEs "level" carries the octave along. A normal
+# note has 0 there, so its level is the same small number as before.
 
-# u32 tick, u8 track, u8 type, u8 note, u8 vel, u16 length, u8 extra, u8 level (12 LEVELS tune), 4 bytes unknown
+# u32 tick, u8 track, u8 type, u8 note, u8 vel, u16 length, u8 extra, u8 level (12 LEVELS tune), 4 bytes "unknown":
+# the first is the OCTNOTES octave (+0x0C), the rest always 0 (133,794 notes in Rufus' backups)
 EVENT_FMT = "<IBBBBHBB4s"
 
 
@@ -142,18 +146,52 @@ def tempo_bytes(bpm):
 # semitone: (T + pad - 1) * 10. 0 = no offset (a normal note, or the level that lands on 0). Velo mode stores nothing
 # here (only the velocity). The byte can hold -12.8 .. +12.7 semitones; the app's rows go from -12 to +12.
 TUNE_MIN, TUNE_MAX = -12, 12
+# OCTNOTES add-on (sdk/addons/wav_octnotes.py, HW test pending): the sequencer adds +0x0C (signed, -3..+3) * 12
+# semitones on top. Only while its hooks are in does the MPC play that byte, so the app widens the range only then.
+OCT_MIN, OCT_MAX = -3, 3
+OCT_RANGE = 36                   # the voice engine's own limit: the OS clamps the whole pitch sum to 0..7200 cents
+OCT_ACTIVE = False               # set by the SEQ + TRACK page when it sees the hooks (LIT_A points at the 'OCT1' blob)
+LIT_A, TRIG, OCT_MAGIC, OCT_W_OFF = 0x884B6550, 0x884C2E1A, b"OCT1", 8
+
+
+def tune_min():
+    """Lowest pitch a note can be written with now: -36 with the OCTNOTES hooks in, else -12."""
+    return -OCT_RANGE if OCT_ACTIVE else TUNE_MIN
+
+
+def tune_max():
+    return OCT_RANGE if OCT_ACTIVE else TUNE_MAX
+
+
+def _s8(b):
+    b &= 0xFF
+    return b - 256 if b >= 128 else b
 
 
 def tune_of(level):
-    """The note's level byte (0..255 as read) -> tune offset in semitones (-12.8 .. +12.7)."""
-    level &= 0xFF
-    return (level - 256 if level >= 128 else level) / 10
+    """The note's level (u16 at +0x0B) -> pitch offset in semitones, as the MPC plays it: the tune byte / 10, plus
+    octave * 12 when the OCTNOTES hooks are in (the stock OS ignores +0x0C)."""
+    t = _s8(level) / 10
+    if OCT_ACTIVE:
+        t += 12 * max(OCT_MIN, min(OCT_MAX, _s8(level >> 8)))
+    return t
+
+
+def octave_of(level):
+    """The raw octave byte (+0x0C) of a level, signed."""
+    return _s8(level >> 8)
 
 
 def tune_byte(semis):
-    """Semitones -> the level byte (0..255), kept inside what the byte can hold."""
-    v = max(-128, min(127, int(round(semis * 10))))
-    return v & 0xFF
+    """Semitones -> level (u16: tune byte + octave byte). Within +-12 the octave stays 0, so such notes play the same
+    with or without the add-on; beyond that (only with OCTNOTES) the octave takes whole 12s and the tune byte the rest
+    (always within +-12): +13 -> octave 1 + tune 1, -30 -> octave -2 + tune -6."""
+    oct_ = 0
+    if OCT_ACTIVE and abs(semis) > TUNE_MAX:
+        oct_ = int((abs(semis) - TUNE_MAX + 11.999) // 12) * (1 if semis > 0 else -1)
+        oct_ = max(OCT_MIN, min(OCT_MAX, oct_))
+    v = max(-128, min(127, int(round((semis - 12 * oct_) * 10))))
+    return (v & 0xFF) | ((oct_ & 0xFF) << 8)
 
 
 def tune_label(level):
@@ -169,12 +207,13 @@ def parse_events(raw):
     """Event bytes -> (notes, skipped). notes = list of dicts; skipped = how many non-note events (SysEx...)."""
     notes, skipped = [], 0
     for off in range(0, len(raw) - EV_SIZE + 1, EV_SIZE):
-        tick, track, typ, note, vel, length, _extra, level, _rest = struct.unpack_from(EVENT_FMT, raw, off)
+        tick, track, typ, note, vel, length, _extra, level, rest = struct.unpack_from(EVENT_FMT, raw, off)
         if tick == END:
             break
         if typ != TYPE_NOTE:
             skipped += 1
             continue
+        level |= rest[0] << 8                         # +0x0C: OCTNOTES octave (see EV_FIELDS "level")
         notes.append({"tick": tick, "track": track, "note": note, "vel": vel, "len": length, "level": level,
                       "idx": off // EV_SIZE})          # event number: address = block + EV_OFF + EV_SIZE * idx
     return notes, skipped
@@ -207,7 +246,7 @@ def event_bytes(tick, track, note, vel, length, level=0):
     """A new 16-byte note event (for MIDI Screen v13 NOTE_ADD). The unknown bytes stay 0, like Open500's Grid Seq
     writes them (its notes play fine on the real MPC)."""
     return struct.pack(EVENT_FMT, tick, track, TYPE_NOTE, note, max(1, min(127, vel)), max(1, min(0xFFFF, length)),
-                       0, level, bytes(4))
+                       0, level & 0xFF, bytes([(level >> 8) & 0xFF, 0, 0, 0]))
 
 
 # ------------------------------------------------------------------ talking to the MPC

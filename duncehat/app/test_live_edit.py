@@ -80,6 +80,7 @@ def settle(secs):
 
 L = LK.Link(demo=True)
 page = SeqTrackPage(L)
+page.fold_btn.setChecked(False)     # these checks count on all 48 pad rows (Fold: test_note_select.py)
 page.resize(1400, 800)
 msgs, logs = [], []
 page.message.connect(msgs.append)

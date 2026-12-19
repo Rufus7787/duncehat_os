@@ -72,6 +72,7 @@ print("ok  tune byte: signed, 10 per semitone (0x50 = +8, 0xE2 = -3, 0x88 = -12)
 
 L = LK.Link(demo=True)
 page = SeqTrackPage(L)
+page.fold_btn.setChecked(False)     # these checks count on all 48 pad rows (Fold: test_note_select.py)
 page.resize(1400, 900)
 msgs, logs = [], []
 page.message.connect(msgs.append)

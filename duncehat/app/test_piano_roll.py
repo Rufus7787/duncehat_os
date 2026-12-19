@@ -197,6 +197,45 @@ assert new and new[0]["level"] == S.tune_byte(3) == 0x1E and new[0]["note"] == L
 assert grid.roll == PAD
 print(f"ok  4. double-click in +20 (darker) refused; in +3: new note, track 03, tune byte 0x1E; {logs[-1]!r}")
 
+# ---- 4b. OCTNOTES add-on hooked in on the MPC: the app sees it, +20 becomes writable (octave byte +0x0C = 1, tune +8)
+mpc.octnotes = True
+live._n = 0                                          # the app looks every 20th watch: make the next one look
+wait(lambda: S.OCT_ACTIVE, 20, "app sees the OCTNOTES hooks")
+assert "±36" in page.state.text(), page.state.text()
+free_t2 = next(t for t in range(0, live.length, 24) if all(e["tick"] != t for e in live.seq["notes"]))
+x2 = int(grid.x_of(free_t2) + 2)
+grid.scroll_y = grid.y_of_tune(PAD, 20) - RULER_H + grid.scroll_y - 40
+grid._clamp()
+grid.update()
+QTest.mouseDClick(grid, Qt.LeftButton, Qt.NoModifier, QPoint(x2, key_y(20)))
+wait(lambda: len(live.seq["notes"]) == n0 + 2 and live._sw is None, 15, "add in +20 row")
+settle(0.3)
+raw = blk()[S.EV_OFF:]
+new2 = [(k, e) for k, e in enumerate(S.parse_events(raw)[0]) if e["tick"] == free_t2 and e["track"] == 3]
+assert new2 and new2[0][1]["level"] == S.tune_byte(20) == 0x0150, new2
+ev = raw[new2[0][1]["idx"] * S.EV_SIZE:][:S.EV_SIZE]
+assert ev[0x0B] == 80 and ev[0x0C] == 1 and ev[0x0D:0x10] == bytes(3), ev.hex(" ")
+n20 = next(n for n in pad8() if n.tick == free_t2 and n.track == 3)
+assert grid.tune_at(grid.note_rect(n20).center().y()) == (PAD, 20)
+# drag it down 25 rows to -5: octave byte back to 0, tune -5 (one 2-byte POKE of +0x0B..+0x0C)
+r = grid.note_rect(n20)
+p0 = QPoint(int(r.center().x()), int(r.center().y()))
+p1 = QPoint(p0.x(), int(grid.y_of_tune(PAD, -5) + grid.row_h / 2))
+grid.scroll_y = grid.scroll_y        # (rows -5..+20 fit at 12 px)
+QTest.mousePress(grid, Qt.LeftButton, Qt.NoModifier, p0)
+for k in range(1, 11):
+    QTest.mouseMove(grid, QPoint(p0.x(), p0.y() + (p1.y() - p0.y()) * k // 10))
+    settle(0.01)
+QTest.mouseRelease(grid, Qt.LeftButton, Qt.NoModifier, p1)
+wait(lambda: live._sw is None and live._ew is None, 15, "retune -5")
+settle(0.4)
+ev = blk()[S.EV_OFF + new2[0][1]["idx"] * S.EV_SIZE:][:S.EV_SIZE]
+assert ev[0x0B] == S.tune_byte(-5) and ev[0x0C] == 0, ev.hex(" ")
+mpc.octnotes = False
+live._n = 0
+wait(lambda: not S.OCT_ACTIVE, 20, "app sees the hooks gone")
+print("ok  4b. OCTNOTES seen: +20 written as octave 1 + tune 8 (+0x0B 50, +0x0C 01); drag to -5 = octave 0; hooks gone seen")
+
 # ---- 5. Esc
 QTest.mousePress(grid, Qt.LeftButton, Qt.NoModifier, QPoint(30, key_y(4)))     # leave a key retuned
 wait(lambda: page.aud.cur == 4, what="retuned")
