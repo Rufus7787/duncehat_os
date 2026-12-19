@@ -4140,8 +4140,34 @@ class SeqTrackPage(QWidget):
         record the hit. force = the note menu's "Play it" (also with the checkbox off); right-click = silent."""
         if self.link.recording or (not force and (not self.audition_cb.isChecked() or self.grid._quiet)):
             return
-        self.link.play_pad_note(n.pad, n.vel, True)
-        QTimer.singleShot(150, lambda pad=n.pad: self.link.play_pad_note(pad, 0, False))
+        semis = int(round(S.tune_of(n.level)))
+        if not semis:                                   # a normal note: just hit the pad
+            self.link.play_pad_note(n.pad, n.vel, True)
+            QTimer.singleShot(150, lambda pad=n.pad: self.link.play_pad_note(pad, 0, False))
+            return
+        # A tuned note (12 LEVELS / OCTNOTES octave): a plain pad hit would sound at the pad's own pitch. Play it the
+        # way the piano roll keyboard does: retune the pad's layers by `semis`, hit, note-off, put the tune back.
+        self._aud_job = job = (n.pad, semis, max(1, n.vel))
+        if self.grid.roll is None or self.aud.pad != n.pad:
+            self.aud.select(n.pad)                      # reads the pad's layers first (a few PEEKs)
+        self._aud_wait(job, time.time() + 1.5)
+
+    def _aud_wait(self, job, until):
+        """Play the tuned audition once the pad is read; give up quietly after `until` or if a newer one came."""
+        if getattr(self, "_aud_job", None) is not job:
+            return
+        pad, semis, vel = job
+        if not (self.aud.ready and self.aud.pad == pad):
+            if time.time() < until:
+                QTimer.singleShot(20, lambda: self._aud_wait(job, until))
+            return
+        self.aud.press(semis, vel)
+        QTimer.singleShot(150, lambda: self._aud_off(job, semis))
+
+    def _aud_off(self, job, semis):
+        self.aud.release(semis, False)
+        if self.grid.roll is None:                      # outside the roll: never leave the pad retuned
+            self.aud.restore()
 
     def _show_selection(self):
         """Info line for several selected notes: how many, where, and the values (one value or 'mixed lo-hi')."""

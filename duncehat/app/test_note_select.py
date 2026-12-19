@@ -13,6 +13,7 @@ Checks:
     4. Shift+click / Ctrl+A: the info line sums up the selection ("N notes selected", "mixed lo–hi")
 """
 import os
+import struct
 import sys
 import time
 
@@ -25,9 +26,10 @@ from PySide6.QtWidgets import QApplication
 
 QStandardPaths.setTestModeEnabled(True)
 import link as LK
+import seqread as S
 
 app = QApplication(sys.argv)
-made, midi = [], []
+made, midi, tunes_at_on = [], [], []
 _orig_vt = LK.VirtualTransport
 
 
@@ -40,6 +42,8 @@ class SpyTransport(_orig_vt):
         if raw and raw[0] & 0xF0 in (0x80, 0x90):
             on = raw[0] & 0xF0 == 0x90 and raw[2] > 0
             midi.append(("on" if on else "off", raw[1], raw[2]))
+            if on:                                   # pad A09's layer-1 tune (cents) at that moment (step 3b)
+                tunes_at_on.append(struct.unpack_from("<h", self.mpc.prog, 0x18 + 8 * 0xA4 + 0x14)[0])
         super().send_bytes(raw)
 
 
@@ -190,6 +194,30 @@ L.rec = False
 assert not midi, midi
 print(f"ok  3. audition: click = note {note} velocity {n.vel} on the MPC, then note-off; off = silent; "
       "recording = silent")
+
+# ---- 3b. audition of a TUNED note (12 LEVELS on A09, track 03): the pad is retuned for the hit, then put back
+page._focus(3)
+settle(0.1)
+grid.scroll_y = 0
+grid._clamp()
+grid.update()
+settle(0.05)
+tn = next(x for x in grid.visible_notes() if x.pad == 8 and x.track == 3 and x.level
+          and grid.grid_rect().contains(grid.note_rect(x).center()))
+semis = int(round(S.tune_of(tn.level)))
+mpc = made[0]
+orig = struct.unpack_from("<h", mpc.prog, 0x18 + 8 * 0xA4 + 0x14)[0]
+settle(0.3)
+del midi[:], tunes_at_on[:]
+click(tn)
+wait(lambda: any(m[0] == "off" for m in midi), 3, "tuned note-off")
+wait(lambda: struct.unpack_from("<h", mpc.prog, 0x18 + 8 * 0xA4 + 0x14)[0] == orig and page.aud.idle(), 3, "tune back")
+assert midi[0][:2] == ("on", L.note_map[8]) and tunes_at_on[0] == orig + 100 * semis, (midi, tunes_at_on, orig, semis)
+print(f"ok  3b. tuned note ({semis:+d}): A09 retuned {orig} -> {tunes_at_on[0]} cents for the hit, note-off, put back")
+page._focus(t)                                       # back to step 3's track for the rest
+grid.scroll_y = 0
+grid._clamp()
+settle(0.3)
 
 # ---- 4. selection summary
 vis = [n for n in grid.visible_notes() if n.track == t and grid.grid_rect().contains(grid.note_rect(n).center())]

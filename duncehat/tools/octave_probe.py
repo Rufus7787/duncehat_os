@@ -17,6 +17,7 @@ With the OCTNOTES add-on (sdk/addons/wav_octnotes.py, MODE -> OTHER -> "Octave N
     python octave_probe.py octave 1      first note of the current sequence: +0x0C = +1 (one octave up)
     python octave_probe.py octave -2 4   first note on track 04: two octaves down
     python octave_probe.py octave 1 4 --all    every note on track 04 (easy to hear); `clear` puts them all back to 0
+    python octave_probe.py dump 3        every note on track 03 with all 16 bytes (compare an original with its copy)
     Listen test: octave 1 -> play: that note one octave higher? OFF on the page -> normal again, ON -> higher again.
 
 Close duncehat.py first (one MIDI user). Only RAM is written (POKE), like every edit in the app.
@@ -96,7 +97,7 @@ def hook_status(mpc):
 
 def main():
     cmd = sys.argv[1] if len(sys.argv) > 1 else ""
-    if cmd not in ("set", "check", "clear", "status", "octave"):
+    if cmd not in ("set", "check", "clear", "status", "octave", "dump"):
         sys.exit(__doc__)
     mpc = Mpc()
     if cmd == "status":
@@ -104,6 +105,17 @@ def main():
         return
     _blk, evs = events(mpc)
     notes = [(a, e) for a, e in evs if e[5] == 0x90]
+    if cmd == "dump":
+        want = int(sys.argv[2]) if len(sys.argv) > 2 else None
+        print("OCTNOTES hooks:", hook_status(mpc))
+        print("  tick   trk note vel  len  +0A +0B(tune) +0C(oct)   all 16 bytes")
+        for a, e in notes:
+            if want is None or e[4] == want:
+                tick, track, _t, note, vel, ln = struct.unpack_from("<IBBBBH", e)
+                tune = (e[11] - 256 if e[11] >= 128 else e[11]) / 10
+                octv = e[12] - 256 if e[12] >= 128 else e[12]
+                print(f"  {tick:6d}  {track:02d}  {note:3d} {vel:3d} {ln:5d}  {e[10]:02x}  {tune:+5.1f}     {octv:+d}       {e.hex(' ')}")
+        return
     if cmd == "octave":
         args = [x for x in sys.argv[2:] if x != "--all"]
         every = "--all" in sys.argv
