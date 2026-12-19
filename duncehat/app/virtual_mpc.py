@@ -85,6 +85,9 @@ class VirtualMPC:
         self.arena_pre = demo_arena(self.seq_addr - seqread.ARENA_LO)
         self.arena_post = b""            # blocks AFTER the open one (new / copied sequences go to the end of the chain)
         self.seq_dummy = False           # True = the MPC is on an unused number (pointer on the OS's empty template)
+        self.ms_version = P.TRACKOPS_VERSION     # MIDI Screen version it answers to PING (tests set 14 for the old path)
+        self.solo_switch = 0             # P.SOLO_SWITCH: the OS sets it when TRACK MUTE opens in SOLO mode, clears it
+        self.redraws = 0                 # TRACK_OP page redraws (tests)
         self.tempo = 92.0                # lives in the sequence header (+0x20, x10), like on the real MPC
         self.play_t0 = None
         # program #0 in "RAM", laid out like the real one (progedit.py / tools/prog_probe.py)
@@ -158,6 +161,41 @@ class VirtualMPC:
             name = (name[:m.start()] + str(int(m.group(1)) + 1).zfill(len(m.group(1)))) if m else name + "2"
             name = name[:S.NAME_MAX]
         return name
+
+    def track_op(self, body):
+        """MIDI Screen v15 TRACK_OP -> (status, bits). Same checks as the add-on (trk_subs) and the OS setters
+        0x884BC05E / 0x884BC0BA: bit 7 / bit 6 of track +0x29 plus the counters at +0x1F / +0x1E (only when the
+        bit really changes), the solo switch, then a redraw of the current page."""
+        import seqread as S
+        if len(body) != 7 or P.chk(body, 1, 6) != body[6]:
+            return P.NOTE_BAD, 0
+        op, t, val = body[3:6]
+        if val > 1:
+            return P.NOTE_BAD, 0
+        if self.seq_dummy:
+            return P.SEQ_EMPTY, 0
+        blk = self.seq_blk
+        if op in (P.TOP_MUTE, P.TOP_SOLO):
+            if not 1 <= t <= 48:
+                return P.NOTE_BAD, 0
+            off = S.TRACK_OFF + S.TRACK_SIZE * t + 0x29
+            bit, cnt = (0x80, S.MUTE_CNT_OFF) if op == P.TOP_MUTE else (0x40, S.SOLO_CNT_OFF)
+            if bool(blk[off] & bit) != bool(val):
+                blk[off] ^= bit
+                blk[cnt] = (blk[cnt] + (1 if val else -1)) & 0xFF
+        elif t:
+            return P.NOTE_BAD, 0
+        elif op == P.TOP_SWITCH:
+            self.solo_switch = val
+        elif op != P.TOP_REDRAW or val:
+            return P.NOTE_BAD, 0
+        self.redraws += 1
+        if self.page == "MUTE":                  # the OS redraws the page: the row shows the records now
+            self.mute_row = None
+        self.screen(force=True)
+        if op in (P.TOP_MUTE, P.TOP_SOLO):
+            return P.NOTE_OK, blk[S.TRACK_OFF + S.TRACK_SIZE * t + 0x29] >> 6
+        return P.NOTE_OK, 0
 
     def seq_op(self, body):
         """MIDI Screen v14 SEQ_OP -> (status, current number). Same checks, same order as the add-on (seq_subs)."""
@@ -253,7 +291,7 @@ class VirtualMPC:
                 self.on_event(P.num7(body, 3, 2), P.num7(body, 5, 2), P.num7(body, 7, 5))
                 self.sysex([P.OPEN500, P.EVENT_R, rid])
             elif cmd == P.PING:
-                self.sysex([P.OPEN500, P.PONG, rid, P.SEQOPS_VERSION])
+                self.sysex([P.OPEN500, P.PONG, rid, self.ms_version])
             elif cmd == P.CAPS:
                 b = [P.OPEN500, P.CAPS_R, rid, 1, 3, 7, 1, 10, 1, 11, 1]
                 self.sysex(b + [P.chk(b, 1, len(b))])
@@ -275,6 +313,10 @@ class VirtualMPC:
                 if addr == P.INPUT_OBJ + P.IN_CANCEL_ON:
                     self.menu_keys_off = True
                 self.sysex([P.OPEN500, P.POKE_R, rid])
+            elif cmd == P.TRACK_OP and self.ms_version >= P.TRACKOPS_VERSION:
+                st, bits = self.track_op(body)
+                b = [P.OPEN500, P.TRACK_OP_R, rid, st, bits, self.solo_switch & 0x7F]
+                self.sysex(b + [P.chk(b, 1, len(b))])
             elif cmd == P.SEQ_OP:
                 st, cur = self.seq_op(body)
                 b = [P.OPEN500, P.SEQ_OP_R, rid, st, cur & 0x7F]
@@ -381,6 +423,8 @@ class VirtualMPC:
             return list(seqread.OCT_MAGIC + (1).to_bytes(4, "little"))[:n]
         if addr == seqread.CURSEQ:
             return list(self.seq_addr.to_bytes(4, "little"))[:n]
+        if addr == P.SOLO_SWITCH:
+            return [self.solo_switch & 0xFF, 0][:n]
         if addr == 0x8847CBD0:                               # play pointer: next event to play
             return list(self._play_ptr().to_bytes(4, "little"))[:n]
         if self.seq_addr <= addr < self.seq_addr + len(self.seq_blk):
@@ -442,6 +486,13 @@ class VirtualMPC:
 
     # ---------------------------------------------------------------- the pretend OS
     def on_event(self, typ, code, data):
+        """Like the OS's TRACK MUTE page: opening it sets the solo switch to its mode (SOLO = on), leaving clears it."""
+        was = self.page
+        self._on_event(typ, code, data)
+        if was != self.page and "MUTE" in (was, self.page):
+            self.solo_switch = int(self.page == "MUTE" and getattr(self, "mute_solo", False))
+
+    def _on_event(self, typ, code, data):
         if typ == P.EV_WHEEL:
             delta = data - (1 << 32) if data & 0x80000000 else data
             self.on_wheel(delta)
@@ -523,7 +574,7 @@ class VirtualMPC:
             self.flash("Note repeat")
         elif name == "TRACK_MUTE":
             if self.page != "MUTE":
-                self.mute_row = "".join("M" if self.track_muted(n) else "." for n in range(1, 13))
+                self.mute_row = self._mute_row_text()
             self.page = "MUTE"
         elif name == "TAP_TEMPO":
             self.flash("Tap tempo")
@@ -674,7 +725,8 @@ class VirtualMPC:
         if p == "MUTE":
             # real field texts (firmware TrackMutePageBuilder): 'Track MUTE' / 'Track SOLO'; row = M muted, . plays
             # like the real OS: the row is drawn when the page is OPENED (pressing [TRACK MUTE] on it doesn't redraw)
-            row = getattr(self, "mute_row", None) or "".join("M" if self.track_muted(n) else "." for n in range(1, 13))
+            solo = getattr(self, "mute_solo", False)
+            row = getattr(self, "mute_row", None) or self._mute_row_text()
             return ("Track SOLO      " if getattr(self, "mute_solo", False) else "Track MUTE      ") + f"A:{row}  ", -1
         return f"{p:<16}" + "(virtual page)  ", -1
 
@@ -683,6 +735,17 @@ class VirtualMPC:
         import seqread
         off = seqread.TRACK_OFF + seqread.TRACK_SIZE * n + 0x29
         return off < len(self.seq_blk) and bool(self.seq_blk[off] & 0x80)
+
+    def _mute_row_text(self):
+        if getattr(self, "mute_solo", False):
+            return "".join("S" if self.track_soloed(n) else "." for n in range(1, 13))
+        return "".join("M" if self.track_muted(n) else "." for n in range(1, 13))
+
+    def track_soloed(self, n):
+        """Bit 6 of +0x29: in the solo selection (what the SOLO page shows; the real glyph is unknown)."""
+        import seqread
+        off = seqread.TRACK_OFF + seqread.TRACK_SIZE * n + 0x29
+        return off < len(self.seq_blk) and bool(self.seq_blk[off] & 0x40)
 
     def screen(self, force=False):
         now = time.perf_counter()

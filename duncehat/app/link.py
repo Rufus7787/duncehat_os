@@ -225,6 +225,8 @@ class LinkWorker(QThread):
             body = P.encode_note_move(r.rid, *r.args)
         elif r.kind == "seq_op":
             body = P.encode_seq_op(r.rid, *r.args)
+        elif r.kind == "track_op":
+            body = P.encode_track_op(r.rid, *r.args)
         else:
             return
         r.sent_at = time.perf_counter()
@@ -590,6 +592,16 @@ class Link(QObject):
     # (a lost reply + a second COPY could overwrite). The OS moves up to 1.6 MB of memory: allow 4 s.
     def seq_op(self, op, a, b, sel, tag):
         self._req("seq_op", (op, a, b, sel), tag, tries=1, timeout=4.0)
+
+    # MIDI Screen v15: mute / solo one track, the MPC's solo switch, page redraw (seqtrack.py). Setting a bit to the
+    # value it already has changes nothing in the OS, so one resend after a lost reply is harmless.
+    def track_op(self, op, track, val, tag):
+        self._req("track_op", (op, track, val), tag, tries=2, timeout=1.0)
+
+    @property
+    def track_ops(self):
+        """True when MIDI Screen on the MPC knows TRACK_OP (v15)."""
+        return (self.version or 0) >= P.TRACKOPS_VERSION
 
     def _subscribe(self):
         """MIDI Screen v11 publishes pad names, mixer and memory only while an app asks CAPS now and then."""

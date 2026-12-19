@@ -36,6 +36,15 @@ SEQ_STATUS = {NOTE_OK: "ok", NOTE_FULL: "the MPC's sequence memory is full", NOT
 SEQOPS_VERSION = 14              # MIDI Screen version that knows SEQ_OP
 SEQ_NEW_SIZE = 0x1C20            # a new (user-default) sequence block
 SEQ_DUMMY = 0x881D51B8           # where the OS points for an unused number (its empty template)
+# MIDI Screen v15: TRACK_OP = mute / solo one track with the OS's own setters (they keep the sequence's mute / solo
+#   counters at +0x1F / +0x1E right), the MPC's solo switch, and a redraw of the MPC's current page (any page).
+#   request 7D 22 id op track val chk, reply 7D 23 id status bits switch chk (bits = track +0x29 >> 6).
+#   Allowed while playing. Firmware: trackmute-findings-2026-12-17 (solo part 2026-12-19).
+TRACK_OP, TRACK_OP_R = 0x22, 0x23
+TOP_MUTE, TOP_SOLO, TOP_SWITCH, TOP_REDRAW = 1, 2, 3, 4
+TRACKOPS_VERSION = 15            # MIDI Screen version that knows TRACK_OP
+SOLO_SWITCH = 0x881D3B78         # u16: 1 = solo is on (only bit-6 tracks play, mutes ignored). The OS sets it when
+                                 # TRACK MUTE opens in SOLO mode and clears it when the page is left.
 
 # ---- OS event types and key codes (sdk/mpcmod.py EVCODE: "event code", not the matrix id) ----
 EV_PRESS, EV_RELEASE, EV_WHEEL, EV_PAD = 2, 3, 6, 0x38
@@ -233,6 +242,10 @@ def decode(data):
         if chk(data, 1, n - 1) != data[n - 1]:
             return {"type": "bad"}
         return {"type": "reply", "cmd": cmd, "id": data[2], "status": data[3], "cur": data[4]}
+    if cmd == TRACK_OP_R and n >= 7:
+        if chk(data, 1, n - 1) != data[n - 1]:
+            return {"type": "bad"}
+        return {"type": "reply", "cmd": cmd, "id": data[2], "status": data[3], "bits": data[4], "switch": data[5]}
     if cmd in (NOTE_ADD_R, NOTE_DEL_R, NOTE_MOVE_R) and n >= 8:
         if chk(data, 1, n - 1) != data[n - 1]:
             return {"type": "bad"}
@@ -344,9 +357,17 @@ def encode_seq_op(rid, op, a, b, sel):
     return body + [chk(body, 1, len(body))]
 
 
+def encode_track_op(rid, op, track, val):
+    """TRACK_OP 0x22 (MIDI Screen v15): TOP_MUTE / TOP_SOLO track 1..48 val 0/1, TOP_SWITCH val (track 0),
+    TOP_REDRAW (track 0, val 0)."""
+    body = [OPEN500, TRACK_OP, rid & 0x7F, op & 0x7F, track & 0x7F, val & 0x7F]
+    return body + [chk(body, 1, len(body))]
+
+
 def reply_for(cmd):
     return {PING: PONG, PEEK: PEEK_R, POKE: POKE_R, EVENT: EVENT_R, CAPS: CAPS_R, ACTION: ACTION_R,
-            NOTE_ADD: NOTE_ADD_R, NOTE_DEL: NOTE_DEL_R, NOTE_MOVE: NOTE_MOVE_R, SEQ_OP: SEQ_OP_R}[cmd]
+            NOTE_ADD: NOTE_ADD_R, NOTE_DEL: NOTE_DEL_R, NOTE_MOVE: NOTE_MOVE_R, SEQ_OP: SEQ_OP_R,
+            TRACK_OP: TRACK_OP_R}[cmd]
 
 
 # ------------------------------------------------------------------ MPC500 default pad notes
@@ -369,4 +390,8 @@ if __name__ == "__main__":
     assert encode_seq_op(90, OP_COPY, 3, 30, 12) == [0x7D, 0x20, 90, 2, 3, 30, 12, 0x20 ^ 90 ^ 2 ^ 3 ^ 30 ^ 12]
     r = decode([0x7D, 0x21, 90, 0, 12, 0x21 ^ 90 ^ 0 ^ 12])
     assert r["status"] == 0 and r["cur"] == 12 and r["id"] == 90, r
+    # TRACK_OP: same bytes as the emulator test (id 91, mute track 3 on)
+    assert encode_track_op(91, TOP_MUTE, 3, 1) == [0x7D, 0x22, 91, 1, 3, 1, 0x22 ^ 91 ^ 1 ^ 3 ^ 1]
+    r = decode([0x7D, 0x23, 91, 0, 2, 1, 0x23 ^ 91 ^ 0 ^ 2 ^ 1])
+    assert (r["status"], r["bits"], r["switch"], r["id"]) == (0, 2, 1, 91), r
     print("protocol ok")

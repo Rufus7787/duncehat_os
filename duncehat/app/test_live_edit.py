@@ -517,7 +517,7 @@ before = blk()
 QTest.mouseDClick(grid, Qt.LeftButton, Qt.NoModifier, pt)
 settle(0.3)
 assert blk() == before and any("v13" in m for m in msgs), msgs
-wait(lambda: L.version == 14, 10, "ping again")
+wait(lambda: L.version == 15, 10, "ping again")
 print("ok  MIDI Screen v12: refused ('needs MIDI Screen v13'), version asked again")
 
 # ---- 8. LIVE EDIT off: the edge does nothing
@@ -1010,6 +1010,7 @@ def page_shown(line2):
          .startswith(line2), 5, f"LCD {line2}")
 
 
+L.version = mpc.ms_version = 14                 # the old way (MIDI Screen v14 and older): page hopping with key presses
 for mpc_page, line2, key in (("MAIN", "Sq:", "SEQUENCE"), ("TRACK", "Tr:", "TRACK"), ("LOAD", "", None)):
     mpc.page = mpc_page
     mpc.screen(force=True)
@@ -1046,9 +1047,86 @@ for solo, mpc_page, want_press in ((False, "MUTE", True), (True, "MUTE", False),
 mpc.mute_solo = False
 mpc.page = "MAIN"
 mpc.screen(force=True)
+print("ok  v14: after a tempo write: MAIN -> [SEQUENCE] pressed, TRACK -> [TRACK] pressed, LOAD -> nothing pressed")
+print("ok  v14: after a mute write: TRACK MUTE page -> [SEQUENCE] then [TRACK MUTE] (row redrawn), SOLO / MAIN -> nothing")
+
+# ---- 40b. MIDI Screen v15: TRACK_OP = the OS's own mute / solo setters + its page redraw (no key presses at all)
+L.version = mpc.ms_version = 15
+MUTE_AT = lambda t: S.TRACK_OFF + S.TRACK_SIZE * t + 0x29
+for mpc_page, line2 in (("MAIN", "Sq:"), ("LOAD", "")):            # tempo write: one redraw, on ANY page
+    mpc.page = mpc_page
+    mpc.screen(force=True)
+    settle(0.3)
+    presses.clear()
+    r0 = mpc.redraws
+    page.tempo_box.setValue(live.seq["tempo"] + 1)
+    wait(lambda: not page._tempo_timer.isActive() and live._bw is None, 5, "tempo write")
+    wait(lambda: mpc.redraws == r0 + 1, 5, "redraw")
+    assert not [c for t, c in presses if t == P.EV_PRESS], presses
+mpc.page, mpc.mute_solo, mpc.mute_row = "MUTE", False, None
+mpc.screen(force=True)
+page_shown("A:")
+presses.clear()
+was, cnt0 = live.seq["tracks"][mt]["muted"], mpc.seq_blk[S.MUTE_CNT_OFF]
+assert live.set_mute(mt, not was)
+wait(lambda: live._mw is None, 5, "mute write v15")
+assert live.seq["tracks"][mt]["muted"] == (not was) and bool(mpc.seq_blk[MUTE_AT(mt)] & 0x80) == (not was)
+assert mpc.seq_blk[S.MUTE_CNT_OFF] == (cnt0 + (1 if not was else -1)) & 0xFF, "the OS's mute counter"
+assert not [c for t, c in presses if t == P.EV_PRESS], presses
+if mt <= 12:
+    assert mpc.page == "MUTE" and mpc.text()[0][18 + mt - 1] == ("M" if not was else "."), mpc.text()
+assert live.set_mute(mt, was)
+wait(lambda: live._mw is None, 5, "mute back")
+assert mpc.seq_blk[S.MUTE_CNT_OFF] == cnt0
+print("ok  v15: tempo write -> one OS redraw on any page (MAIN, LOAD), no keys pressed; mute -> TRACK_OP: bit 7 + the")
+print("     OS's mute counter (+0x1F), the TRACK MUTE row redrawn in place, no page hopping")
+
+# the MPC's own solo, both ways
+tr_list = sorted(page._real_tracks(live.seq))
+a_, b_ = tr_list[0], tr_list[1]
+for t in tr_list:                                                  # start clean: no solo bits, switch off
+    mpc.seq_blk[MUTE_AT(t)] &= 0xBF
+mpc.seq_blk[S.SOLO_CNT_OFF], mpc.solo_switch = 0, 0
+mpc.page = "MAIN"
+mpc.screen(force=True)
+L.allow_writes = True
+page.rows[a_].solo.click()                                         # app: S on track a
+wait(lambda: live._mw is None and live.solo_switch, 5, "solo on")
+assert mpc.solo_switch == 1 and mpc.seq_blk[MUTE_AT(a_)] & 0x40 and not mpc.seq_blk[MUTE_AT(b_)] & 0x40
+assert mpc.seq_blk[S.SOLO_CNT_OFF] == 1
+assert all(bool(mpc.seq_blk[MUTE_AT(t)] & 0x80) == live.seq["tracks"][t]["muted"] for t in tr_list), "mutes touched"
+assert page.rows[a_].solo.isChecked() and not page.rows[b_].solo.isChecked() and page.rows[b_].mute.isEnabled()
+mpc.mute_solo = True                                               # MPC: open TRACK MUTE in SOLO mode -> row shows it
+mpc.on_event(P.EV_PRESS, P.KEY["TRACK_MUTE"], 0)
+mpc.on_event(P.EV_RELEASE, P.KEY["TRACK_MUTE"], 0)
+if a_ <= 12:
+    assert mpc.text()[0][18 + a_ - 1] == "S", mpc.text()
+page.rows[b_].solo.click()                                         # app: S on b = solo b only
+wait(lambda: live._mw is None and not mpc.seq_blk[MUTE_AT(a_)] & 0x40, 5, "solo b")
+assert mpc.seq_blk[MUTE_AT(b_)] & 0x40 and mpc.seq_blk[S.SOLO_CNT_OFF] == 1 and mpc.solo_switch == 1
+mpc.on_event(P.EV_PRESS, P.KEY["SEQUENCE"], 0)                     # MPC: leave the page -> the OS switches solo off
+mpc.on_event(P.EV_RELEASE, P.KEY["SEQUENCE"], 0)
+assert mpc.solo_switch == 0
+wait(lambda: live.solo_switch is False and not page.solo_off.isVisible(), 15, "app sees solo off")
+assert not page.rows[b_].solo.isChecked()
+mpc.seq_blk[MUTE_AT(a_)] |= 0x40                                   # MPC: a joins the selection, SOLO page opened
+mpc.seq_blk[S.SOLO_CNT_OFF] = 2
+mpc.on_event(P.EV_PRESS, P.KEY["TRACK_MUTE"], 0)
+mpc.on_event(P.EV_RELEASE, P.KEY["TRACK_MUTE"], 0)
+assert mpc.solo_switch == 1
+wait(lambda: page.rows[a_].solo.isChecked() and page.rows[b_].solo.isChecked(), 20, "app sees the MPC's solo")
+assert page.solo_off.isVisible()
+page.solo_off.click()                                              # app: solo off = switch off, selection kept
+wait(lambda: live._mw is None and mpc.solo_switch == 0, 5, "solo off")
+assert mpc.seq_blk[MUTE_AT(a_)] & 0x40 and mpc.seq_blk[MUTE_AT(b_)] & 0x40, "selection kept, like the MPC"
+assert not page.rows[a_].solo.isChecked()
+mpc.mute_solo = False
+mpc.page = "MAIN"
+mpc.screen(force=True)
 mpc.on_event = _orig_ev
-print("ok  after a tempo write: MAIN -> [SEQUENCE] pressed, TRACK -> [TRACK] pressed, LOAD -> nothing pressed")
-print("ok  after a mute write: TRACK MUTE page -> [SEQUENCE] then [TRACK MUTE] (row redrawn), SOLO / MAIN -> nothing")
+print("ok  v15 solo = the MPC's own: S sets bit 6 (+ counter) then the solo switch, mutes untouched, M stays usable;")
+print("     SOLO page on the MPC shows it; leaving that page = app shows solo off; the MPC's own solo shows up in the app;")
+print("     solo off = switch off, the selection stays (like the MPC)")
 
 # ---- 41-45. sequence length (bars u16 at +0x1C; bar table must be plain 4/4; shorter = notes after the end go first)
 def bars_now():

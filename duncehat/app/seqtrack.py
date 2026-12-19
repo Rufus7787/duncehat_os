@@ -60,7 +60,7 @@ class LiveSeq(QObject):
     wrote = Signal()              # one of OUR header / name writes stuck (the page then nudges the MPC's screen)
     mutes_changed = Signal()
     octave_changed = Signal(bool)  # OCTNOTES hooks seen / gone (seqread.OCT_ACTIVE): piano roll range ±12 <-> ±36
-    mute_wrote = Signal()         # one of OUR mute writes stuck (the page then redraws the MPC's TRACK MUTE page)
+    mute_wrote = Signal()         # one of OUR mute writes stuck (MIDI Screen < v15: the page then re-opens TRACK MUTE)
     notes_written = Signal(list, list)   # note edit done: [event numbers written OK], [event numbers that failed]
     status = Signal(str)          # one line for the page's top bar
     message = Signal(str)         # for the app's status line
@@ -82,7 +82,8 @@ class LiveSeq(QObject):
         self._step = None             # watch step waiting for its reply
         self._n = 0
         self._mute_q = []
-        self._mw = None               # mute write in progress
+        self._mw = None               # mute write in progress (v15: also solo bits + the solo switch, via TRACK_OP)
+        self.solo_switch = None       # the MPC's solo switch (P.SOLO_SWITCH, v15 only), None = not read yet
         self._ew = None               # note (event) write in progress
         self._sw = None               # add / remove / move job in progress (MIDI Screen v13)
         self._bw = None               # tempo / name write in progress (write_fields)
@@ -284,16 +285,29 @@ class LiveSeq(QObject):
                     self._mute_q = (tracks[k:] + tracks[:k])[:MUTES_PER_TICK]
                     self._mute_rr = k + MUTES_PER_TICK
                     self._mute_changed = False
+                    self._sw_due = self.link.track_ops
                     self._next_mute()
+        elif what == "solosw":
+            if len(b) >= 2:
+                on = bool(b[0] | b[1] << 8)
+                if on != self.solo_switch:
+                    self._dbg(f"solo switch {'on' if on else 'off'} on the MPC")
+                    self.solo_switch = on
+                    self._mute_changed = True
+            self._next_mute()
         elif what.startswith("mute"):
             t = int(what[4:])
             tr = self.seq["tracks"].get(t) if self.seq else None
             if tr is not None and b:
-                muted = bool(b[0] & S.MUTE_BIT)
+                muted, soloed = bool(b[0] & S.MUTE_BIT), bool(b[0] & S.SOLO_BIT)
                 if muted != tr["muted"]:
                     tr["muted"] = muted
                     self._mute_changed = True
                     self._dbg(f"track {t} {'muted' if muted else 'unmuted'} on the MPC")
+                if soloed != tr.get("soloed", False):
+                    tr["soloed"] = soloed
+                    self._mute_changed = True
+                    self._dbg(f"track {t} {'in' if soloed else 'out of'} the solo selection on the MPC")
             self._next_mute()
         elif what == "pp":
             ptr = struct.unpack("<I", b[:4])[0] if len(b) >= 4 else 0
@@ -308,6 +322,10 @@ class LiveSeq(QObject):
             t = self._mute_q.pop(0)
             self._step = f"mute{t}"
             self.link.peek(self.seq["addr"] + S.TRACK_OFF + S.TRACK_SIZE * t + MUTE_OFF, 1, f"seqw:mute{t}")
+        elif getattr(self, "_sw_due", False) and self.seq and not self.link.recording:
+            self._sw_due = False                  # v15: the MPC's solo switch too (one 2-byte PEEK per round)
+            self._step = "solosw"
+            self.link.peek(P.SOLO_SWITCH, 2, "seqw:solosw")
         elif getattr(self, "_mute_changed", False):
             self._mute_changed = False
             self.mutes_changed.emit()
@@ -337,12 +355,44 @@ class LiveSeq(QObject):
             return False
         if not self.seq or self._busy_writing() or not changes:
             return False
-        self._mw = {"todo": sorted(changes.items()), "ok": [], "failed": [], "label": label, "done": done}
+        if L.track_ops:                           # MIDI Screen v15: the OS's own mute setter (+ its redraw)
+            todo = [(P.TOP_MUTE, t, on) for t, on in sorted(changes.items())]
+            self._mw = {"ops": True, "todo": todo, "ok": [], "failed": [], "label": label, "done": done}
+        else:
+            self._mw = {"todo": sorted(changes.items()), "ok": [], "failed": [], "label": label, "done": done}
+        L.peek(S.CURSEQ, 4, "seqw:mw_ptr")
+        return True
+
+    def set_solo(self, soloed, switch, label=None, done=None):
+        """MIDI Screen v15 only: the MPC's OWN solo. soloed = {track: in the solo selection (bit 6)}, switch = the
+        MPC's solo switch afterwards (None = leave it). The OS then plays only the solo tracks, on every page, and
+        ignores the mutes (they are untouched). Switch on: bits first; switch off: the switch first (no silent gap).
+        Opening / leaving TRACK MUTE on the MPC sets the switch again (the watch shows what the MPC does)."""
+        L = self.link
+        if not L.track_ops:
+            return False
+        if not L.allow_writes:
+            self.message.emit("LIVE EDIT is off: switch it on (top right) to solo on the MPC")
+            return False
+        if L.recording:
+            self.message.emit("The MPC is recording: no changes now")
+            return False
+        if not self.seq or self._busy_writing():
+            return False
+        bits = [(P.TOP_SOLO, t, on) for t, on in sorted(soloed.items())]
+        sw = [] if switch is None else [(P.TOP_SWITCH, 0, bool(switch))]
+        todo = (bits + sw) if switch else (sw + bits)
+        if not todo:
+            return False
+        self._mw = {"ops": True, "todo": todo, "ok": [], "failed": [], "label": label, "done": done}
         L.peek(S.CURSEQ, 4, "seqw:mw_ptr")
         return True
 
     def _mute_next(self):
         mw = self._mw
+        if mw.get("ops"):
+            self._ops_next()
+            return
         if mw["todo"]:
             t, on = mw["todo"][0]
             mw["addr"] = self.seq["addr"] + S.TRACK_OFF + S.TRACK_SIZE * t + MUTE_OFF
@@ -365,6 +415,32 @@ class LiveSeq(QObject):
         if mw["done"]:
             mw["done"](not mw["failed"])
 
+    def _ops_next(self):
+        """MIDI Screen v15: one TRACK_OP per item; the OS redraws the MPC's page after each one itself."""
+        mw = self._mw
+        if mw["todo"]:
+            op, t, on = mw["todo"][0]
+            self.link.track_op(op, t, int(on), "seqw:mw_top")
+            return
+        self._mw = None
+        tracks = self.seq["tracks"] if self.seq else {}
+        for op, t, on in mw["ok"]:
+            if op == P.TOP_SWITCH:
+                self.solo_switch = on
+            elif t in tracks:
+                tracks[t]["muted" if op == P.TOP_MUTE else "soloed"] = on
+        self.mutes_changed.emit()
+        if mw["failed"]:
+            self.message.emit("The MPC did not take the change for track(s) "
+                              + ", ".join(f"{t:02d}" if t else "solo switch" for t in mw["failed"]))
+        if mw["label"]:
+            self.logged.emit(mw["label"])
+        elif len(mw["ok"]) == 1 and mw["ok"][0][0] == P.TOP_MUTE:
+            _op, t, on = mw["ok"][0]
+            self.logged.emit(f"Track {t:02d} {'muted' if on else 'unmuted'} on the MPC")
+        if mw["done"]:
+            mw["done"](not mw["failed"])
+
     def _mute_step(self, what, d):
         mw = self._mw
         if not mw:
@@ -378,7 +454,7 @@ class LiveSeq(QObject):
                 mw["done"](False)
             return
         b = bytes(d.get("bytes") or [])
-        t, on = mw["todo"][0] if mw["todo"] else (None, None)
+        t, on = mw["todo"][0][-2:] if mw["todo"] else (None, None)    # v15 items are (op, track, on)
         if what == "mw_ptr":
             if len(b) < 4 or struct.unpack("<I", b[:4])[0] != self.seq["addr"]:
                 self._mw = None
@@ -388,6 +464,13 @@ class LiveSeq(QObject):
                     mw["done"](False)
                 return
             self._mute_next()
+        elif what == "mw_top":                    # v15 reply: status 0 and the bit now as asked = it stuck
+            op, t, on = mw["todo"].pop(0)
+            bit = {P.TOP_MUTE: 2, P.TOP_SOLO: 1}.get(op)
+            ok = d.get("status") == 0 and (bool(d.get("switch")) == on if bit is None
+                                            else bool(d.get("bits", 0) & bit) == on)
+            (mw["ok"] if ok else mw["failed"]).append((op, t, on) if ok else t)
+            self._ops_next()
         elif what == "mw_get":
             old = b[0]
             new = (old | S.MUTE_BIT) if on else (old & ~S.MUTE_BIT & 0xFF)
@@ -2428,9 +2511,11 @@ class TrackRow(QWidget):
         self.solo = QPushButton("S")
         self.solo.setCheckable(True)
         self.solo.setFixedSize(26, 22)
-        self.solo.setToolTip("Solo: only this track plays (the others are muted on the MPC until solo is off).\n"
+        self.solo.setToolTip("Solo: only this track plays (click it again: solo off).\n"
                              "Ctrl+click: add / remove this track from the solo.\n"
-                             "Careful: SAVE on the MPC while solo is on saves the solo mutes.")
+                             "MIDI Screen v15: the MPC's own solo (mutes untouched; opening / leaving TRACK MUTE\n"
+                             "on the MPC can switch it off). Older MIDI Screen: the others get muted, and SAVE on\n"
+                             "the MPC while that solo is on saves those mutes.")
         self.solo.clicked.connect(lambda _on: on_solo(num, bool(QApplication.keyboardModifiers()
                                                                  & (Qt.ControlModifier | Qt.ShiftModifier))))
         col = QVBoxLayout()
@@ -2454,9 +2539,10 @@ class TrackRow(QWidget):
             self.num_lbl.setStyleSheet(f"color: {C['accent']}; font-weight: bold;")
             self.num_lbl.setToolTip("")
 
-    def update_from(self, track, soloed=False, solo_on=False, before_solo=None):
+    def update_from(self, track, soloed=False, solo_on=False, before_solo=None, native=False):
         """before_solo = this track's mute from before the solo (only while a solo is on). Then M shows THAT,
-        dimmed and locked: your own mute setup stays visible during the solo and comes back at solo off."""
+        dimmed and locked: your own mute setup stays visible during the solo and comes back at solo off.
+        native = the MPC's own solo (MIDI Screen v15): mutes are untouched by it, so M stays usable."""
         self.name.setText(track["name"] or f"Track{self.num:02d}")
         self.prog.setText(track["program"])
         self.mute.blockSignals(True)
@@ -2467,7 +2553,8 @@ class TrackRow(QWidget):
                                 "QPushButton:checked:disabled { background: #22100d; color: #8a3a32;"
                                 " border-color: #5a2a24; }"
                                 % (C["danger"], C["danger"]))
-        self.mute.setToolTip("Your mute from before the solo: it comes back at solo off" if solo_on else
+        self.mute.setToolTip("Mute / unmute this track on the MPC (heard again once solo is off)" if native else
+                             "Your mute from before the solo: it comes back at solo off" if solo_on else
                              "Mute / unmute this track on the MPC")
         self.name.setStyleSheet("font-weight: bold;" + (f" color: {C['text_dim']};" if track["muted"] else ""))
         self.solo.blockSignals(True)
@@ -2476,7 +2563,7 @@ class TrackRow(QWidget):
         self.solo.setStyleSheet("QPushButton { padding: 0; font-weight: bold; }"
                                 "QPushButton:checked { background: #2e2a10; color: %s; border-color: %s; }"
                                 % (C["accent"], C["accent"]))
-        self.mute.setEnabled(not solo_on)           # while solo is on, M would fight with it
+        self.mute.setEnabled(native or not solo_on)   # old app-made solo: M would fight with it
 
 
 # ------------------------------------------------------------------ the page
@@ -3104,7 +3191,12 @@ class SeqTrackPage(QWidget):
         """MAIN page (2nd line 'Sq:…') -> [SEQUENCE]; TRACK page ('Tr:…') -> [TRACK]: the same page comes back,
         now showing the new tempo / name. Any other page: left alone (we don't know what pressing would do)."""
         L = self.link
-        if L.recording or not L.connected or not self._lcd or self.sel.busy:
+        if L.recording or not L.connected:
+            return
+        if L.track_ops:                           # MIDI Screen v15: the OS redraws whatever page it shows
+            L.track_op(P.TOP_REDRAW, 0, 0, None)
+            return
+        if not self._lcd or self.sel.busy:
             return
         codes, _cur = self._lcd
         line2 = "".join(chr(c) if 32 <= c < 127 else " " for c in codes[16:32])
@@ -3526,7 +3618,7 @@ class SeqTrackPage(QWidget):
         """No solo remembered, but exactly ONE track plays and all the others (at least 2) are muted? That's a solo
         (made before the app remembered solos, or the app was closed some other way): show it as one.
         We don't know the mutes from before it, so 'solo off' then unmutes every track."""
-        if seq["name"] in self.solo:
+        if seq["name"] in self.solo or self.link.track_ops:     # v15: the MPC's own solo is shown instead
             return
         tracks = self._real_tracks(seq)
         playing = [t for t, tr in tracks.items() if not tr["muted"]]
@@ -3541,6 +3633,11 @@ class SeqTrackPage(QWidget):
         seq = self.live.seq
         if not seq:
             return None
+        if self.link.track_ops:                   # v15: the MPC's own solo (switch on + tracks with bit 6)
+            if not self.live.solo_switch:
+                return None
+            on = {t for t, tr in self._real_tracks(seq).items() if tr.get("soloed")}
+            return {"on": on, "native": True} if on else None
         st = self.solo.get(seq["name"])
         if st and not self.live._mw and getattr(self, "_solo_pending", None) is None:
             # The MPC is the boss: a remembered solo only counts while its mutes are still there
@@ -3566,8 +3663,9 @@ class SeqTrackPage(QWidget):
         for i in range(self.tracks.count()):
             it = self.tracks.item(i)
             num = it.data(Qt.UserRole)
+            native = bool(st and st.get("native"))
             self.rows[num].update_from(p.tracks[num], num in on, bool(st),
-                                       st["saved"].get(num, False) if st else None)
+                                       st["saved"].get(num, False) if st and not native else None, native)
             it.setHidden(self.hide_cb.isChecked() and p.tracks[num]["muted"])
         self._show_solo(on if st else set())
         self.grid.update()
@@ -3612,6 +3710,8 @@ class SeqTrackPage(QWidget):
             self._solo_pending = set(new)
             self._show_solo(new, waiting=True)
             return True
+        if self.link.track_ops:
+            return self._apply_native_solo(seq, new)
         tracks, key = self._real_tracks(seq), seq["name"]
         st = self.solo.get(key)
         if not new and not st:
@@ -3643,6 +3743,35 @@ class SeqTrackPage(QWidget):
         if not self.live.set_mutes(changes, label, done):
             return False
         self.message.emit(f"{label} · {len(changes)} track(s) changing on the MPC…")
+        return True
+
+    def _apply_native_solo(self, seq, new):
+        """MIDI Screen v15: the MPC's own solo. On: the solo selection (bit 6) becomes exactly `new`, then the solo
+        switch goes on (heard on every page, mutes untouched). Off: only the switch goes off, the selection stays
+        on the MPC like after leaving its SOLO page (opening SOLO there shows it again)."""
+        tracks = seq["tracks"]
+        if new:
+            changes = {t: True for t in new if not tracks.get(t, {}).get("soloed")}
+            changes.update({t: False for t, tr in tracks.items() if tr.get("soloed") and t not in new})
+            known = sum(1 for tr in tracks.values() if tr.get("soloed"))
+            if seq["head_raw"][S.SOLO_CNT_OFF] > known:     # bits on tracks we never read: clear all the others
+                changes.update({t: False for t in range(1, S.TRACKS + 1) if t not in new and t not in changes})
+            label = "Solo " + ", ".join(f"track {t:02d}" for t in sorted(new))
+            switch = True
+        else:
+            changes, switch, label = {}, False, "Solo off"
+        if self.live.solo_switch == switch and not changes:
+            self._mutes()
+            return True
+
+        def done(_ok):
+            self._mutes()
+            nxt, self._solo_pending = getattr(self, "_solo_pending", None), None
+            if nxt is not None and nxt != set(new):
+                self._apply_solo(nxt)
+        if not self.live.set_solo(changes, switch, label, done):
+            return False
+        self.message.emit(f"{label} on the MPC…")
         return True
 
     def _mute_clicked(self, num, on):

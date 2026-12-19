@@ -10,7 +10,7 @@ Memory layout (found with Open500's Grid Seq source + tools/seq_probe.py on the 
     block +0x20   u16  tempo x 10 (Sequence14: 1608 = 160.8 BPM, confirmed by Rufus 2026-12-12)
     block +0x30        bar table, u32 per bar: start tick (low 24 bits), time signature (high byte, 0x60 = 4/4)
     block +0xFD0       track records, 0x30 bytes each, record i = track i (1..48):
-                       +0x00 name (16 B), +0x11 program name (16 B, "OFF" = none), +0x29 bit 7 = muted
+                       +0x00 name (16 B), +0x11 program name (16 B, "OFF" = none), +0x29 bit 7 = muted, bit 6 = in the solo selection
     block +0x1C10      events, 16 bytes each, sorted by tick, ended by tick 0x7FFFFFFF
                        note: u32 tick | u8 track | u8 0x90 | u8 note | u8 velocity | u16 length | u8 ? | u8 12-LEVELS
                        other types seen: 0xF0 = SysEx (stored in chunks) - skipped here
@@ -32,6 +32,8 @@ TRACK_SIZE, TRACKS = 0x30, 48
 EV_SIZE, END = 16, 0x7FFFFFFF
 TYPE_NOTE = 0x90
 MUTE_BIT = 0x80
+SOLO_BIT = 0x40                  # +0x29 bit 6: in the MPC's solo selection (TRACK MUTE page, SOLO mode)
+SOLO_CNT_OFF, MUTE_CNT_OFF = 0x1E, 0x1F   # header u8s: how many tracks have the solo / mute bit (the OS keeps them)
 PEEK_MAX = 32
 # Where the fields sit inside one 16-byte note event (see EVENT_FMT): live note edits write only these bytes.
 EV_FIELDS = {"tick": (0, 4), "track": (4, 1), "type": (5, 1), "note": (6, 1), "vel": (7, 1), "len": (8, 2),
@@ -92,6 +94,7 @@ def program_bytes(raw, name, idx):
 def parse_track(b):
     """One 0x30-byte track record -> dict."""
     return {"name": cstr(b[0:16]), "program": cstr(b[0x11:0x21]), "muted": bool(b[0x29] & MUTE_BIT),
+            "soloed": bool(b[0x29] & SOLO_BIT) if len(b) > 0x29 else False,
             "raw_name": bytes(b[0:TNAME_LEN]),                # as stored: a rename checks these are still there
             "type": b[0x24] if len(b) > 0x24 else 0,        # 0 DRUM, 1 MIDI (confirmed on HW)
             "chan": b[0x25] if len(b) > 0x25 else 0,        # MIDI channel, 0 = OFF

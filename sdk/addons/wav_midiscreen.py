@@ -27,6 +27,7 @@
 #     16 EVENT F0 7D 16 id type2x7 code2x7 data5x7 F7          -> post_event dell'OS (tasti 2/3, rotella 6, pad 0x38...) -> 17 id
 #     1A/1C/1E NOTE_ADD / NOTE_DEL / NOTE_MOVE (v13, duncehat): see the v13 block below (only with the MPC stopped)
 #     20 SEQ_OP (v14, duncehat): new / copy / delete a sequence with the OS's own routines (see the v14 block below)
+#     22 TRACK_OP (v15, duncehat): mute / solo a track, the MPC's solo switch, page redraw (see the v15 block below)
 #   Una risposta alla volta (il Mac aspetta prima di mandare la richiesta dopo); parte appena c'e' posto nella coda TX.
 # Display: copia dell'OS LCD_OBJ+0x28 (32 byte: codici CGRAM 0..7, ASCII, >= 0x80 -> 0x7F).
 import sys, os, struct
@@ -64,7 +65,7 @@ MBSEQ, CPART, CACT, CN, CHOPF = [pg.alloc_slot() for _ in range(5)]   # tagli: s
 pg.defaults[MBSEQ] = -1
 LASTCUR, PSEQ = pg.alloc_slot(), pg.alloc_slot(default=-1)   # cursore mandato, contatore ascolto mandato
 RXQ, RXQ_END, RXWR = 0x8848CBF8, 0x8848CC77, 0x881C067C
-VER = 14                  # v13 (duncehat fork): NOTE_ADD / NOTE_DEL / NOTE_MOVE, see note_subs (v12: TX copy in pieces)
+VER = 15                  # v15: TRACK_OP (mute / solo / solo switch / redraw with the OS's own routines).  v13 (duncehat fork): NOTE_ADD / NOTE_DEL / NOTE_MOVE, see note_subs (v12: TX copy in pieces)
 DIN_CHUNK = 16            # bytes copied per blocked stretch (v11: the whole packet, up to 70 B)
 # v8 (2026-10-16) VISTE (docs/PROTOCOL.md §4.2): ogni vista viva della cassetta B+VBOX_OFF (battito < VALIVE) e' mandata
 #   quando il suo seq cambia e ogni VKEEP:  F0 7D 30 vista ver seq parte nparti <packed7 di <= VPART_B byte> chk F7
@@ -472,6 +473,84 @@ def seq_subs(m):
     a.movl_pool('ms_chk', 2); a.jmp(2); a.nop()
     m.pool_jump()
 
+# v15 (duncehat, 2026-12-19) TRACKS: mute / solo with the OS's own setters (they also keep the sequence's mute / solo
+#   counters at seq +0x1F / +0x1E right, which a plain POKE of track +0x29 never did), the MPC's solo switch, and a page
+#   redraw (the same call the TRACK MUTE page makes after a pad: the screen shows the change at once, on every page).
+#   Firmware RE: trackmute-findings-2026-12-17 (solo part 2026-12-19). Allowed while playing / recording (the TRACK
+#   MUTE page itself does this while playing). Only the CURRENT sequence; fixed OS addresses only.
+#     22 TRACK_OP F0 7D 22 id op track val chk F7    op 1 MUTE track val, 2 SOLO track val (track 1..48, val 0/1),
+#                                                   3 SOLO_SWITCH val (track 0): u16 0x881D3B78 = val, the flag the
+#                                                   OS sets while TRACK MUTE is open in SOLO mode (then only solo
+#                                                   tracks play, mutes are ignored), 4 REDRAW (track 0, val 0).
+#   reply F0 7D 23 id status bits switch chk F7: status 0 ok, 3 bad request, 7 no current sequence (unused);
+#   bits = the track's +0x29 >> 6 (1 = soloed, 2 = muted; 0 for op 3/4), switch = the solo flag afterwards.
+TRACK_OP, TRK_LEN = 0x22, 7                                        # RXN = 7D 22 id op track val chk
+TOP_MUTE, TOP_SOLO, TOP_SWITCH, TOP_REDRAW = 1, 2, 3, 4
+OS_TR_MUTE, OS_TR_SOLO, SOLO_SWITCH = 0x884BC05E, 0x884BC0BA, 0x881D3B78
+REC_FLAGS = 0xFD0 + 0x29                                           # track t's flags = seq + 0xFD0 + 48*t + 0x29
+
+def trk_subs(m):
+    """v15: ms_trk = TRACK_OP (continues ms_cmd's dispatcher: r10 = reply, after F0 7D 23 id). OS calls keep r8-r14:
+    r8 = track, r9 = val, r11 = op, r13 = current sequence, r14 = status. Ends at ms_chk."""
+    a = m.a
+    e_bad, e_empty, rdw, rep_, done = [m.newlabel(x) for x in ('tbad', 'temp', 'trdw', 'trep', 'tdone')]
+    t_sw, t_set = m.newlabel('tsw'), m.newlabel('tset')
+    def os_call(addr): m.imm32(addr, 2); a.jsr(2); a.nop()
+    def rxb(off, rd): m.imm32(RXBUF + off, 1); a.movb_ld(1, rd); a.extu_b(rd, rd)
+
+    a.deflabel('ms_trk')
+    ld(m, RXN, 0); a.mov_imm(TRK_LEN, 1); a.cmpeq(1, 0); m.bf_far(e_bad)
+    m.imm32(RXBUF + 1, 1); a.mov_imm(0, 3); a.mov_imm(TRK_LEN - 2, 4)                 # chk = XOR RXBUF[1..5] & 0x7F
+    xl = m.newlabel('txl'); a.deflabel(xl)
+    a.movb_ld(1, 0); a.extu_b(0, 0); a.xor_rr(0, 3); a.add_imm(1, 1); a.dt(4); a.bf_lbl(xl)
+    a.movb_ld(1, 4); a.extu_b(4, 4); a.mov_rm_rn(3, 0); a.and_imm(0x7F); a.cmpeq(4, 0); m.bf_far(e_bad)
+    rxb(3, 11); rxb(4, 8); rxb(5, 9)
+    a.mov_imm(1, 0); a.cmphi(0, 9); m.bt_far(e_bad)                                       # val 0 / 1
+    m.imm32(CURSEQ, 1); a.movl_ld(1, 13)
+    m.imm32(SQ_DUMMY, 2); a.cmpeq(2, 13); m.bt_far(e_empty)                              # "(unused)": never write it
+    m.pool_jump()
+    a.mov_imm(TOP_MUTE, 0); a.cmpeq(0, 11); m.bt_far(t_set)
+    a.mov_imm(TOP_SOLO, 0); a.cmpeq(0, 11); m.bt_far(t_set)
+    a.tst_rr(8, 8); m.bf_far(e_bad)                                                       # op 3 / 4: track 0
+    a.mov_imm(TOP_SWITCH, 0); a.cmpeq(0, 11); m.bt_far(t_sw)
+    a.mov_imm(TOP_REDRAW, 0); a.cmpeq(0, 11); m.bf_far(e_bad)
+    a.tst_rr(9, 9); m.bf_far(e_bad)
+    a.movl_pool(rdw, 2); a.jmp(2); a.nop()
+    m.pool_jump()
+
+    a.deflabel(t_sw)
+    m.imm32(SOLO_SWITCH, 1); a.movw_st(9, 1)
+    a.movl_pool(rdw, 2); a.jmp(2); a.nop()
+    m.pool_jump()
+
+    a.deflabel(t_set)                                                                     # 1 <= track <= 48
+    a.mov_imm(1, 0); a.cmphs(0, 8); m.bf_far(e_bad); a.mov_imm(48, 0); a.cmphi(0, 8); m.bt_far(e_bad)
+    a.mov_rm_rn(13, 4); a.mov_rm_rn(8, 5); a.mov_rm_rn(9, 6)
+    nm = m.newlabel('tnm'); a.mov_imm(TOP_SOLO, 0); a.cmpeq(0, 11); a.bt_lbl(nm)
+    os_call(OS_TR_MUTE); a.movl_pool(rdw, 2); a.jmp(2); a.nop()
+    a.deflabel(nm); os_call(OS_TR_SOLO)
+    m.pool_jump()
+
+    a.deflabel(rdw)                                                                       # redraw the current page
+    os_call(OS_GUI); a.mov_rm_rn(0, 4); a.mov_imm(1, 5); os_call(OS_REDRAW)
+    a.mov_imm(ST_OK, 14)
+    a.mov_imm(0, 3); a.tst_rr(8, 8); a.bt_lbl(done)                                       # bits (op 1 / 2 only)
+    a.mov_rm_rn(8, 1); a.shll2(1); a.shll2(1); a.mov_rm_rn(1, 2); a.add_rr(1, 2); a.add_rr(2, 1)   # r1 = 48 * track
+    m.imm32(REC_FLAGS, 2); a.add_rr(2, 1); a.add_rr(13, 1); a.movb_ld(1, 3); a.extu_b(3, 3)
+    a.shlr2(3); a.shlr2(3); a.shlr2(3)
+    a.deflabel(done)
+    a.movl_pool(rep_, 2); a.jmp(2); a.nop()
+    m.pool_jump()
+
+    for lbl, st_ in ((e_bad, ST_BAD), (e_empty, ST_EMPTY)):
+        a.deflabel(lbl); a.mov_imm(st_, 14); a.mov_imm(0, 3); a.movl_pool(rep_, 2); a.jmp(2); a.nop()
+    m.pool_jump()
+    a.deflabel(rep_)                                                                      # status, bits, switch
+    a.movb_st(14, 10); a.add_imm(1, 10); a.movb_st(3, 10); a.add_imm(1, 10)
+    m.imm32(SOLO_SWITCH, 1); a.movw_ld(1, 0); a.and_imm(0x7F); a.movb_st(0, 10); a.add_imm(1, 10)
+    a.movl_pool('ms_chk', 2); a.jmp(2); a.nop()
+    m.pool_jump()
+
 def fire(m):
     a = m.a
     call(m, 'ms_maint')
@@ -677,6 +756,9 @@ def inactive_and_subs(m):
     c18 = m.newlabel('c18'); a.mov_imm(0x18, 0); a.cmpeq(0, 13); m.bt_far(c18)
     a.mov_imm(0x40, 0); a.cmpeq(0, 13); n40 = m.newlabel('n40'); a.bf_lbl(n40); a.movl_pool('ms_act', 2); a.jmp(2); a.nop()   # lontano: salto assoluto
     a.deflabel(n40)
+    ntk = m.newlabel('ntk'); a.mov_imm(TRACK_OP, 0); a.cmpeq(0, 13); a.bf_lbl(ntk)        # v15: TRACK_OP
+    a.movl_pool('ms_trk', 2); a.jmp(2); a.nop()
+    a.deflabel(ntk)
     nsq = m.newlabel('nsq'); a.mov_imm(SEQ_OP, 0); a.cmpeq(0, 13); a.bf_lbl(nsq)          # v14: SEQ_OP
     a.movl_pool('ms_seq', 2); a.jmp(2); a.nop()
     a.deflabel(nsq)
@@ -996,6 +1078,7 @@ def inactive_and_subs(m):
     sys_subs(m)
     note_subs(m)
     seq_subs(m)
+    trk_subs(m)
     a.deflabel('ms_end')
 pg.on_inactive(inactive_and_subs)
 
@@ -1441,7 +1524,7 @@ if __name__ == '__main__':
     seen_pc = set(); step1 = e.step
     jtrace = []
     def step_watch():
-        if e.pc in (OS_POPUP, OS_REDRAW, OS_SQ_SELECT, OS_SQ_DEL, OS_SQ_COPY, OS_SQ_NEW): seen_pc.add(e.pc)
+        if e.pc in (OS_POPUP, OS_REDRAW, OS_SQ_SELECT, OS_SQ_DEL, OS_SQ_COPY, OS_SQ_NEW, OS_TR_MUTE, OS_TR_SOLO): seen_pc.add(e.pc)
         if os.environ.get('O5_JTRACE'):
             w_ = e.rd(e.pc, 2)
             if w_ & 0xF0FF == 0x400B: jtrace.append((e.pc, e.r[(w_ >> 8) & 15], e.r[15])); del jtrace[:-40]
@@ -1558,6 +1641,58 @@ if __name__ == '__main__':
     print("     broken user-default image), empty 7, playing 5 (LED, OS play, OS record), memory full 2 (no OS popup)")
     print("  ok v14 interrupts never blocked by SEQ_OP itself: longest blocked stretch %d / %d instr. (copy / delete)"
           % (irq_cp, irq_del))
+    # ---- v15 (duncehat) tests: TRACK_OP mute / solo / solo switch / redraw, running the REAL OS setters ----
+    def treq(op, trk, val, bad_chk=False, extra=False):
+        body = [0x7D, TRACK_OP, 91, op, trk, val]; x = 0
+        for c in body[1:]: x ^= c
+        msg = [0xF0] + body + [(x ^ (1 if bad_chk else 0)) & 0x7F] + ([5] if extra else []) + [0xF7]
+        seen_pc.clear(); r = ask(msg, TRACK_OP + 1, nf=12); x = 0
+        for c in r[1:-1]: x ^= c
+        assert r[2] == 91 and r[-1] == x & 0x7F and len(r) == 7, r
+        return r[3], r[4], r[5]
+    setup(START, 12); h.ram_w16(SOLO_SWITCH, 0); sq = addr_of(12)
+    flags = lambda t: e.rd(sq + REC_FLAGS + 48 * t, 1)
+    for t in range(1, 49): h.ram_w8(sq + REC_FLAGS + 48 * t, flags(t) & 0x3F)   # start: nothing muted / soloed
+    def others_same(before, keep):
+        now = arena_blocks()
+        for (n0, b0), (n1, b1) in zip(before, now):
+            assert n0 == n1
+            if n0 != 12: assert b0 == b1, "TRACK_OP changed sequence %d" % n0
+            else:
+                d = [i for i in range(len(b0)) if b0[i] != b1[i]]
+                assert all(i in keep for i in d), [hex(i) for i in d]
+    before = arena_blocks()
+    st_, bits, sw = treq(TOP_MUTE, 3, 1)
+    assert (st_, bits, sw) == (0, 2, 0) and flags(3) & 0x80 and e.rd(sq + 0x1F, 1) == 1, (st_, bits, sw)
+    assert OS_TR_MUTE in seen_pc and OS_REDRAW in seen_pc
+    st_, bits, _ = treq(TOP_MUTE, 3, 1); assert (st_, bits) == (0, 2) and e.rd(sq + 0x1F, 1) == 1   # already muted: no count
+    treq(TOP_MUTE, 48, 1); assert e.rd(sq + 0x1F, 1) == 2 and flags(48) & 0x80
+    st_, bits, _ = treq(TOP_SOLO, 5, 1)
+    assert (st_, bits) == (0, 1) and flags(5) & 0x40 and e.rd(sq + 0x1E, 1) == 1 and OS_TR_SOLO in seen_pc, (st_, bits, hex(flags(5)), e.rd(sq + 0x1E, 1), [hex(x) for x in seen_pc])
+    st_, bits, sw = treq(TOP_SWITCH, 0, 1); assert (st_, bits, sw) == (0, 0, 1) and e.rd(SOLO_SWITCH, 2) == 1
+    keep = {0x1E, 0x1F} | {REC_FLAGS + 48 * t for t in (3, 5, 48)}
+    others_same(before, keep)
+    treq(TOP_MUTE, 3, 0); treq(TOP_MUTE, 48, 0); treq(TOP_SOLO, 5, 0); st_, _, sw = treq(TOP_SWITCH, 0, 0)
+    assert sw == 0 and e.rd(sq + 0x1E, 1) == 0 and e.rd(sq + 0x1F, 1) == 0 and arena_blocks() == before
+    st_, bits, sw = treq(TOP_REDRAW, 0, 0); assert st_ == 0 and seen_pc == {OS_REDRAW}, seen_pc
+    h.ram_w32(SQ_STATE, 1); h.ram_w8(LED_PLAY_ON, 0x02)                     # playing: allowed (the page does it too)
+    st_, bits, _ = treq(TOP_MUTE, 7, 1); assert (st_, bits) == (0, 2); treq(TOP_MUTE, 7, 0)
+    h.ram_w32(SQ_STATE, 0); h.ram_w8(LED_PLAY_ON, 0)
+    print("  ok v15 TRACK_OP: mute / solo via the OS setters (bit 7 / bit 6 + counters seq+0x1F / +0x1E, no double count),")
+    print("     solo switch u16 0x881D3B78, redraw after every op, works while playing; nothing else in memory changed")
+    for name, args, want, how in (
+            ("chk", (TOP_MUTE, 3, 1), ST_BAD, 'chk'), ("length", (TOP_MUTE, 3, 1), ST_BAD, 'long'),
+            ("track 0", (TOP_MUTE, 0, 1), ST_BAD, None), ("track 49", (TOP_SOLO, 49, 1), ST_BAD, None),
+            ("val 2", (TOP_MUTE, 3, 2), ST_BAD, None), ("switch with track", (TOP_SWITCH, 3, 1), ST_BAD, None),
+            ("redraw val", (TOP_REDRAW, 0, 1), ST_BAD, None), ("op 9", (9, 0, 0), ST_BAD, None),
+            ("unused sequence", (TOP_MUTE, 3, 1), ST_EMPTY, 'dummy')):
+        setup(START, 12); h.ram_w16(SOLO_SWITCH, 0); before = arena_blocks()
+        if how == 'dummy': h.ram_w32(CURSEQ, SQ_DUMMY)
+        st_, bits, sw = treq(*args, bad_chk=how == 'chk', extra=how == 'long')
+        assert (st_, bits, sw) == (want, 0, 0) and arena_blocks() == before and e.rd(SOLO_SWITCH, 2) == 0, (name, st_)
+        assert not (seen_pc & {OS_TR_MUTE, OS_TR_SOLO, OS_REDRAW}), (name, seen_pc)
+    print("  ok v15 refused without calling the OS: bad request 3 (chk, length, track 0/49, val 2, op, extra track/val),")
+    print("     no current sequence 7")
     e.step = step_sr
     e.step = step0
     if os.environ.get('O5_FIXTURE'):
