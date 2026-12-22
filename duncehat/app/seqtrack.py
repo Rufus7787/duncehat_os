@@ -680,6 +680,7 @@ class LiveSeq(QObject):
                 t, sw = P.tc_unpack(now)
                 name = "OFF" if t == 1 else next(n for n, v in TC_NAMES if v == t)
                 self.logged.emit(f"MPC Timing Correct → {name}" + (f" · swing {sw}%" if t in P.SWING_TICKS else ""))
+                self.wrote.emit()                    # the MPC redraws its page (v15: any page, e.g. TIMING CORRECT)
             else:
                 self.message.emit("Timing Correct: the MPC didn't keep it")
                 if now is not None:

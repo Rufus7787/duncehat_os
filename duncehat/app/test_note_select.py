@@ -398,8 +398,10 @@ assert mpc.tc_word == w0 and grid.snap == 12 and "LIVE EDIT off" in msgs[-1], (h
 settle(3.5)                                           # app-only choice stays (the MPC didn't change)
 assert grid.snap == 12
 L.allow_writes = True
+rd0 = mpc.redraws
 page.grid_box.setCurrentIndex(next(i for i in range(page.grid_box.count()) if page.grid_box.itemText(i) == "Grid 1/8"))
 wait(lambda: mpc.tc_word >> 13 == 0, 10, "TC 1/8 written to the MPC")
+wait(lambda: mpc.redraws > rd0, 5, "MPC page redrawn after the TC write (v15)")
 page.swing_box.setValue(54)
 wait(lambda: (mpc.tc_word >> 6) & 0x7F == 54, 10, "swing 54 written")
 assert mpc.tc_word & 0x3F == 0x15 and mpc.tc_word >> 13 == 0, hex(mpc.tc_word)
