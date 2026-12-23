@@ -16,6 +16,10 @@ Checks:
        the program line stays
     5. Fold: removing a pad's last note doesn't fold its row away (the rows below don't move); the first note on an
        empty highlighted track doesn't fold the other 47 rows away; Fold off / on tidies up
+    6. the 48 button: the whole track table is read once per sequence; with 48 off an empty track that is set up
+       on the MPC (own name, program, MIDI channel) is listed, a plain one isn't; 48 on lists all 48 (empty ones
+       dimmed, the top bar still counts tracks with notes), a re-read keeps them; 48 off goes back without pinning
+       what 48 showed; the track menu has no "Show a track without notes" while 48 is on
 """
 import os
 import sys
@@ -332,6 +336,63 @@ wait(lambda: live.reader.gen > r0 and not live.reader.busy, 15, "read as another
 settle(0.3)
 assert empty1 not in page.rows and small not in page.rows, sorted(page.rows)
 print("ok  another sequence: the kept empty tracks are not carried over")
+
+# ---- 6. the 48 button
+def reread_as_other():
+    page._rebuilt_name = "(another sequence)"
+    r0 = live.reader.gen
+    live.read()
+    wait(lambda: live.reader.gen > r0 and not live.reader.busy, 15, "read as another sequence")
+    wait(lambda: page._table_name == live.seq["name"] and live._tr is None, 15, "track table read")
+    settle(0.3)
+
+
+mpc_on(a)
+notes_t = {n["track"] for n in live.seq["notes"]}
+named, plain, midi = [t for t in range(1, 49) if t not in notes_t and t != a][-3:]
+b = bytearray(mpc.seq_blk)
+b[rec_off(named):rec_off(named) + 16] = b"Bassline".ljust(16, b"\0")
+b[rec_off(midi) + 0x24], b[rec_off(midi) + 0x25] = 1, 3                  # MIDI track on channel 3, no notes
+for t in (named, plain, midi):
+    assert bytes(b[rec_off(t) + 0x11:rec_off(t) + 0x14]) == b"OFF", t
+mpc.seq_blk[:] = b
+reread_as_other()
+assert len(page._table) == 48 and page.all48_btn.isChecked() is False
+assert named in page.rows and midi in page.rows and plain not in page.rows, sorted(page.rows)
+assert page.rows[named].cnt.text() == "0" and "font-weight: normal" in page.rows[named].name.styleSheet()
+assert page.rows[named].empty and not page.rows[a].empty
+print(f"ok  48 off: set-up empty tracks listed (named {named:02d}, MIDI {midi:02d}), plain {plain:02d} not")
+used_rows = sorted(page.rows)
+top = live.live_text()
+page.all48_btn.setChecked(True)
+settle(0.2)
+assert sorted(page.rows) == list(range(1, 49)), sorted(page.rows)
+assert page.live.live_text() == top, (top, live.live_text())          # 'N tracks' = tracks with notes
+assert page.rows[plain].empty and "font-weight: normal" in page.rows[plain].name.styleSheet()
+assert "font-weight: bold" in page.rows[a].name.styleSheet()
+r0 = live.reader.gen
+live.read()                                          # a re-read of the same sequence: still all 48
+wait(lambda: live.reader.gen > r0 and not live.reader.busy, 15, "re-read in 48")
+settle(0.3)
+assert sorted(page.rows) == list(range(1, 49)), sorted(page.rows)
+shown.clear()
+right_click(plain)
+menu = shown[-1]
+assert not any("Show a track without notes" in x.text() for x in menu.actions()), [x.text() for x in menu.actions()]
+assert not any("Hide track" in x.text() for x in menu.actions())
+menu.close()
+print(f"ok  48 on: all 48 listed (empty ones dimmed), top bar unchanged ({top!r}), kept after a re-read, "
+      f"no 'Show a track without notes'")
+page.all48_btn.setChecked(False)
+settle(0.2)
+assert sorted(page.rows) == used_rows, (sorted(page.rows), used_rows)
+print("ok  48 off again: back to the tracks in use (nothing pinned by 48)")
+page.all48_btn.setChecked(True)                      # 48 stays on for another sequence: its table is read too
+reread_as_other()
+assert sorted(page.rows) == list(range(1, 49)), sorted(page.rows)
+page.all48_btn.setChecked(False)
+settle(0.2)
+print("ok  48 on + another sequence: its table read, all 48 listed")
 
 L.stop()
 print("ALL OK")

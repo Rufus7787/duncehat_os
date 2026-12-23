@@ -184,7 +184,8 @@ class LiveSeq(QObject):
         past_t = f" · {past} past the end" if past else ""
         skipped = skipped_text(seq)
         warn = " ⚠" if past or skipped else ""
-        mid = f"{notes}{past_t} · {plural(len(seq['tracks']), 'track')}"
+        used = len({n["track"] for n in seq["notes"]})       # tracks with notes (the list may show empty ones too)
+        mid = f"{notes}{past_t} · {plural(used, 'track')}"
         sx = " ⚠" if skipped else ""
         out = [f"live · {mid}" + (f" · {skipped}" if skipped else ""),
                f"live · {mid}" + (f" · {skipped_text(seq, short=True)}" if skipped else ""),
@@ -985,13 +986,16 @@ class LiveSeq(QObject):
         L.peek(S.CURSEQ, 4, "seqw:ew_ptr")
         return True
 
-    def read_track(self, t, done):
-        """Read track t's 0x30-byte record (2 PEEKs) -> done(dict from seqread.parse_track, or None)."""
-        if not self.seq:
+    def read_track(self, t, done, n=1):
+        """Read track t's 0x30-byte record (2 PEEKs) -> done(dict from seqread.parse_track, or None).
+        n > 1: the records of tracks t .. t+n-1 in one go (the whole table: read_track(1, done, 48) = 72 PEEKs)
+        -> done({track: dict}) or None. All PEEKs go to the block the read started on (its address is kept)."""
+        if not self.seq or self.link.recording:      # no PEEKs while recording (they'd land in the sequence)
             done(None)
             return
-        self._tr = {"t": t, "buf": b"", "done": done}
-        self.link.peek(self.seq["addr"] + S.TRACK_OFF + S.TRACK_SIZE * t, 32, "seqw:tr")
+        self._tr = {"t": t, "n": n, "addr": self.seq["addr"], "buf": b"", "done": done}
+        self.link.peek(self.seq["addr"] + S.TRACK_OFF + S.TRACK_SIZE * t, min(S.PEEK_MAX, S.TRACK_SIZE * n),
+                       "seqw:tr")
 
     def _tr_step(self, d):
         tr = self._tr
@@ -1002,12 +1006,21 @@ class LiveSeq(QObject):
             tr["done"](None)
             return
         tr["buf"] += bytes(d.get("bytes") or [])
-        if len(tr["buf"]) < S.TRACK_SIZE:
-            a = self.seq["addr"] + S.TRACK_OFF + S.TRACK_SIZE * tr["t"] + len(tr["buf"])
-            self.link.peek(a, S.TRACK_SIZE - len(tr["buf"]), "seqw:tr")
+        total = S.TRACK_SIZE * tr["n"]
+        if len(tr["buf"]) < total:
+            if self.link.recording:                  # recording started meanwhile: stop asking
+                self._tr = None
+                tr["done"](None)
+                return
+            a = tr["addr"] + S.TRACK_OFF + S.TRACK_SIZE * tr["t"] + len(tr["buf"])
+            self.link.peek(a, min(S.PEEK_MAX, total - len(tr["buf"])), "seqw:tr")
             return
         self._tr = None
-        tr["done"](S.parse_track(tr["buf"][:S.TRACK_SIZE]))
+        b, size = tr["buf"], S.TRACK_SIZE
+        if tr["n"] == 1:
+            tr["done"](S.parse_track(b[:size]))
+        else:
+            tr["done"]({tr["t"] + i: S.parse_track(b[i * size:(i + 1) * size]) for i in range(tr["n"])})
 
     def _ev_addr(self, idx):
         return self.seq["addr"] + S.EV_OFF + S.EV_SIZE * idx
@@ -2900,6 +2913,7 @@ class TrackRow(QWidget):
     def __init__(self, num, track, count, on_mute, on_solo):
         super().__init__()
         self.num = num
+        self.empty = count == 0                   # no notes: name + count dimmed (the 48 button lists these too)
         lay = QHBoxLayout(self)
         lay.setContentsMargins(6, 2, 6, 2)
         lay.setSpacing(6)
@@ -2973,7 +2987,8 @@ class TrackRow(QWidget):
         self.mute.setToolTip("Mute / unmute this track on the MPC (heard again once solo is off)" if native else
                              "Your mute from before the solo: it comes back at solo off" if solo_on else
                              "Mute / unmute this track on the MPC")
-        self.name.setStyleSheet("font-weight: bold;" + (f" color: {C['text_dim']};" if track["muted"] else ""))
+        self.name.setStyleSheet(("font-weight: normal;" if self.empty else "font-weight: bold;")
+                                + (f" color: {C['text_dim']};" if track["muted"] or self.empty else ""))
         self.solo.blockSignals(True)
         self.solo.setChecked(soloed)
         self.solo.blockSignals(False)
@@ -3144,6 +3159,14 @@ class SeqTrackPage(QWidget):
         self.all_btn.setToolTip("Overview: all tracks the same (no highlight), Fold over every track's pads.\n"
                                 "Stays on when the MPC changes track; click a track to leave it.")
         self.all_btn.clicked.connect(self._overview)
+        # 48 = list every track, also the empty ones (dimmed); off = only tracks in use: with notes, set up on the
+        # MPC (own name, a program, MIDI with a channel), the MPC's current one, and ones you clicked / edited
+        self.all48_btn = QPushButton("48")
+        self.all48_btn.setCheckable(True)
+        self.all48_btn.setToolTip("ON: list all 48 tracks (empty ones dimmed).\n"
+                                  "OFF: only tracks in use: with notes, set up on the MPC (own name, a program,\n"
+                                  "MIDI with a channel), the MPC's current track, and tracks you clicked or edited.")
+        self.all48_btn.toggled.connect(self._show_all48)
         # SOLO 21 + "solo off" live in this header row, next to All: a row that is already there, with a button
         # of the same height, so the track list doesn't jump down when a solo starts (it used to get its own row)
         # one yellow button shows the solo AND switches it off: "SOLO 21  ✕"
@@ -3155,6 +3178,7 @@ class SeqTrackPage(QWidget):
         th.addWidget(t)
         th.addStretch(1)
         th.addWidget(self.solo_off)
+        th.addWidget(self.all48_btn)
         th.addWidget(self.all_btn)
         ll.addLayout(th)
         opts = QHBoxLayout()
@@ -3179,7 +3203,8 @@ class SeqTrackPage(QWidget):
         # The help under the list: one line per tip, wrapped to the column (it used to run off the right edge).
         # It gives its room up when the list needs it (a low window, many tracks: _fit_hint); the same text is
         # always the tooltip of the TRACKS heading.
-        hint = self.hint = QLabel("Click a track to highlight it · All = overview of every track.\n"
+        hint = self.hint = QLabel("Click a track to highlight it · All = overview of every track · "
+                                  "48 = list the empty tracks too.\n"
                                   "M = mute · S = solo (Ctrl+click: more tracks).\n"
                                   "Dashed notes = muted track · +3 / −5 = 12 LEVELS tune (▸ = rows).\n"
                                   "Drag on an empty spot = select (Shift: add).\n"
@@ -3312,6 +3337,9 @@ class SeqTrackPage(QWidget):
                                                             # the MPC stayed on them: track -> record (see _keep)
         self._ghost = None                                  # the MPC's current track, listed although it has no notes
         self._ghost_since = None                            # when it got listed (None = hidden by hand: may go again)
+        self._table = {}                                    # all 48 track records of this sequence (read once per
+        self._table_name = None                             # sequence, in the background; _want_table)
+        self._table_tries = 0
         self._pending_add = None                            # an add waiting for its track's program table
         self._retry = None                                  # key of an edit refused while busy ("Del"): said again at the end
         self._bounce = None                                 # track to come back to after a re-pick (program change)
@@ -3448,19 +3476,23 @@ class SeqTrackPage(QWidget):
         if not same:
             self._pinned = {}                    # another sequence: its own empty tracks
             self.grid.refold()                   # and its own Fold rows
+        if not same:
+            self._table, self._table_name, self._table_tries = {}, None, 0   # its own track table (read anew)
         if seq:
             before = self.holder.pattern.tracks if self.holder.patterns else {}
+            had = {n.track for n in self.holder.pattern.notes.values()} if self.holder.patterns else set()
             if same and before is not seq["tracks"]:
                 for t, rec in before.items():    # listed before, no notes now (the last one removed): stays listed
                     if t not in seq["tracks"]:
                         if t == self._ghost:
                             seq["tracks"][t] = rec
-                        else:
+                        elif t in had or not self.all48_btn.isChecked():   # (48: only listed, nothing to keep)
                             self._pinned[t] = rec
             for t, rec in self._pinned.items():  # a re-read only lists tracks WITH notes: put the pinned ones back
                 seq["tracks"].setdefault(t, rec)
             if self._ghost not in seq["tracks"]:
                 self._ghost = None
+            self._track_view(seq)                # 48 on: every track; off: + the ones set up on the MPC
         if seq:
             p, lost = build_pattern(seq, self.link, self.maps)
             self._header()
@@ -3495,9 +3527,95 @@ class SeqTrackPage(QWidget):
             self.grid._sync_bars()               # expected, a timeout, a change on the MPC): zoom + scroll stay
         self.grid.update()
         self._ghost_check()                      # the MPC's track without notes: list it too (read async)
+        self._want_table()                       # all 48 track records, once per sequence (background)
         if getattr(self, "_retry", None):        # an edit refused while this read ran: say it can go now (a read
             hint = self._retry_hint()            # draws every note anew: nothing is selected any more)
             self.message.emit("Read from the MPC" + hint.replace(": press Del", ": select the notes, press Del"))
+
+    # ---- the whole track table: which tracks are set up, and the 48 button
+    @staticmethod
+    def _set_up(t, rec):
+        """A track without notes that was set up on the MPC: its own name, a program, or MIDI with a channel.
+        (A NEW sequence has 'Track01' .. 'Track48', program OFF, DRUM: none of these count.)"""
+        prog = (rec.get("program") or "").strip()
+        name = (rec.get("name") or "").strip()
+        return (prog not in ("", "OFF") or name not in ("", f"Track{t:02d}")
+                or (rec.get("type") == 1 and bool(rec.get("chan"))))
+
+    def _track_view(self, seq):
+        """Put the table's tracks into the app's copy: all of them (48 on), or only the set-up ones (48 off).
+        48 off also drops empty tracks that are only there because 48 was on (not pinned, not the MPC's)."""
+        tb = self._table if self._table_name == seq["name"] else {}
+        for t, rec in seq["tracks"].items():     # what the app read / wrote since is newer than the table
+            if t in tb:
+                tb[t] = rec
+        all48 = self.all48_btn.isChecked()
+        used = self._used_tracks()
+        if not all48:
+            keep = used | set(self._pinned) | {self._ghost, self.link.mpc_track}
+            for t in [t for t in seq["tracks"] if t not in keep and t in tb and not self._set_up(t, tb[t])]:
+                del seq["tracks"][t]
+        for t, rec in tb.items():
+            if all48 or self._set_up(t, rec):
+                seq["tracks"].setdefault(t, rec)
+        if all48 and self._ghost is not None:    # listed anyway: no ghost to drop later
+            self._ghost = None
+
+    def _want_table(self):
+        """Read all 48 track records once per sequence (72 PEEKs, ~2 s over MIDI, in between other requests).
+        Not while the MPC records, not while a sequence read runs (that one is fresher and comes first)."""
+        seq = self.live.seq
+        if (not seq or self._table_name == seq["name"] or self._table_tries >= 3 or self.link.recording
+                or self.live.reader.busy):
+            return
+        if self.live._tr is not None:            # another track record is being read: one at a time
+            QTimer.singleShot(300, self._want_table)
+            return
+        name, addr = seq["name"], seq["addr"]
+        self._table_tries += 1
+        if self.all48_btn.isChecked():
+            self.message.emit("Reading the track list from the MPC…")
+
+        def got(table):
+            s = self.live.seq
+            if not table or not s or s["name"] != name or s["addr"] != addr:
+                QTimer.singleShot(500, self._want_table)    # moved or switched meanwhile: try again (max 3)
+                return
+            self._table, self._table_name = table, name
+            listed = set(s["tracks"])
+            self._track_view(s)
+            if set(s["tracks"]) != listed:       # only then: the list (not the grid: a drag / selection goes on)
+                self._relist()
+            if self.all48_btn.isChecked():
+                self.message.emit("Track list read: all 48 tracks listed")
+        self.live.read_track(1, got, S.TRACKS)
+
+    def _show_all48(self, on):
+        """The 48 button: list every track (empty ones dimmed), or only the tracks in use."""
+        seq = self.live.seq
+        if not seq:
+            return
+        if on and self._table_name != seq["name"]:
+            self._table_tries = 0
+            self._want_table()                   # not read yet: they come in when it's done
+        if not on and self.link.mpc_track in seq["tracks"] and self.link.mpc_track not in self._used_tracks() \
+                and self.link.mpc_track not in self._pinned:
+            self._ghost, self._ghost_since = self.link.mpc_track, time.time()   # the MPC's: stays while it's on it
+        self._track_view(seq)
+        self._relist()
+
+    def _relist(self):
+        """Tracks came / went in the app's copy, notes didn't: only the list is built again. The grid's pattern
+        shares seq["tracks"] (build_pattern), so its notes, a drag in progress and the selection stay as they are."""
+        seq = self.live.seq
+        focus = self.grid.focus_track
+        self._want_maps()                        # a new track's program: its pad -> note table
+        self._fill_tracks()
+        self._focus(focus if seq and focus in seq["tracks"] else None)
+        self.grid.update()
+        if not self.live.reader.busy:
+            self.state.setText(self.live.live_text())
+            self.state.setToolTip(self.state.text())
 
     # ---- tracks without notes in the list (the MPC's current one = 'ghost'; others pinned by hand)
     def _used_tracks(self):
@@ -3860,10 +3978,14 @@ class SeqTrackPage(QWidget):
             why = self._track_write_why()
             if why:                                  # greyed out + the reason, like the sequences list's menu
                 grey_out(menu, why, [act, prog.menuAction()])
-            if num in self._pinned and num not in self._used_tracks():
+            if num in self._pinned and num not in self._used_tracks() and not self.all48_btn.isChecked():
                 act = menu.addAction(f"Hide track {num:02d} (no notes)")
                 act.triggered.connect(lambda: self._hide_track(num))
             menu.addSeparator()
+        if self.all48_btn.isChecked():           # every track is listed already
+            if menu.actions():
+                self._popup(menu, self.tracks.viewport().mapToGlobal(pos))
+            return
         sub = menu.addMenu("Show a track without notes")
         for b, bank in enumerate("ABCD"):
             bm = sub.addMenu(f"{bank}1 – {bank}12  (tracks {b * 12 + 1:02d}–{b * 12 + 12:02d})")

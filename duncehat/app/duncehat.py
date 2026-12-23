@@ -21,6 +21,7 @@ Modes (Ctrl+1 … Ctrl+4, or the switch at the top):
                Parked on 2026-12-12 so it doesn't get in the way; comes back later as "DAW mode"
                (build in the app, bounce to the MPC over USB).
 """
+import json
 import os
 import sys
 import time
@@ -648,12 +649,38 @@ class MainWindow(QMainWindow):
         super().closeEvent(e)
 
 
+def remember_view(page):
+    """View choices that survive a restart, in Documents/duncehatOS/settings.json (now: the 48 button in SEQ +
+    TRACK). Only the real app calls this (main()): tests build pages without it, so they start from the defaults."""
+    d = os.path.join(QStandardPaths.writableLocation(QStandardPaths.DocumentsLocation), "duncehatOS")
+    path = os.path.join(d, "settings.json")
+    try:
+        with open(path, encoding="utf-8") as f:
+            saved = json.load(f)
+    except (OSError, ValueError):
+        saved = {}                                # no file yet (or a broken one): the defaults
+    if not isinstance(saved, dict):
+        saved = {}
+    page.all48_btn.setChecked(bool(saved.get("all48_tracks", False)))
+
+    def save(on):
+        saved["all48_tracks"] = bool(on)
+        try:
+            os.makedirs(d, exist_ok=True)
+            with open(path, "w", encoding="utf-8") as f:
+                json.dump(saved, f, indent=1)
+        except OSError:
+            pass                                  # not worth a message: it's only a view choice
+    page.all48_btn.toggled.connect(save)
+
+
 def main():
     app = QApplication(sys.argv)
     app.setApplicationName(APP)
     app.setStyleSheet(STYLESHEET)
     win = MainWindow(demo="--demo" in sys.argv, led_debug="--led-debug" in sys.argv, daw="--daw" in sys.argv,
                      live_writes="--live-writes" in sys.argv)
+    remember_view(win.seqpage)
     win.show()
     port = debug_port_from_argv(sys.argv)
     if port:                                      # off unless asked: lets duncehat_mcp.py drive the app
