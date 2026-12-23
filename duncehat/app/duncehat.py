@@ -412,6 +412,8 @@ class MainWindow(QMainWindow):
         b.setMenu(m)
         return b
 
+    STICKERS = "Keyboard stickers on the panel (H)"
+
     def _settings_menu(self):
         m = QMenu(self)
         sub = m.addMenu("Pads send")
@@ -433,7 +435,7 @@ class MainWindow(QMainWindow):
             grp2.addAction(a)
             ch.addAction(a)
         m.addSeparator()
-        a = m.addAction("Keyboard stickers on the panel (H)")
+        self.stickers_act = a = m.addAction(self.STICKERS)  # the stickers are on MPC MODE's panel: set_mode greys it
         a.triggered.connect(lambda: (setattr(self.panel, "hints", not self.panel.hints), self.panel.update()))
         a = m.addAction("Re-read pad notes from the MPC")
         a.triggered.connect(self.link._read_note_map)
@@ -472,6 +474,8 @@ class MainWindow(QMainWindow):
         self.stack.setCurrentIndex(i)
         self.switch.set(i)
         self.remote.setVisible(i in (1, 2, 3))        # MPC MODE has the whole panel already
+        self.stickers_act.setEnabled(i == 0)          # the stickers belong to MPC MODE's panel
+        self.stickers_act.setText(self.STICKERS + ("" if i == 0 else "  ·  only in MPC MODE"))
         (self.panel, self.seqpage.grid, self.synthpage, self.history.list, self.gridpage.grid if self.gridpage else None)[i].setFocus()
         self.say(("MPC MODE · click anything · press H for keyboard stickers",
                   "SEQ + TRACK · the MPC's sequence, live · click a track to highlight it, a note to see what it is"
@@ -578,34 +582,59 @@ class MainWindow(QMainWindow):
             self.say(f"autosave failed: {e}")
 
     def show_help(self):
-        QMessageBox.information(self, APP, (
-            "MPC MODE\n"
-            "• Click any button, pad or cursor key: it goes to the MPC as if you pressed it.\n"
-            "• Pads: higher on the pad = harder hit (FULL LEVEL on = 127).\n"
-            "• MODE, SHIFT, REC, OVERDUB, ERASE, NOTE REPEAT, NUMERIC, TAP TEMPO: click = held until the next control\n  (MODE then a pad = that mode, REC then PLAY = record).\n"
-            "• DATA wheel: drag around it, or scroll on the wheel or the LCD.\n"
-            "• Keyboard: H shows the stickers. Pads Z X C / A S D / Q W E / 1 2 3, arrows, PgUp/PgDn, Space,\n"
-            "  Enter = DO IT, Esc = CANCEL, F1–F4 = banks.\n"
-            "• The volume/gain knobs and the Q-link slider are analog: only on the MPC itself.\n"
-            "• LEDs follow what you do in the app (the MPC doesn't report them).\n\n"
-            "SEQ + TRACK (live)\n"
-            "• Shows the sequence that is selected on the MPC and keeps following it: another sequence, new\n"
-            "  notes, mutes, the playhead. ↻ after step edits on the MPC (those don't change the size).\n"
-            "• Tracks: click one to highlight it. Dashed notes = muted. L1–L12 = 12 LEVELS notes.\n"
-            "• While the MPC records, the app sends nothing (it would end up in your sequence).\n"
-            "• M = mute/unmute on the MPC: only with --live-writes (not tested on the hardware yet).\n\n"
-            "DAW (parked, --daw)\n"
-            "• Grid: click = add, drag = move, right edge = length, right-click/double-click = delete,\n"
-            "  Ctrl+drag = select box, Alt+drag = copy, Ctrl+wheel = zoom, Q = quantize, Ctrl+D = duplicate.\n"
-            "• ▶ plays the pattern through the MPC's sounds. ● records what you hit on the MPC's pads.\n"
-            "• Export a MIDI file from the pattern menu (⋯) and LOAD it on the MPC.\n"
-            "• History (DAW side panel): every edit, click one to jump back. Ctrl+Z / Ctrl+Y.\n\n"
-            "SYNTH\n"
-            "• The Mono Synth runs on the MPC: LOAD HUB.WAV, then MONOSYN.WAV, then press TURN ON here.\n"
-            "• Knobs: drag up/down or scroll. Double-click = start value. Keys: Z S X … / Q 2 W …, Esc = panic.\n"
-            "• Sequence it with an MPC track of type MIDI on the synth's channel. Not together with Master FX.\n\n"
-            "HISTORY\n"
-            "• Every MPC action and every edit, in its own tab. Untick 'MPC actions' to see only your edits.\n\n"
+        box = QMessageBox(QMessageBox.Information, APP, self.help_text(), QMessageBox.Ok, self)
+        box.setStyleSheet("#qt_msgbox_label { min-width: 720px; }")   # the narrow default: taller than a laptop screen
+        box.exec()
+
+    def help_text(self):
+        # One bullet = one line here: the message box wraps them itself (hard breaks inside a bullet gave broken lines)
+        return "\n".join((
+            "MPC MODE",
+            "• Click any button, pad or cursor key: it goes to the MPC as if you pressed it.",
+            "• Pads: higher on the pad = harder hit (FULL LEVEL on = 127).",
+            "• MODE, SHIFT, REC, OVERDUB, ERASE, NOTE REPEAT, NUMERIC, TAP TEMPO: click = held until the next control "
+            "(MODE then a pad = that mode, REC then PLAY = record).",
+            "• DATA wheel: drag around it, or scroll on the wheel or the LCD.",
+            "• Keyboard: H shows the stickers. Pads Z X C / A S D / Q W E / 1 2 3, arrows, PgUp/PgDn, Space, "
+            "Enter = DO IT, Esc = CANCEL, F1–F4 = banks.",
+            "• The volume/gain knobs and the Q-link slider are analog: only on the MPC itself.",
+            "• LEDs follow what you do in the app (the MPC doesn't report them).",
+            "",
+            "SEQ + TRACK (the MPC's own sequence, live)",
+            "• Follows the sequence selected on the MPC: another sequence, new notes, mutes, the playhead. "
+            "↻ Read again after step edits on the MPC (the app doesn't see those).",
+            "• LIVE EDIT off = the app only watches. On = changes go straight into the MPC's memory (not the card: "
+            "SAVE on the MPC to keep them). No Ctrl+Z for these. While the MPC records the app sends nothing.",
+            "• Top bar: click the name = rename; bars / BPM = length and tempo; Grid + swing follow the MPC's Timing "
+            "Correct (LIVE EDIT: set it); Quantize (Q); Fold = only pads with notes; ⇔ ⇕ or Ctrl / Alt + wheel = "
+            "zoom; SEQS / PADS show or hide those panels.",
+            "• SEQUENCES: click one = the MPC switches to it (while playing: queued next). Right-click: new / copy / "
+            "delete, Fix tempo (all sequences one BPM). LIVE EDIT, MIDI Screen v14.",
+            "• TRACKS: click = highlight (and select it on the MPC), All = overview. M = mute, S = solo "
+            "(Ctrl+click: more tracks). Right-click: rename, program, show a track without notes.",
+            "• Notes: click = what it is (audition: hear it), Tab / Shift+Tab = next / previous, drag on an empty "
+            "spot = select (Shift: add), Ctrl+A = all. Right-click a note: go to track, piano roll, select, "
+            "quantize, delete, move / copy to a track. Dashed = muted track.",
+            "• LIVE EDIT: drag a note = time / pad, its right edge = length, the velocity lane = velocity. MPC "
+            "stopped: double-click = add a note (highlighted track) / remove it, Del = remove, Ctrl+C or Ctrl+X, "
+            "click a spot, Ctrl+V = paste.",
+            "• 12 LEVELS: +3 / −5 on a note = its tune; ▸ next to a pad name = one row per semitone. Double-click a "
+            "pad name = its piano roll (the keys play the pad at that pitch; Esc = back).",
+            "• PADS (under the grid): sound settings of the MPC's current program, per pad and layer L1–L4 "
+            "(changes need LIVE EDIT).",
+            "• Card → PC / Card → MPC (top right): the MPC's card as a drive in Windows and back, without pulling "
+            "the cable (MIDI Screen v16).",
+            "",
+            "SYNTH",
+            "• The Mono Synth runs on the MPC: LOAD HUB.WAV, then MONOSYN.WAV, then press TURN ON here.",
+            "• Knobs: drag up/down or scroll. Double-click = start value. Keys: Z S X … / Q 2 W …, Esc = panic.",
+            "• Sequence it with an MPC track of type MIDI on the synth's channel. Not together with Master FX.",
+            "",
+            "HISTORY",
+            "• Every MPC action and every edit, in its own tab. Untick 'MPC actions' to see only your edits.",
+            "",
+            "DAW: parked (start with --daw to see it).",
+            "",
             "Ctrl+1 … Ctrl+4 switch modes (Ctrl+5 = DAW with --daw) · F11 full screen"))
 
     def closeEvent(self, e):

@@ -23,7 +23,7 @@ import os
 import struct
 import time
 
-from PySide6.QtCore import Qt, QObject, QTimer, Signal, QStandardPaths
+from PySide6.QtCore import Qt, QObject, QTimer, Signal, QStandardPaths, QSize
 from PySide6.QtWidgets import (QWidget, QVBoxLayout, QHBoxLayout, QLabel, QPushButton, QCheckBox, QListWidget,
                                QListWidgetItem, QSplitter, QScrollBar, QApplication, QMenu, QMessageBox,
                                QDoubleSpinBox, QInputDialog, QSpinBox, QWidgetAction,
@@ -38,7 +38,7 @@ from PySide6.QtCore import QRectF, QPointF, QEvent
 from theme import C, ui_font
 from progedit import PadPanel
 from chroma import Audition                 # plays one pad at any pitch (retune it, hit it, put the tune back)
-from seqlist import SeqPanel
+from seqlist import SeqPanel, grey_out, popup
 
 BARS_WAIT_MS = 700            # length box: same idea (shortening may ask a question: wait for the last click)
 TEMPO_WAIT_MS = 500           # tempo box: write this long after the last change (turning = many small steps)
@@ -52,6 +52,25 @@ OCT_CHECK_EVERY = 20                 # every 20th watch: look for the OCTNOTES h
 TC_NAMES = [("1/8", 48), ("1/8(3)", 32), ("1/16", 24), ("1/16(3)", 16), ("1/32", 12), ("1/32(3)", 8), ("OFF", 1)]
 TC_CHECK_EVERY = 3                   # every 3rd watch: the MPC's Timing Correct + swing (one 2-byte PEEK)
 MUTES_PER_TICK = 2                   # mute bytes read per check (round-robin), never all tracks in one burst
+
+
+def plural(n, word):
+    """'1 note', '2 notes' (every count shown to the user goes through here)."""
+    return f"{n} {word}{'' if n == 1 else 's'}"
+
+
+def skipped_text(seq, short=False):
+    """The events the grid doesn't show (not notes), the same words in the top bar and the status line:
+    '⚠ 1 SysEx event (not shown)', '3 other events (not shown)', both joined with '+'. '' = none.
+    SysEx in a sequence = something got recorded that shouldn't have (see link.recording); other types: pitch
+    bend / Q-link / ...? (types in --seq-debug). short = without '(not shown)'."""
+    sysex = seq["types"].get(0xF0, 0)
+    other = seq["skipped"] - sysex
+    parts = ([f"⚠ {plural(sysex, 'SysEx event')}"] if sysex else []) + \
+            ([plural(other, "other event")] if other else [])
+    if not parts:
+        return ""
+    return " + ".join(parts) + ("" if short else " (not shown)")
 
 
 class LiveSeq(QObject):
@@ -76,6 +95,7 @@ class LiveSeq(QObject):
         self.reader.progress.connect(lambda g, t: self.status.emit(f"reading {min(100, 100 * g // max(1, t))}%"))
         link.peek_reply.connect(self._on_reply)
         self.seq = None               # last full read (dict from SeqReader)
+        self._again = False           # read() asked while a read was in flight: read again when it ends
         self.active = False           # page visible: only then do we watch
         self.follow = True
         self._tr = None                   # track record read in progress (read_track)
@@ -123,7 +143,12 @@ class LiveSeq(QObject):
     # ---- full read
     def read(self):
         if self.reader.busy:
+            # Asked again mid-read (a sequence op, a write that needs a re-read): the read in flight may have
+            # started BEFORE that change (blocks moved, notes added). Don't drop the ask: read once more when this
+            # one ends, and don't show the old result (seen 2026-12-23: after NEW the grid kept another sequence).
+            self._again = True
             return
+        self._again = False
         if self.link.recording:
             self.status.emit("MPC is recording: reading waits until it stops")
             return
@@ -132,6 +157,10 @@ class LiveSeq(QObject):
         self.reader.start()
 
     def _read_done(self, seq):
+        if self._again and not self.link.recording:     # asked again while this one was read: it may be stale
+            self.read()
+            return
+        self._again = False
         self.seq = seq
         self.anchor = None
         self._pp = None
@@ -141,18 +170,49 @@ class LiveSeq(QObject):
         self.status.emit(self.live_text())
         self.changed.emit()
 
-    def live_text(self):
+    def past_end(self):
+        """How many notes start after the last bar. The MPC keeps them but doesn't play them (seen with sequences
+        made shorter on the MPC itself); the grid doesn't draw them either. Nothing deletes them by itself."""
         seq = self.seq
-        t = f"live · {len(seq['notes'])} notes · {len(seq['tracks'])} tracks"
-        sysex = seq["types"].get(0xF0, 0)
-        other = seq["skipped"] - sysex
-        if sysex:              # SysEx in the sequence = something got recorded that shouldn't have (see link)
-            t += f" · ⚠ {sysex} SysEx events in this sequence"
-        if other:              # not notes, not SysEx: pitch bend / Q-link / ...? (types in --seq-debug)
-            t += f" · {other} other events (not shown yet)"
-        return t
+        return sum(1 for e in seq["notes"] if e["tick"] >= self.length) if seq else 0
+
+    def live_variants(self):
+        """The top bar's line, long -> short (the label shows the longest that fits; the note count always stays)."""
+        seq = self.seq
+        notes = plural(len(seq["notes"]), "note")
+        past = self.past_end()
+        past_t = f" · {past} past the end" if past else ""
+        skipped = skipped_text(seq)
+        warn = " ⚠" if past or skipped else ""
+        mid = f"{notes}{past_t} · {plural(len(seq['tracks']), 'track')}"
+        sx = " ⚠" if skipped else ""
+        out = [f"live · {mid}" + (f" · {skipped}" if skipped else ""),
+               f"live · {mid}" + (f" · {skipped_text(seq, short=True)}" if skipped else ""),
+               f"live · {mid}{sx}", mid + sx, notes + past_t + sx, notes + warn]
+        return [v for k, v in enumerate(out) if v not in out[:k]]
+
+    def live_tip(self):
+        """Tooltip of the top bar's line: the whole text, and what the warnings mean."""
+        seq = self.seq
+        tip = [self.live_variants()[0]]
+        if self.past_end():
+            tip.append(f"{self.past_end()} past the end: notes after the last bar ({seq['bars']}). The MPC doesn't "
+                       "play them and the grid doesn't draw them (Tab skips them). Nothing is deleted: make the "
+                       "sequence longer to see them again.")
+        if seq["types"].get(0xF0, 0):
+            tip.append("SysEx events: the MPC records every SysEx that comes in on MIDI IN while REC / OVERDUB is on "
+                       "(e.g. an app message sent during a take). They don't sound; the app doesn't show or change "
+                       "them.")
+        return "\n".join(tip)
+
+    def live_text(self):
+        return self.live_variants()[0]
 
     def _read_failed(self, text):
+        if self._again and not self.link.recording:
+            self.read()                         # asked again meanwhile: that read may well work
+            return
+        self._again = False
         if "No sequence" in text:
             self.seq = None
             self.changed.emit()
@@ -1189,6 +1249,7 @@ class LiveSeq(QObject):
                 self._local_move(op["n"], d["idx"], op["tick"])
             sw["todo"].pop(0)
             sw["ok"].append(op)
+            self.status.emit(self.live_text())          # the top bar's note count follows every note, not only the end
             self._sw_next()
 
     # the app's copy follows the MPC (same rules as the MPC: a new tick goes after the events with the same tick)
@@ -1383,8 +1444,12 @@ class FieldSelect(QObject):
         self.moves = 0
         self.hold = 0.0
         self.step = "lcd"
-        L.tap(self.KEY)
+        self._press_key(v)
         self.timer.start(int(self.WAIT_LCD * 1000))
+
+    def _press_key(self, v):
+        """Press the page key (the history gets one line for it, see link.tap)."""
+        self.link.tap(self.KEY)
 
     def _lcd_text(self):
         if not self.lcd:
@@ -1488,6 +1553,21 @@ class TrackSelect(FieldSelect):
 
     KEY, ADDR, LO, HI = "TRACK", P.CUR_TRACK, 1, 48
     NOUN, TAG = "track", "seqt:"
+    describe = None                       # set by the page: track number -> "Track 03 (Snare)" for the history
+
+    def select(self, v, log=True):
+        """log = False: no history line for this one (the page's re-pick logs its own, once)."""
+        self._log = log
+        super().select(v)
+
+    def _press_key(self, v):
+        """[TRACK] without link.tap's bare "TRACK" history line: one line that says which track instead."""
+        L = self.link
+        L.press(self.KEY)
+        L.release(self.KEY)
+        if getattr(self, "_log", True):
+            what = self.describe(v) if self.describe else f"Track {v:02d}"
+            L.sent.emit(f"TRACK → {what}")
 
     def _cur(self):
         return self.link.mpc_track
@@ -1856,8 +1936,11 @@ class LiveGrid(GridView):
         double-click empty spot   add a note there (pad row, snapped) on the picked track -> `add_requested`
         double-click a note       remove it; Del / Backspace = remove the selected notes -> `delete_requested`
         click an empty spot       puts the paste marker there (dashed line)
-        drag on an empty spot     box select (Shift = add to the selection); works any time, LIVE EDIT or not
-        Ctrl+C / Ctrl+X / Ctrl+V  copy / cut / paste at the marker -> `paste_requested`; Ctrl+A = select all
+        drag on an empty spot     box select (Shift = add to the selection); works any time, LIVE EDIT or not; also
+                                  Ctrl+drag (even on a note) and a drag from a pad name into the grid (tick 0 notes)
+        Ctrl+C / Ctrl+X / Ctrl+V  copy / cut / paste at the marker, snapped to the grid (Ctrl+Shift+V = exactly there)
+                                  -> `paste_requested`; the pasted notes come selected; Ctrl+A = select all
+        Esc                       clears the selection; in the piano roll, with nothing selected: back to the pads
     The page writes them into the MPC (LiveSeq.write_notes) and puts back what the MPC didn't take.
 
     Velocity lane scope (it got crowded with every note of every track on one strip): the lane's own bars are the
@@ -1879,6 +1962,7 @@ class LiveGrid(GridView):
     track_jump = Signal(object)          # note menu "Go to track": highlight the note's track, keep the note picked
     play_requested = Signal(object)      # note menu "Play": hear this note's pad (also with audition off)
     cursor_tick = None               # paste marker (tick) or None
+    cursor_raw = None                # the marker's exact (unsnapped) tick: Ctrl+V snaps it to the grid of NOW
     live_clip = []                   # copied notes: [{"dt", "pad", "len", "vel", "track"}]
     busy = False                     # set by the page while a write job runs
     _quiet = False                   # picked by a right-click: no audition
@@ -1908,7 +1992,7 @@ class LiveGrid(GridView):
         super().paintEvent(e)
         if self.cursor_tick is not None:                     # paste marker: dashed line where Ctrl+V pastes
             g = self.grid_rect()
-            x = self.x_of(self.cursor_tick)
+            x = self.x_of(self.paste_tick())
             if g.left() <= x <= g.right():
                 p = QPainter(self)
                 pen = QPen(QColor(C["accent"]), 1.2, Qt.DashLine)
@@ -1963,24 +2047,16 @@ class LiveGrid(GridView):
         self.message.emit(f"velocity {vel}")
 
     # ---- note length
-    EDGE_MIN_W = 16                       # px: narrower notes are all "move"; their length grip sits just after them
-    EDGE_OUT = 6                          # px: width of that grip outside the note
+    EDGE_MIN_W = 9                        # px: narrower notes are all "move" (zoom in to change their length)
 
     def _on_edge(self, n, pos):
-        """Is pos on note n's length grip? Wide notes: the right end inside the note. Narrow notes (short hats when
-        zoomed out): a small zone just AFTER the note, so the note itself can still be grabbed to move it."""
+        """Is pos on note n's length grip: the right end INSIDE the note (3..8 px, at least 6 px are left to move
+        it). What you see is what you grab: a press just next to a note is an empty spot (box / paste marker).
+        (Claude 2026-12-23: the old grip reached 6 px past narrow notes, so a box started there grabbed the note.)"""
         r = self.note_rect(n)
-        if r.width() >= self.EDGE_MIN_W:
-            return pos.x() > r.right() - max(4, min(8, r.width() / 4))
-        return r.right() <= pos.x() <= r.right() + self.EDGE_OUT and r.top() <= pos.y() <= r.bottom()
-
-    def _edge_note(self, pos):
-        """A narrow note whose outside length grip is under pos (only asked where no note is under the mouse)."""
-        for n in reversed(self.visible_notes()):
-            r = self.note_rect(n)
-            if r.width() < self.EDGE_MIN_W and n.ev is not None and self.pickable(n) and self._on_edge(n, pos):
-                return n
-        return None
+        if r.width() < self.EDGE_MIN_W or not r.contains(pos):
+            return False
+        return pos.x() > r.right() - max(3, min(8, r.width() / 4))
 
     def _len_drag(self, pos, free):
         d = self.drag
@@ -2102,12 +2178,16 @@ class LiveGrid(GridView):
                 self.set_active_pad(pad)
             if not self.link.recording:
                 super().mousePressEvent(e)       # audition the pad
+                if self.drag and self.drag.get("mode") == "audition" and e.button() == Qt.LeftButton:
+                    # dragged on into the grid = a selection box from here (see mouseMoveEvent): the name column is
+                    # the only spot left of tick 0, so a box can start before notes at the very start
+                    self.drag.update(p0=pos, shift=bool(e.modifiers() & Qt.ShiftModifier))
             return
         n = self.note_at(pos) if g.contains(pos) else None
-        if n is None and e.button() == Qt.LeftButton and g.contains(pos) and self.other_note_at(pos) is not None:
+        if e.modifiers() & Qt.ControlModifier and e.button() == Qt.LeftButton:
+            n = None                             # Ctrl+drag = selection box, also when it starts on a note (FL Studio)
+        elif n is None and e.button() == Qt.LeftButton and g.contains(pos) and self.other_note_at(pos) is not None:
             self.message.emit("Another track's note: right-click it → Go to track")
-        if n is None and g.contains(pos) and e.button() == Qt.LeftButton and self.link.allow_writes:
-            n = self._edge_note(pos)             # just after a narrow note: its length grip
         before_sel = set(self.sel)
         on_edge = bool(n and e.button() == Qt.LeftButton and n.ev is not None and self.link.allow_writes
                        and self._on_edge(n, pos))
@@ -2142,7 +2222,8 @@ class LiveGrid(GridView):
         if d and d.get("mode") == "box":
             if not d["moved"]:                       # a click, not a drag: paste marker here
                 pos = e.position()
-                self.cursor_tick = max(0, min(self.pat.length - 1, self.snap_tick(self.tick_of(pos.x()), "floor")))
+                self.cursor_raw = max(0, min(self.pat.length - 1, int(self.tick_of(pos.x()))))
+                self.cursor_tick = max(0, min(self.pat.length - 1, self.snap_tick(self.cursor_raw, "floor")))
             else:
                 k = len(self.sel)
                 self.message.emit(f"{k} note{'s' * (k != 1)} selected" + (" · Ctrl+C to copy, Del to remove"
@@ -2171,6 +2252,17 @@ class LiveGrid(GridView):
 
     def mouseMoveEvent(self, e):
         m = self.drag.get("mode") if self.drag else None
+        if m == "audition" and "p0" in self.drag and e.position().x() >= HEADER_W + 4:
+            # from a pad name into the grid: the pad's note off, a box from the press on (it catches tick 0 notes;
+            # Claude 2026-12-23: a box couldn't start left of them, the press there auditioned or grabbed a note)
+            d = self.drag
+            self.link.play_pad_note(d["pad"], 0, False)
+            self.drag = {"mode": "box", "p0": d["p0"], "p1": d["p0"], "base": set(self.sel) if d["shift"] else set(),
+                         "moved": False}
+            if not d["shift"]:
+                self.sel = set()
+            self.active_pad = None                       # (like a box from an empty spot: the lane shows all notes)
+            m = "box"
         if m == "key":                                   # glide over the keyboard with the button held
             tune = self.tune_at(e.position().y())[1]
             if tune is not None and tune != self.drag["tune"]:
@@ -2214,8 +2306,6 @@ class LiveGrid(GridView):
                 self.setCursor(Qt.PointingHandCursor)
                 return
             n = self.hover_note
-            if n is None and self.link.allow_writes and self.grid_rect().contains(e.position()):
-                n = self._edge_note(e.position())
             if n and self.link.allow_writes and n.ev is not None and self._on_edge(n, e.position()):
                 self.setCursor(Qt.SizeHorCursor)     # grab here for length
             else:
@@ -2253,6 +2343,16 @@ class LiveGrid(GridView):
         if 0 <= pad < 48:
             t = max(0, min(self.pat.length - 1, self.snap_tick(self.tick_of(pos.x()), "floor")))
             self.add_requested.emit(pad, t, S.tune_byte(tune) if tune is not None else 0)
+
+    def paste_tick(self, free=False):
+        """Where Ctrl+V pastes: the marker snapped to the grid as it is NOW, like a double-click add ("floor": the
+        grid line at or before the spot). The grid may have changed since the click (Claude 2026-12-23: a paste
+        landed on 13.1.08 with Grid 1/16, the marker was put with 1/32T). free (Ctrl+Shift+V) = exactly there."""
+        if self.cursor_tick is None:
+            return None
+        raw = self.cursor_tick if self.cursor_raw is None else self.cursor_raw
+        t = raw if free else self.snap_tick(raw, "floor")
+        return max(0, min(self.pat.length - 1, t))
 
     def _shift_changed(self, e):
         d = self.drag
@@ -2295,6 +2395,28 @@ class LiveGrid(GridView):
     def fold_counts(self, n):
         """Fold: a pad keeps its row when the highlighted track (or, with none, any track) has a note on it."""
         return self.pickable(n)
+
+    _fold_seen = None                # pads that had a row since the last (re)fold: they keep it while you edit
+    _fold_key = None
+
+    def fold_hidden(self):
+        """GridView's Fold, but a row you have seen stays while you edit: removing a pad's last note (or adding the
+        first note on an empty track, which shows all 48 rows) would make the rows below jump, and the next click
+        would land on another pad. Rows only go at a re-fold: Fold off / on, another highlighted track, hide muted,
+        another sequence (`refold`)."""
+        hidden = super().fold_hidden()
+        if not self.fold or self.roll is not None:
+            return hidden
+        key = (self.focus_track, self.hide_muted)
+        if self._fold_seen is None or self._fold_key != key:
+            self._fold_key, self._fold_seen = key, set()
+        self._fold_seen |= set(range(48)) - hidden
+        return frozenset(hidden - self._fold_seen)
+
+    def refold(self):
+        """Fold afresh: only pads with notes get a row again."""
+        self._fold_seen = None
+        self._lay = None
 
     # ---- Quantize (top bar button, Q, note menu): the selected notes onto the grid (the Grid box = self.snap)
     def grid_name(self):
@@ -2341,8 +2463,10 @@ class LiveGrid(GridView):
 
     def step_note(self, d):
         """Select the next (d = 1) / previous (d = -1) note of what you can pick, sorted by time then pad. Starts
-        after the selection, else from the paste marker / start. Wraps around at the end."""
-        notes = sorted((n for n in self.visible_notes() if self.pickable(n) and n.ev is not None),
+        after the selection, else from the paste marker / start. Wraps around at the end. Notes past the end of
+        the sequence are skipped: the grid doesn't draw them (the top bar counts them: 'N past the end')."""
+        end = self.pat.length
+        notes = sorted((n for n in self.visible_notes() if self.pickable(n) and n.ev is not None and n.tick < end),
                        key=lambda n: (n.tick, n.pad, n.id))
         if not notes:
             self.refused.emit("No notes to step through" + (f" on track {self.focus_track:02d}"
@@ -2585,13 +2709,15 @@ class LiveGrid(GridView):
                 a.triggered.connect(lambda _c=False, t=t, sel=sel: signal.emit(sel, t))
 
     def _popup(self, menu, at):
-        """Open a menu and wait for the choice (its own method so tests can look at the menu instead)."""
-        menu.exec(at)
+        """Open a menu, don't wait: the choice runs through the items' triggered signals (its own method so tests
+        can look at the menu instead)."""
+        popup(self, menu, at)
 
     def keyPressEvent(self, e):
         if self._shift_changed(e):
             return
-        if e.key() == Qt.Key_Escape and not self.drag and self.roll is not None:
+        # Esc: first the selection goes (nothing left for a stray Del), the next Esc leaves the piano roll
+        if e.key() == Qt.Key_Escape and not self.drag and self.roll is not None and not self.sel:
             self.close_roll()
             return
         if e.key() == Qt.Key_Escape and not self.drag:
@@ -2607,8 +2733,8 @@ class LiveGrid(GridView):
         sel = [n for n in self.selected() if n.ev is not None]
         if k in (Qt.Key_Delete, Qt.Key_Backspace) and sel:
             self.delete_requested.emit(sel)
-        elif ctrl and k == Qt.Key_A:
-            self.sel = {n.id for n in self.visible_notes() if self.pickable(n)}
+        elif ctrl and k == Qt.Key_A:                 # (not the notes past the end: you can't see them)
+            self.sel = {n.id for n in self.visible_notes() if self.pickable(n) and n.tick < self.pat.length}
             self.selection_changed.emit()
             self.update()
         elif k == Qt.Key_Q and not ctrl:
@@ -2628,13 +2754,148 @@ class LiveGrid(GridView):
                 self.refused.emit("Nothing copied yet: select notes, Ctrl+C")
             elif self.cursor_tick is None:
                 self.refused.emit("Click an empty spot first (dashed line): Ctrl+V pastes there")
-            else:
-                self.paste_requested.emit(self.cursor_tick)
+            else:                                    # (Shift = free: no snapping, like dragging)
+                self.paste_requested.emit(self.paste_tick(free=bool(e.modifiers() & Qt.ShiftModifier)))
         else:
             e.ignore()
 
 
+# ------------------------------------------------------------------ top bar
+class FitLabel(QLabel):
+    """A one-line label that never pushes its neighbours away (the top bar's state line). It shows the longest of
+    its variants (long -> short) that fits; when even the shortest doesn't, that one cut off with '…'. The full
+    text is always in the tooltip. text() = the full text (what was set), not the shortened one on screen.
+    The narrowest it gets = the shortest variant (so with variants the important part stays readable);
+    a plain text without variants may shrink to 60 px."""
+
+    def __init__(self, text=""):
+        super().__init__()
+        self._full, self._variants = "", [""]
+        self.min_changed = None                   # called when the narrowest width changes (the top bar re-fits)
+        self.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Preferred)
+        self.setText(text)
+
+    def text(self):
+        return self._full
+
+    def setText(self, text, variants=None, tip=None):
+        self._full = text
+        self._variants = list(variants or [text])
+        self.setToolTip(tip or text)
+        fm = self.fontMetrics()
+        short = fm.horizontalAdvance(self._variants[-1]) + 4 if variants else 60
+        if short != self.minimumWidth():
+            self.setMinimumWidth(short)
+            if self.min_changed:
+                self.min_changed()
+        self._fit()
+
+    def sizeHint(self):
+        s = super().sizeHint()
+        s.setWidth(self.fontMetrics().horizontalAdvance(self._variants[0]) + 4)
+        return s
+
+    def _fit(self):
+        fm, w = self.fontMetrics(), self.width() - 4
+        show = next((v for v in self._variants if fm.horizontalAdvance(v) <= w), None)
+        if show is None:
+            show = fm.elidedText(self._variants[-1], Qt.ElideRight, max(0, w))
+        if show != super().text():
+            super().setText(show)
+
+    def resizeEvent(self, e):
+        super().resizeEvent(e)
+        self._fit()
+
+
+class TopBar(QWidget):
+    """The SEQ + TRACK top bar. It has to fit a 1366 px laptop screen too: when the window is too narrow for the
+    whole bar, it tightens step by step (apply(level), level 0 = as designed; see SeqTrackPage._bar_level) instead
+    of making the window wider. Each level's minimum width is measured (fonts differ per OS) by trying it, and the
+    first level that fits is used; the window's minimum = the last (tightest) level's. Measured again only when a
+    widget's size changes (a sequence name, LIVE EDIT ON/OFF, the state line)."""
+
+    def __init__(self, apply, levels):
+        super().__init__()
+        self.apply, self.levels, self.level = apply, levels, 0
+        self._mins, self._sig, self._busy = None, None, False
+
+    def _signature(self):
+        lay = self.layout()
+        ws = [lay.itemAt(i).widget() for i in range(lay.count())]
+        return (self.level,) + tuple((0 if w.sizePolicy().horizontalPolicy() == QSizePolicy.Ignored else
+                                      w.sizeHint().width(), w.minimumWidth(), w.isVisible()) for w in ws if w)
+
+    def refit(self):
+        if self._busy or self.layout() is None:
+            return
+        self._busy = True
+        try:
+            sig = self._signature()
+            if self._mins is None or sig != self._sig:
+                keep, mins = self.level, []
+                for k in range(self.levels):
+                    self.apply(k)
+                    self.layout().invalidate()
+                    mins.append(self.layout().minimumSize().width())
+                self.apply(keep)
+                self.layout().invalidate()
+                old = self._mins
+                self._mins, self._sig = mins, self._signature()
+                if not old or old[-1] != mins[-1]:
+                    self.updateGeometry()        # the window's minimum width changes
+            w = self.width()
+            lvl = next((k for k, m in enumerate(self._mins) if m <= w), self.levels - 1)
+            if lvl != self.level:
+                self.level = lvl
+                self.apply(lvl)
+                self._sig = self._signature()
+        finally:
+            self._busy = False
+
+    def minimumSizeHint(self):
+        s = super().minimumSizeHint()
+        if self._mins:
+            s.setWidth(self._mins[-1])
+        return s
+
+    def resizeEvent(self, e):
+        super().resizeEvent(e)
+        self.refit()
+
+    def event(self, e):
+        if e.type() == QEvent.LayoutRequest:      # a child's size changed: maybe another level fits now
+            QTimer.singleShot(0, self.refit)
+        return super().event(e)
+
+
 # ------------------------------------------------------------------ track list
+class TrackList(QListWidget):
+    """The track list. A click on a row = highlight it (and, with 'click = select on MPC', select it on the MPC).
+    QListWidget also moves the current row on a RIGHT press, so a right-click (just to open the track menu) would
+    switch the MPC's track; while playing the pads then play / record on another track. So: the right button never
+    changes the current row here; the menu (customContextMenuRequested) still opens and acts on the row under the
+    mouse. (The right button's events are left unaccepted: newer Qt sends the context menu event only then.)"""
+
+    def mousePressEvent(self, e):
+        if e.button() == Qt.RightButton:
+            e.ignore()
+            return
+        super().mousePressEvent(e)
+
+    def mouseMoveEvent(self, e):
+        if e.buttons() & Qt.RightButton:
+            e.ignore()
+            return
+        super().mouseMoveEvent(e)
+
+    def mouseReleaseEvent(self, e):
+        if e.button() == Qt.RightButton:          # (would emit itemClicked for the row)
+            e.ignore()
+            return
+        super().mouseReleaseEvent(e)
+
+
 class TrackRow(QWidget):
     def __init__(self, num, track, count, on_mute, on_solo):
         super().__init__()
@@ -2651,9 +2912,14 @@ class TrackRow(QWidget):
         self.name.setStyleSheet("font-weight: bold;")
         self.prog = QLabel()
         self.prog.setStyleSheet(f"color: {C['text_dim']};")
+        for lbl in (self.name, self.prog):    # a long name / program gets clipped, it doesn't squeeze the count
+            lbl.setMinimumWidth(1)
         self.cnt = QLabel(str(count))
         self.cnt.setStyleSheet(f"color: {C['text_dim']};")
+        self.cnt.setAlignment(Qt.AlignRight | Qt.AlignVCenter)
         self.cnt.setToolTip("notes on this track")
+        self.cnt.ensurePolished()             # (the style sheet's font) -> room for the whole number ("5560")
+        self.cnt.setMinimumWidth(self.cnt.fontMetrics().horizontalAdvance(self.cnt.text()) + 4)
         self.mute = QPushButton("M")
         self.mute.setCheckable(True)
         self.mute.setFixedSize(26, 22)
@@ -2773,15 +3039,13 @@ class SeqTrackPage(QWidget):
         self._tempo_timer.setSingleShot(True)
         self._tempo_timer.setInterval(TEMPO_WAIT_MS)
         self._tempo_timer.timeout.connect(self._tempo_write)
-        self.state = QLabel("not read yet")
-        self.state.setMinimumWidth(60)            # may shrink (text cut off, full text in the tooltip) so the top bar
-        self.state.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Preferred)   # still fits next to Grid / Quantize
-        self.state.setStyleSheet(f"color: {C['text_dim']};")
+        self.state = FitLabel("not read yet")     # shortens itself (full text in the tooltip) so the top bar still
+        self.state.setStyleSheet(f"color: {C['text_dim']};")   # fits next to Grid / Quantize; the note count stays
         self.follow = QCheckBox("follow MPC")
         self.follow.setChecked(True)
         self.follow.setToolTip("Keep watching the MPC: another sequence, new notes, mutes, the playhead.")
         self.follow.toggled.connect(lambda on: setattr(self.live, "follow", on))
-        again = QPushButton("↻  Read again")
+        again = self.again_btn = QPushButton("↻  Read again")
         again.setToolTip("Read the whole sequence again (needed after in-place step edits on the MPC).")
         again.clicked.connect(self._read_again)
         self.writes = QPushButton()               # LIVE EDIT on/off: may the app change the MPC's memory?
@@ -2834,7 +3098,8 @@ class SeqTrackPage(QWidget):
         self.fold_btn.setChecked(True)
         self.fold_btn.setFocusPolicy(Qt.NoFocus)
         self.fold_btn.setToolTip("Fold: only pads with notes on the highlighted track (or any track) get a row.\n"
-                                 "Off = all 48 pads, e.g. to double-click a note onto an empty pad.")
+                                 "Off = all 48 pads, e.g. to double-click a note onto an empty pad.\n"
+                                 "A row stays while you edit (its last note removed): Fold off and on again tidies up.")
         self.grid.fold = True
         self.fold_btn.toggled.connect(self._fold)
         self.audition_cb = QCheckBox("audition")
@@ -2852,16 +3117,20 @@ class SeqTrackPage(QWidget):
             b.setAutoRepeat(True)
             b.clicked.connect(fn)
             b.setFixedWidth(42)                   # narrow: the top bar has to fit a 1920 px screen
+            b.setStyleSheet("padding: 4px 2px;")  # (with the usual 10 px padding '⇔ −' didn't fit in 42 px)
             zooms.append(b)
+        self.zooms = zooms
+        self.seq_h = h
         for w in (h, self.title, self.bars_box, self.tempo_box, self.state):
             bar.addWidget(w)
         bar.setStretchFactor(self.state, 1)        # the state text takes the free room (and gives it up first)
         for w in (self.writes, self.follow, self.audition_cb, again, self.seqs_btn, self.pads_btn,
                   self.grid_box, self.swing_box, self.quant_btn, *zooms, self.fold_btn, fit):
             bar.addWidget(w)
-        top = QWidget()
+        top = self.topbar = TopBar(self._bar_level, 5)
         top.setLayout(bar)
         top.setStyleSheet(f"background: {C['chrome']};")
+        self.state.min_changed = top.refit
 
         # track list
         left = QWidget()
@@ -2901,19 +3170,27 @@ class SeqTrackPage(QWidget):
         opts.addStretch(1)
         ll.addLayout(opts)
         self.solo = self._load_solo()  # sequence name -> {"saved": {track: muted before solo}, "on": {soloed}}
-        self.tracks = QListWidget()
+        self.tracks = TrackList()                           # right-click = menu only (never a track select)
         self.tracks.currentItemChanged.connect(self._row_picked)
         self.tracks.itemClicked.connect(self._row_clicked)   # also a click on the row that's already highlighted
         self.tracks.setContextMenuPolicy(Qt.CustomContextMenu)
         self.tracks.customContextMenuRequested.connect(self._track_menu)
         ll.addWidget(self.tracks, 1)
-        hint = QLabel("Click a track to highlight it · All = overview of every track.\nM = mute · S = solo (Ctrl+click: more tracks)\n"
-                      "Dashed notes = muted track · +3 / −5 = 12 LEVELS tune (▸ = rows)\n"
-                      "Drag on an empty spot = select (Shift: add)\n"
-                      "MPC stopped + LIVE EDIT: double-click = add note\n(on the picked track) / remove note · Del\n"
-                      "Ctrl+C, click a spot, Ctrl+V = paste there")
+        # The help under the list: one line per tip, wrapped to the column (it used to run off the right edge).
+        # It gives its room up when the list needs it (a low window, many tracks: _fit_hint); the same text is
+        # always the tooltip of the TRACKS heading.
+        hint = self.hint = QLabel("Click a track to highlight it · All = overview of every track.\n"
+                                  "M = mute · S = solo (Ctrl+click: more tracks).\n"
+                                  "Dashed notes = muted track · +3 / −5 = 12 LEVELS tune (▸ = rows).\n"
+                                  "Drag on an empty spot = select (Shift: add).\n"
+                                  "MPC stopped + LIVE EDIT: double-click = add a note (on the highlighted track) / "
+                                  "remove a note · Del.\n"
+                                  "Ctrl+C, click a spot, Ctrl+V = paste there.")
+        hint.setWordWrap(True)
         hint.setStyleSheet(f"color: {C['text_dim']};")
+        t.setToolTip(hint.text())
         ll.addWidget(hint)
+        self.tracks.installEventFilter(self)         # list resized: room for the help? (_fit_hint)
         # all sequences on the MPC, above the tracks (drag the divider; SEQS button hides it)
         self.seqs = SeqPanel(link)
         self.seqs.picked.connect(self._seq_picked)
@@ -2947,6 +3224,8 @@ class SeqTrackPage(QWidget):
         ml.addWidget(self.hbar)
         self.info = QLabel("Click a note to see what it is.  Tab / Shift+Tab = next / previous note")
         self.info.setStyleSheet(f"background: {C['chrome']}; color: {C['text_dim']}; padding: 4px 10px;")
+        self.info.setMinimumWidth(60)             # a long line (Ctrl+A's summary) is cut off, it never widens the
+        self.info.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Preferred)   # page (that would move / refit the grid)
         ml.addWidget(self.info)
 
         # the PAD panel under the grid (drag the divider to resize; PADS button in the top bar hides it)
@@ -2983,9 +3262,8 @@ class SeqTrackPage(QWidget):
         L.octave_changed.connect(self._octave)
         L.mute_wrote.connect(self._redraw_mute_page)
         self._mute_hop = None                               # [SEQUENCE] -> [TRACK MUTE] in progress
-        L.status.connect(self.state.setText)
+        L.status.connect(self._state_text)
         L.tc_changed.connect(self._mpc_tc)
-        L.status.connect(self.state.setToolTip)
         L.message.connect(self.message)
         L.logged.connect(self.logged)
         self.grid.picked.connect(self._pick_note)
@@ -3017,6 +3295,7 @@ class SeqTrackPage(QWidget):
         link.state_changed.connect(self._mpc_track_check)
         link.state_changed.connect(self._mpc_seq_check)
         self.sel = TrackSelect(link)                        # app click -> the MPC selects the track
+        self.sel.describe = self._track_words               # its history line: "TRACK → Track 03 (Snare)"
         self.sel.done.connect(self._sel_done)   # after _note_map_check: a track change often changes
         self.seqsel = SeqSelect(link, used=lambda: set(self.seqs.lst.entries) if self.seqs.lst.used is not None
                                 else None)          # click in the sequences list -> the MPC switches / queues
@@ -3028,9 +3307,13 @@ class SeqTrackPage(QWidget):
         self.seqs.can_fix = lambda: (None if self.link.allow_writes and not self.link.recording else "no")
         self._seqop = None                                  # label of the SEQ_OP waiting for its answer
         link.peek_reply.connect(self._seq_op_reply)
-        self._pinned = {}                                   # tracks without notes shown by hand: track -> record
+        self._pinned = {}                                   # tracks kept listed (also without notes) until another
+                                                            # sequence: shown by hand, clicked, edited, emptied, or
+                                                            # the MPC stayed on them: track -> record (see _keep)
         self._ghost = None                                  # the MPC's current track, listed although it has no notes
+        self._ghost_since = None                            # when it got listed (None = hidden by hand: may go again)
         self._pending_add = None                            # an add waiting for its track's program table
+        self._retry = None                                  # key of an edit refused while busy ("Del"): said again at the end
         self._bounce = None                                 # track to come back to after a re-pick (program change)
         self._mpc_seen = None                               # the program too, and that one rebuilds the list
         self._rebuilt_name = None                           # sequence shown last (see _rebuild)
@@ -3040,6 +3323,25 @@ class SeqTrackPage(QWidget):
         self.anim.start(33)
         self._writes_label()
         self._rebuild()
+
+    # ---- the help under the track list: shown only while the list has room for all its tracks anyway
+    def eventFilter(self, obj, e):
+        if obj is self.tracks and e.type() == QEvent.Resize:
+            QTimer.singleShot(0, self._fit_hint)
+        return super().eventFilter(obj, e)
+
+    def _fit_hint(self):
+        """Hide the help when the list would need its room (the same answer whether it's shown or not, so it
+        doesn't flip back and forth)."""
+        lst, hint = self.tracks, self.hint
+        rows = sum(lst.sizeHintForRow(i) for i in range(lst.count()) if not lst.item(i).isHidden())
+        need = rows + 2 * lst.frameWidth()
+        gap = hint.parentWidget().layout().spacing()
+        hh = hint.heightForWidth(max(1, lst.width())) + gap
+        room = lst.height() + (0 if hint.isHidden() else hh)    # list + help share this
+        show = room - hh >= need
+        if show == hint.isHidden():
+            hint.setVisible(show)
 
     # ---- visibility: only watch the MPC while this page is shown
     def showEvent(self, e):
@@ -3099,12 +3401,37 @@ class SeqTrackPage(QWidget):
         self.message.emit("LIVE EDIT on: mutes, pad settings and notes (velocity, length) change the MPC right away (its memory, "
                           "not the card: SAVE on the MPC to keep them)" if on else "LIVE EDIT off: the app only watches the MPC")
 
-    def _writes_label(self):
+    # ---- the top bar on a narrow window (TopBar): tighter, shorter labels; tooltips keep the full story
+    def _bar_level(self, k):
+        """k = 0: the bar as designed (1600 px and wider). 1, 2: less room between the controls. 3: 'SEQ',
+        '↻', 'follow'. 4 (a 1366 px screen): smaller zoom keys, 'LIVE EDIT' without ON/OFF (○ / ● and the red
+        button show it), swing as 'NN%'."""
+        self.topbar.layout().setSpacing((8, 6, 4, 4, 4)[k])
+        self.seq_h.setText("SEQ" if k >= 3 else "SEQUENCE")
+        self.again_btn.setText("↻" if k >= 3 else "↻  Read again")
+        self.follow.setText("follow" if k >= 3 else "follow MPC")
+        for b in self.zooms:
+            b.setFixedWidth(36 if k >= 4 else 42)
+        self.swing_box.setSuffix("%" if k >= 4 else "% swing")
+        self._writes_label(k)
+
+    def _state_text(self, text):
+        """LiveSeq.status -> the top bar. The live line comes in variants (long -> short) and with its own tooltip."""
+        live = self.live
+        if live.seq and text == live.live_text():
+            self.state.setText(text, live.live_variants(), live.live_tip())
+        else:
+            self.state.setText(text)
+
+    def _writes_label(self, level=None):
         on = self.link.allow_writes
+        short = (self.topbar.level if level is None else level) >= 4
         self.writes.blockSignals(True)
         self.writes.setChecked(on)
         self.writes.blockSignals(False)
-        self.writes.setText("●  LIVE EDIT: ON" if on else "○  LIVE EDIT: OFF")
+        self.writes.setText(("●  LIVE EDIT" if on else "○  LIVE EDIT") if short else
+                            ("●  LIVE EDIT: ON" if on else "○  LIVE EDIT: OFF"))
+        self.writes.setMinimumWidth(0 if short else 130)
         self.grid.vel_hint_base = "drag bars: writes to MPC" if on else "read-only (LIVE EDIT off)"
         self.grid.update()
         self.writes.setStyleSheet(
@@ -3117,9 +3444,19 @@ class SeqTrackPage(QWidget):
     # ---- building the view
     def _rebuild(self):
         seq = self.live.seq
-        if not seq or seq["name"] != self._rebuilt_name:
+        same = bool(seq) and seq["name"] == self._rebuilt_name
+        if not same:
             self._pinned = {}                    # another sequence: its own empty tracks
+            self.grid.refold()                   # and its own Fold rows
         if seq:
+            before = self.holder.pattern.tracks if self.holder.patterns else {}
+            if same and before is not seq["tracks"]:
+                for t, rec in before.items():    # listed before, no notes now (the last one removed): stays listed
+                    if t not in seq["tracks"]:
+                        if t == self._ghost:
+                            seq["tracks"][t] = rec
+                        else:
+                            self._pinned[t] = rec
             for t, rec in self._pinned.items():  # a re-read only lists tracks WITH notes: put the pinned ones back
                 seq["tracks"].setdefault(t, rec)
             if self._ghost not in seq["tracks"]:
@@ -3129,9 +3466,9 @@ class SeqTrackPage(QWidget):
             self._header()
             extra = []
             if lost:
-                extra.append(f"{lost} notes have no pad in their track's program")
+                extra.append(f"{plural(lost, 'note')} {'has' if lost == 1 else 'have'} no pad in their track's program")
             if seq["skipped"]:
-                extra.append(f"{seq['skipped']} non-note events not shown")
+                extra.append(skipped_text(seq))          # same words as the top bar
             if extra:
                 self.message.emit(f"{seq['name']}: " + " · ".join(extra))
         else:
@@ -3145,15 +3482,22 @@ class SeqTrackPage(QWidget):
         self._fill_tracks()
         self._want_maps()
         name = seq["name"] if seq else None
-        if name != self._rebuilt_name:           # another sequence: start on the track the MPC is on
+        other = name != self._rebuilt_name
+        if other:                                # another sequence: start on the track the MPC is on
             self._rebuilt_name = name            # (a re-read of the same one keeps focus as it was: none)
             if self.link.mpc_track in self.rows and not self.all_btn.isChecked():   # overview stays overview
                 self._focus(self.link.mpc_track)
         self.grid.sel = set()
         self.grid._clamp()
-        self.grid.fit()
+        if other or getattr(self.grid, "auto_fit", True):
+            self.grid.fit()                      # another sequence (or Fit is on): all of it in view
+        else:                                    # a re-read of the same one (after an edit the MPC didn't take as
+            self.grid._sync_bars()               # expected, a timeout, a change on the MPC): zoom + scroll stay
         self.grid.update()
         self._ghost_check()                      # the MPC's track without notes: list it too (read async)
+        if getattr(self, "_retry", None):        # an edit refused while this read ran: say it can go now (a read
+            hint = self._retry_hint()            # draws every note anew: nothing is selected any more)
+            self.message.emit("Read from the MPC" + hint.replace(": press Del", ": select the notes, press Del"))
 
     # ---- tracks without notes in the list (the MPC's current one = 'ghost'; others pinned by hand)
     def _used_tracks(self):
@@ -3165,10 +3509,13 @@ class SeqTrackPage(QWidget):
         used = self._used_tracks()
         return {t: tr for t, tr in seq["tracks"].items() if t in used}
 
+    GHOST_KEEP = 1.5              # s: the MPC stayed on an empty track this long -> it stays listed (tests change it)
+
     def _ghost_check(self):
         """Keep the MPC's current track in the list even without notes (a new sequence has none at all), so you
-        can see it, pick it and double-click its first note in. The ghost goes again when the MPC moves to another
-        track and it still has no notes (tracks pinned by hand stay)."""
+        can see it, pick it and double-click its first note in. When the MPC moves to another track the ghost stays
+        listed (until another sequence) if the MPC was on it for GHOST_KEEP s or you used it (clicked it in the list,
+        added / removed notes: `_keep`); only a track the MPC merely passed (the DATA wheel turning by) goes again."""
         seq, t = self.live.seq, self.link.mpc_track
         if not seq:
             return
@@ -3176,13 +3523,27 @@ class SeqTrackPage(QWidget):
         if g is not None and g != t:
             self._ghost = None
             if g in seq["tracks"] and g not in self._used_tracks() and g not in self._pinned:
-                del seq["tracks"][g]
-                self._refresh(select_idx=[n.ev for n in self.grid.selected() if n.ev is not None])
+                since = self._ghost_since
+                if since is not None and time.time() - since >= self.GHOST_KEEP:
+                    self._pinned[g] = seq["tracks"][g]
+                else:
+                    del seq["tracks"][g]
+                    self._refresh(select_idx=[n.ev for n in self.grid.selected() if n.ev is not None])
         if t is None or not 1 <= t <= S.TRACKS or t in seq["tracks"]:
             return
         if self.link.recording:                  # no PEEKs while recording (they'd land in the sequence)
             return
         self._show_track(t)
+
+    def _keep(self, tracks):
+        """You used these tracks (clicked one in the list, added / removed notes): they stay listed until another
+        sequence, also once they have no notes (any more) and the MPC is on another track."""
+        seq = self.live.seq
+        for t in tracks:
+            if seq and t in seq["tracks"]:
+                self._pinned[t] = seq["tracks"][t]
+                if self._ghost == t:
+                    self._ghost = None
 
     def _show_track(self, t, done=None, pin=False):
         """Read track t's record (program, type, name) and list it without notes. done(ok) afterwards."""
@@ -3216,6 +3577,7 @@ class SeqTrackPage(QWidget):
                 s["tracks"][t] = rec
                 if not pin:
                     self._ghost = t
+                    self._ghost_since = time.time()
                 self._want_maps()                # its program's pad -> note table (for adding notes)
                 self._refresh(select_idx=[n.ev for n in self.grid.selected() if n.ev is not None])
                 if pin or t == self.link.mpc_track:
@@ -3235,6 +3597,7 @@ class SeqTrackPage(QWidget):
         if seq:
             self.title.setText(seq["name"])
             self.bars_box.setEnabled(True)
+            self.bars_box.setSpecialValueText("")
             self.bars_box.setValue(seq["bars"])
             p = self.holder.pattern
             if p.bars != seq["bars"]:              # our length change: the grid gets the new length, keeps zoom
@@ -3244,22 +3607,34 @@ class SeqTrackPage(QWidget):
                 self.grid.update()
             self.tempo_box.setEnabled(seq["tempo"] is not None)
             if seq["tempo"] is not None:
+                self.tempo_box.setSpecialValueText("")
                 self.tempo_box.setValue(seq["tempo"])
+            else:
+                self._blank(self.tempo_box)
             self.holder.pattern.name = seq["name"]
             if seq["tempo"]:
                 self.holder.pattern.tempo = seq["tempo"]
-        else:
-            self.title.setText("—")
-            self.bars_box.setEnabled(False)
-            self.tempo_box.setEnabled(False)
+        else:                                      # e.g. the MPC is on an unused sequence number: nothing to show
+            self.title.setText("—")                # (the boxes used to keep the last sequence's bars / BPM)
+            self._blank(self.bars_box)
+            self._blank(self.tempo_box)
         self.tempo_box.blockSignals(False)
         self.bars_box.blockSignals(False)
+        if seq and self.state.text().startswith("live ·"):
+            self._state_text(self.live.live_text())   # bars changed: 'N past the end' too
         for num, row in getattr(self, "rows", {}).items():   # track names (rename)
             tr = seq["tracks"].get(num) if seq else None
             if tr:
                 row.name.setText(tr["name"] or f"Track{num:02d}")
         if hasattr(self, "seqs"):
             self.seqs.update_current(seq)                   # its row in the sequences list: name / bars / tempo / events
+
+    @staticmethod
+    def _blank(box):
+        """No value to show: '—', greyed out (the minimum value shows the special text; cleared again in _header)."""
+        box.setSpecialValueText("—")
+        box.setValue(box.minimum())
+        box.setEnabled(False)
 
     def _tempo_turned(self, _v):
         if not self.link.allow_writes:
@@ -3307,7 +3682,8 @@ class SeqTrackPage(QWidget):
             return
         notes, others = live.length_cut(want)
         if others:
-            self.message.emit(f"After bar {want} there are {others} events that aren't notes (SysEx, tempo, ...): "
+            self.message.emit(f"After bar {want} there {'is' if others == 1 else 'are'} {plural(others, 'event')} that "
+                              f"{'isn' if others == 1 else 'aren'}'t notes (SysEx, tempo, ...): "
                               "shorten on the MPC for now. Nothing changed")
             self._header()
             return
@@ -3356,7 +3732,9 @@ class SeqTrackPage(QWidget):
         line2 = "".join(chr(c) if 32 <= c < 127 else " " for c in codes[16:32])
         key = "SEQUENCE" if line2.startswith("Sq:") else "TRACK" if line2.startswith("Tr:") else None
         if key:
-            L.tap(key)
+            L.press(key)                          # (not link.tap: a bare "TRACK" in the history looks like a select)
+            L.release(key)
+            L.sent.emit(f"{key} (MPC page redrawn after the write)")
 
     def _redraw_mute_page(self):
         """After OUR mute write: the MPC's TRACK MUTE page (field text 'Track MUTE', from the firmware's
@@ -3477,7 +3855,11 @@ class SeqTrackPage(QWidget):
             num = it.data(Qt.UserRole)
             act = menu.addAction(f"Rename track {num:02d}…")
             act.triggered.connect(lambda: self._rename_track(num))
-            self._program_menu(menu.addMenu(f"Program for track {num:02d}"), num)
+            prog = menu.addMenu(f"Program for track {num:02d}")
+            self._program_menu(prog, num)
+            why = self._track_write_why()
+            if why:                                  # greyed out + the reason, like the sequences list's menu
+                grey_out(menu, why, [act, prog.menuAction()])
             if num in self._pinned and num not in self._used_tracks():
                 act = menu.addAction(f"Hide track {num:02d} (no notes)")
                 act.triggered.connect(lambda: self._hide_track(num))
@@ -3549,10 +3931,20 @@ class SeqTrackPage(QWidget):
                 self._focus(focus)
         elif t == self.link.mpc_track:
             self._ghost = t                      # the MPC is on it: stays listed until the MPC moves on
+            self._ghost_since = None             # (then it goes: you hid it)
 
     def _popup(self, menu, at):
         """Open a menu (tests replace this to pick an action)."""
-        menu.exec(at)
+        popup(self, menu, at)
+
+    def _track_write_why(self):
+        """None when the track list's menu may change a track on the MPC now (rename, program), else why not. Both
+        are fine while the MPC plays (only the track record changes, like a mute)."""
+        if not self.link.allow_writes:
+            return "LIVE EDIT is off: switch it on (top right) to change tracks on the MPC"
+        if self.link.recording:
+            return "The MPC is recording: no changes now"
+        return None
 
     def _rename_track(self, num):
         tr = self.live.seq["tracks"].get(num) if self.live.seq else None
@@ -3782,7 +4174,9 @@ class SeqTrackPage(QWidget):
             row = TrackRow(num, p.tracks[num], count.get(num, 0), self._mute_clicked, self._solo_clicked)
             it = QListWidgetItem()
             it.setData(Qt.UserRole, num)
-            it.setSizeHint(row.sizeHint())
+            # width = what the row can't do without (number, count, M, S): a narrow list clips the name / program
+            # instead of pushing the buttons out of sight
+            it.setSizeHint(QSize(row.minimumSizeHint().width(), row.sizeHint().height()))
             self.tracks.addItem(it)
             self.tracks.setItemWidget(it, row)
             self.rows[num] = row
@@ -3790,6 +4184,7 @@ class SeqTrackPage(QWidget):
         self.grid.focus_track = None
         self._mutes()
         self._mark_mpc()
+        self._fit_hint()                         # more / fewer tracks: room for the help under the list?
 
     # ---- the solo survives a restart: it's kept in Documents/duncehatOS/solo.json
     SOLO_FILE = None                   # tests can point this somewhere else
@@ -3879,6 +4274,7 @@ class SeqTrackPage(QWidget):
     def _hide_muted(self, on):
         self.grid.hide_muted = on
         self._mutes()
+        self._fit_hint()
 
     # ---- solo, built from the mute bits (the MPC's own solo only lives on its TRACK MUTE page)
     def _show_solo(self, on, waiting=False):
@@ -3988,6 +4384,8 @@ class SeqTrackPage(QWidget):
 
     def _row_picked(self, cur, _prev):
         num = cur.data(Qt.UserRole) if cur else None
+        if num is not None:
+            self._keep([num])                    # (an empty track you clicked doesn't vanish when the MPC moves on)
         self._focus(num, from_list=True)
         if num is not None and self.sel_cb.isChecked():
             self.select_on_mpc(num)
@@ -3996,9 +4394,18 @@ class SeqTrackPage(QWidget):
         """A click on the highlighted row doesn't change the current row (no _row_picked): still select on the MPC,
         e.g. after the MPC was moved to another track by hand."""
         num = item.data(Qt.UserRole)
+        self._keep([num])
         if (num == self.grid.focus_track and self.sel_cb.isChecked() and num != self.link.mpc_track
                 and not self.sel.busy):
             self.select_on_mpc(num)
+
+    def _track_words(self, t):
+        """'Track 03', or 'Track 03 (Snare)' when the track has its own name (history lines)."""
+        tr = self.live.seq["tracks"].get(t) if self.live.seq else None
+        name = ((tr or {}).get("name") or "").strip()
+        if name and name.replace(" ", "").lower() != f"track{t:02d}":
+            return f"Track {t:02d} ({name})"
+        return f"Track {t:02d}"
 
     def select_on_mpc(self, num):
         if self.seqsel.busy:                                 # both turn the DATA wheel: one at a time
@@ -4015,7 +4422,7 @@ class SeqTrackPage(QWidget):
             self.message.emit(f"Pick track {t:02d} again on the MPC to make its pads play the new program")
             return
         self._bounce = t
-        self.sel.select(t + 1 if t < S.TRACKS else t - 1)
+        self.sel.select(t + 1 if t < S.TRACKS else t - 1, log=False)   # one history line: the way back to t
 
     def _sel_done(self, ok, text):
         back, self._bounce = self._bounce, None
@@ -4066,7 +4473,9 @@ class SeqTrackPage(QWidget):
         g = self.grid
         self.all_btn.setChecked(num is None)     # All lit = overview (a track picked anywhere switches it off)
         g.focus_track = num
-        g.sel = {i for i in g.sel if i in g.pat.notes and g.pickable(g.pat.notes[i])}   # nothing hidden stays picked
+        sel = {i for i in g.sel if i in g.pat.notes and g.pickable(g.pat.notes[i])}   # nothing hidden stays picked
+        if sel != g.sel:                         # (same set otherwise: a running paste sees nobody touched it)
+            g.sel = sel
         self._pads_context()
         if not from_list:
             self.tracks.blockSignals(True)
@@ -4153,8 +4562,11 @@ class SeqTrackPage(QWidget):
         for idx in failed:
             n, old = back[idx]
             self._restore(kind, n, old)                   # the MPC didn't take it: show what the MPC has
+        hint = self._retry_hint()
         if ok and not failed:
-            self.message.emit(f"{self.NAMES[kind]} written to the MPC ({len(ok)} note{'s' * (len(ok) > 1)})")
+            self.message.emit(f"{self.NAMES[kind]} written to the MPC ({len(ok)} note{'s' * (len(ok) > 1)})" + hint)
+        elif hint:
+            self.message.emit(hint[3:])
         sel = [n for n, _ in back.values() if n.id in g.sel]
         if sel:
             self._pick_note(sel[0])                       # the info line shows the new value
@@ -4166,15 +4578,43 @@ class SeqTrackPage(QWidget):
         bounds = self.live.move_bounds({n.ev for n, _ in edits})
         return any(not bounds[n.ev][0] <= n.tick <= bounds[n.ev][1] for n, _ in edits if n.ev in bounds)
 
-    def _structure(self, ops, label, select=False, before_refresh=None):
+    def _busy(self, key, extra=""):
+        """A write (or a read) with the MPC is still running: say so, with what to do again (key = "Del", "Ctrl+V" or
+        "double-click"). True = refused.
+        (Claude 2026-12-23: Del during a running write looked silently dropped: the general 'busy' line was
+        overwritten by the job's 'Done' right away, and the job then selected its own notes.)"""
+        L = self.live
+        if not self.link.allow_writes or not (self.grid.busy or L._busy_writing() or L.reader.busy):
+            return False                         # (LIVE EDIT off etc.: edit_structure says that itself)
+        self._retry = key
+        self.message.emit(f"Busy {'reading the sequence from' if L.reader.busy else 'writing to'} the MPC: "
+                          f"{self._again(key)} in a moment{'' if L.reader.busy else extra}")
+        return True
+
+    @staticmethod
+    def _again(key):
+        return f"{key} again" if key == "double-click" else f"press {key} again"
+
+    def _retry_hint(self):
+        """' · the Del wasn't done …' for the next 'done' line, once."""
+        key, self._retry = self._retry, None
+        return f" · the {key} wasn't done while it was busy: {self._again(key)} now" if key else ""
+
+    def _structure(self, ops, label, select=False, before_refresh=None, retry=None):
         ops = [o for o in ops if o["op"] == "add" or o.get("n") is not None]
         if not ops:
             return False
+        if retry and self._busy(retry):
+            return False
+        g = self.grid
+        sel0 = (g.sel, set(g.sel))               # the selection now (the set itself + what's in it: Esc / a click /
+        evs = {n.id: self.live.note_event(n.ev) for n in g.pat.notes.values() if n.ev is not None}   # a box make a
+        # new set, Shift+click changes it in place), and each note's event (event numbers shift during the job)
 
         def done(ok, failed):
             if ok and before_refresh:
                 before_refresh()
-            self._structure_done(ok, failed, select)
+            self._structure_done(ok, failed, select, sel0, evs)
         started = self.live.edit_structure(ops, label, done=done)
         if started:
             self.grid.busy = True
@@ -4193,18 +4633,29 @@ class SeqTrackPage(QWidget):
         t = todo[0]
         self.live.mark_used(t, done=lambda ok: ok and self._mark_used(todo[1:]))
 
-    def _structure_done(self, ok, failed, select):
+    def _structure_done(self, ok, failed, select, sel0=None, evs=None):
         g = self.grid
         g.busy = False
         self._mark_used(o["track"] for o in ok if o["op"] == "add")
+        self._keep({o["track"] if o["op"] == "add" else o["n"]["track"] for o in ok if o.get("n") or o["op"] == "add"})
         keep = {o["n"]["idx"] for o in ok if select and o["op"] in ("add", "move") and o.get("n")}
+        touched = sel0 is not None and (g.sel is not sel0[0] or g.sel != sel0[1])
+        if evs is not None and (not select or touched or self._retry):
+            # picked other notes (or Esc, or a Del that had to wait) while it wrote: that selection stays, not the
+            # job's (Claude 2026-12-23: Esc right after Ctrl+V, the paste finished and selected its notes again, the
+            # next Del removed them)
+            alive = {id(m) for m in self.live.seq["notes"]} if self.live.seq else set()
+            keep = {evs[i]["idx"] for i in g.sel if evs.get(i) is not None and id(evs[i]) in alive}
         self._refresh(keep)
         t, self._after_focus = getattr(self, "_after_focus", None), None
         if t is not None:
             self._focus(t)
+        hint = self._retry_hint()
         if ok and not failed:
             self.message.emit(f"Done on the MPC ({len(ok)} note{'s' * (len(ok) > 1)})"
-                              + (f" · track {t:02d} highlighted" if t is not None else ""))
+                              + (f" · track {t:02d} highlighted" if t is not None else "") + hint)
+        elif hint:
+            self.message.emit(hint[3:])
 
     def _refresh(self, select_idx=()):
         """The app's copy changed (add / remove / reorder): draw it again, keep zoom, scroll and the picked track."""
@@ -4224,6 +4675,9 @@ class SeqTrackPage(QWidget):
         self.grid._sync_bars()
         self.grid.update()
         self.seqs.update_current(seq)            # sequences list: this sequence's event count + memory
+        if not self.live.reader.busy:            # top bar 'live · N notes · M tracks' (a track may have come / gone)
+            self.state.setText(self.live.live_text())
+            self.state.setToolTip(self.state.text())
 
     def _track_for_new(self):
         """The track new notes go on: the highlighted track, else the MPC's current track (also when it has no notes
@@ -4279,11 +4733,15 @@ class SeqTrackPage(QWidget):
         op = {"op": "add", "tick": tick, "track": track, "note": self._note_for(track, pad), "vel": self._last_vel,
               "len": length, "level": level}
         self._structure([op], f"Add · Track {track:02d} pad {pad_label(pad)} at {g.fmt(tick)} · velocity "
-                              f"{self._last_vel}" + (f" · tune {S.tune_label(level)}" if level else ""), select=True)
+                              f"{self._last_vel}" + (f" · tune {S.tune_label(level)}" if level else ""), select=True,
+                        retry="double-click")
 
     def _delete_notes(self, notes):
         g = self.grid
-        notes = [n for n in notes if n.ev is not None and self.live.note_event(n.ev)]
+        mine = [n for n in notes if n.ev is not None]
+        if mine and self._busy("Del", f" (the {len(mine)} note{'s stay' if len(mine) > 1 else ' stays'} selected)"):
+            return                               # (first: while a job runs, the event numbers are being shifted)
+        notes = [n for n in mine if self.live.note_event(n.ev)]
         if not notes:
             return
         if len(notes) == 1:
@@ -4310,7 +4768,7 @@ class SeqTrackPage(QWidget):
             self.message.emit("Nothing to paste there (past the end of the sequence, or pick a track first)")
             return
         label = f"Paste {len(ops)} note{'s' * (len(ops) > 1)} at {g.fmt(t0)}"
-        if self._structure(ops, label, select=True) and skipped:
+        if self._structure(ops, label, select=True, retry="Ctrl+V") and skipped:
             self.message.emit(f"{label} · {skipped} left out (past the end / no track)")
 
     # ---- move notes to another track (in place: only the track byte, so it also works while the MPC plays)
@@ -4464,7 +4922,7 @@ class SeqTrackPage(QWidget):
     def _fold(self, on):
         g = self.grid
         g.fold = on
-        g._lay = None
+        g.refold()
         g._clamp()
         g._sync_bars()
         g.update()

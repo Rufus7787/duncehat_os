@@ -113,12 +113,15 @@ QPushButton, QToolButton {{ background: {C['chrome_hi']}; border: 1px solid {C['
 QPushButton:hover, QToolButton:hover {{ border-color: {C['accent']}; }}
 QPushButton:checked, QToolButton:checked {{ background: #3a3320; border-color: {C['accent']}; color: {C['accent']}; }}
 QPushButton:disabled {{ color: #555; }}
+QPushButton:checked:disabled {{ background: #22201a; border-color: #4a442c; color: #555; }}
 QComboBox, QSpinBox, QDoubleSpinBox, QLineEdit {{ background: {C['chrome']}; border: 1px solid {C['line']};
     border-radius: 4px; padding: 2px 6px; selection-background-color: #3a3320; }}
+QComboBox:disabled {{ color: #555; }}
 QComboBox QAbstractItemView {{ background: {C['chrome']}; border: 1px solid {C['line']}; }}
 QListWidget {{ background: {C['chrome']}; border: 1px solid {C['line']}; border-radius: 4px; }}
 QMenu {{ background: {C['chrome']}; border: 1px solid {C['line']}; }}
 QMenu::item:selected {{ background: #3a3320; color: {C['accent']}; }}
+QMenu::item:disabled {{ color: #5a5a60; }}
 QScrollBar:horizontal, QScrollBar:vertical {{ background: {C['chrome']}; height: 10px; width: 10px; }}
 QScrollBar::handle {{ background: {C['line']}; border-radius: 4px; }}
 QSplitter::handle {{ background: {C['line']}; }}

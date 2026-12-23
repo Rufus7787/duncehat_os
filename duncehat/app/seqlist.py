@@ -26,7 +26,7 @@ import struct
 from PySide6.QtCore import QObject, Signal, Qt, QTimer
 from PySide6.QtGui import QColor, QFont
 from PySide6.QtWidgets import (QWidget, QVBoxLayout, QHBoxLayout, QLabel, QPushButton, QCheckBox, QTreeWidget,
-                               QTreeWidgetItem, QHeaderView, QProgressBar, QMenu)
+                               QTreeWidgetItem, QHeaderView, QProgressBar, QMenu, QWidgetAction)
 
 import seqread as S
 from theme import C
@@ -38,6 +38,40 @@ READ1 = S.PEEK_MAX                    # first PEEK: bytes 0x00..0x1F (size, name
 READ2 = S.TEMPO_OFF + 2 - READ1       # second PEEK: the tempo (0x20, 0x21)
 RETRIES = 2                           # a walk that hits a block mid-change (size grew/shrank while we walked) is
 RETRY_MS = 500                        # walked again, after a short wait, before the panel says "not complete"
+
+
+def grey_out(menu, why, acts=None):
+    """Right-click menus: an edit that can't happen now is shown greyed out, with the reason as the menu's next
+    line (the same for the sequences list and the track list). acts = the items to grey out (default: every item
+    in the menu so far, the ones in its submenus too)."""
+    def off(a):
+        a.setEnabled(False)
+        if a.menu():
+            for b in a.menu().actions():
+                off(b)
+    for a in (menu.actions() if acts is None else acts):
+        off(a)
+    menu.addSeparator()
+    lab = QLabel(why)                                    # a label, not an item: yellow print, so it reads as the
+    lab.setStyleSheet(f"color: {C['accent']}; background: transparent; padding: 4px 14px 5px;")   # reason
+    act = QWidgetAction(menu)
+    act.setText(why)                                     # (tests and the MCP's dialog tool read the text)
+    act.setDefaultWidget(lab)
+    act.setEnabled(False)
+    menu.addAction(act)
+    return act
+
+
+def popup(owner, menu, at):
+    """Open a right-click menu WITHOUT waiting for it (menu.popup, not menu.exec): exec runs its own event loop
+    until the menu closes, which stalls the app's debug server / the duncehat MCP. The picked item does its work
+    through its triggered signal. owner keeps the menu (else Python may delete it while it's open); the previous
+    one is thrown away."""
+    old = getattr(owner, "_open_menu", None)
+    if old is not None and old is not menu:
+        old.deleteLater()
+    owner._open_menu = menu
+    menu.popup(at)
 
 
 def parse_entry(addr, b):
@@ -373,14 +407,7 @@ class SeqPanel(QWidget):
             d.triggered.connect(lambda _c=False: self.op_requested.emit("delete", num, 0))
         why = self.can_op()
         if why:
-            def off(m):                                       # the copy targets inside the submenus too
-                for a in m.actions():
-                    a.setEnabled(False)
-                    if a.menu():
-                        off(a.menu())
-            off(menu)
-            menu.addSeparator()
-            menu.addAction(why).setEnabled(False)
+            grey_out(menu, why)                               # the copy targets inside the submenus too
         if E:                                                 # plain header writes: also fine while playing
             menu.addSeparator()
             f = menu.addAction(f"Fix tempo: all {len(E)} sequences to one BPM…")
@@ -397,7 +424,7 @@ class SeqPanel(QWidget):
 
     def _popup(self, menu, at):
         """Open a menu (tests replace this to pick an action)."""
-        menu.exec(at)
+        popup(self, menu, at)
 
     def row_text(self, num):
         """Tests: the shown texts of a sequence's row, or None when it isn't shown."""

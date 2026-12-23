@@ -85,7 +85,7 @@ class SynthLink(QObject):
         if not self.ready:
             return "the synth is not loaded on the MPC"
         if not self.link.allow_writes:
-            return "view only: switch LIVE EDIT on in SEQ + TRACK"
+            return "LIVE EDIT is off (switch it on in SEQ + TRACK)"
         return None
 
     # ---- reading
@@ -349,8 +349,8 @@ class Knob(QWidget):
             p.setPen(QPen(qc("accent"), 4, Qt.SolidLine, Qt.FlatCap))
             p.drawArc(arc, 225 * 16, int(-270 * 16 * part))
         g = QRadialGradient(QPointF(cx - r * 0.3, cy - r * 0.4), r * 1.4)
-        g.setColorAt(0, qc("knob").lighter(115) if on else qc("knob_lo"))
-        g.setColorAt(1, qc("knob_lo") if on else qc("knob_lo").darker(150))
+        g.setColorAt(0, qc("knob").lighter(115) if on else qc("knob_lo").darker(115))     # off: a dark, flat cap
+        g.setColorAt(1, qc("knob_lo") if on else qc("knob_lo").darker(190))
         p.setPen(QPen(QColor(0, 0, 0, 150), 1))
         p.setBrush(QBrush(g))
         p.drawEllipse(QPointF(cx, cy), r, r)
@@ -468,6 +468,7 @@ class SynthPage(QWidget):
     # typing keyboard: bottom row = first octave, top row = second (same layout as FL Studio)
     TYPE = {getattr(Qt, "Key_" + k): i for i, k in enumerate("Z S X D C V G B H N J M".split())}
     TYPE.update({getattr(Qt, "Key_" + k): 12 + i for i, k in enumerate("Q 2 W 3 E R 5 T 6 Y 7 U".split())})
+    ON_TIP = "Starts the synth on the MPC. Needed once after each power-on."
 
     def __init__(self, link):
         super().__init__()
@@ -489,7 +490,7 @@ class SynthPage(QWidget):
         self.line = QLabel("")
         head.addWidget(self.line, 1)
         self.on_btn = QPushButton("TURN ON")
-        self.on_btn.setToolTip("Starts the synth on the MPC. Needed once after each power-on.")
+        self.on_btn.setToolTip(self.ON_TIP)
         self.on_btn.clicked.connect(s.turn_on)
         self.panic_btn = QPushButton("PANIC")
         self.panic_btn.setToolTip("Stops every note of the synth (Esc)")
@@ -599,10 +600,18 @@ class SynthPage(QWidget):
         led, text = s.headline()
         self.dot.setStyleSheet("font-size: 16px; color: %s;" % {
             "ok": C["led_green"], "error": C["led_red"], "wait": C["accent"]}.get(led, C["text_dim"]))
-        self.line.setText(text + (" · MPC is recording: paused" if self.link.recording else ""))
-        free = s.blocked() is None
+        why = s.blocked()
+        free = why is None
+        if self.link.recording:
+            text += " · MPC is recording: paused"
+        elif why and s.ready:                    # (not loaded: the headline says that already)
+            text += " · " + why                  # e.g. LIVE EDIT is off: say why everything is grey
+        self.line.setText(text)
         hooked = bool(s.bits & ST_HOOKED)
         self.on_btn.setEnabled(free and not hooked and s.values[CHANNEL] != 0)
+        off = why or ("the synth is on already" if hooked else "pick a MIDI channel first" if s.values[CHANNEL] == 0
+                      else None)
+        self.on_btn.setToolTip(self.ON_TIP + (f"\nGrey now: {off}" if off and not self.on_btn.isEnabled() else ""))
         self.panic_btn.setEnabled(free)
         if s.held and not (free and hooked):     # a switched-off key never gets its "mouse up": let go ourselves
             self._let_go()
@@ -614,6 +623,7 @@ class SynthPage(QWidget):
         for i, k in self.knobs.items():
             k.set_value(s.values[i])
         self.oct_l.setText(f"C{s.values[OCTAVE]}")
+        self.oct_l.setStyleSheet(f"color: {C['accent'] if free else C['text_dim']}; font-weight: bold; font-size: 14px;")
         if self.chan.currentIndex() != s.values[CHANNEL]:
             self.chan.setCurrentIndex(s.values[CHANNEL])
         ch = self.chan.itemText(s.values[CHANNEL])

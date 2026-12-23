@@ -251,9 +251,21 @@ grid.row_h = h0
 grid._lay = None
 grid.scroll_y = 0
 grid._clamp()
-t_mid = grid.tick_of(grid.grid_rect().center().x())
-grid.zoom_x(1.3)
-assert abs(grid.tick_of(grid.grid_rect().center().x()) - t_mid) < 1 and not grid.auto_fit
+# ⇔ keeps the middle tick. NOT from the ppt = 1.6 set at the top: whether the sequence is wider than the grid at
+# 1.6 px/tick depends on the window width (the page's minimum width follows the font: Windows' is wider), and when
+# it isn't, the view may not scroll past the end (_clamp: at most 40 px after the last bar), so the middle can't stay
+# (failed on Windows only, 2026-12-23; on Linux with a page 1900 px wide). From the app's own fit (any width), and
+# from zoomed in + scrolled into the middle (sequence 3 grid widths long).
+for zoomed in (False, True):
+    grid.fit()
+    if zoomed:
+        grid.zoom_x(3 * grid.grid_rect().width() / grid.pat.length / grid.ppt)
+        grid.scroll_x = grid.pat.length / 3
+        grid._clamp()
+    t_mid = grid.tick_of(grid.grid_rect().center().x())
+    grid.zoom_x(1.3)
+    assert abs(grid.tick_of(grid.grid_rect().center().x()) - t_mid) < 1 and not grid.auto_fit, \
+        (zoomed, grid.ppt, grid.scroll_x, grid.grid_rect().width(), t_mid)
 grid.fit()
 print("ok  zoom: ⇕ rows 14..44 px (tune rows scale along, the middle pad stays put), ⇔ keeps the middle tick; "
       "▸ hover highlight")

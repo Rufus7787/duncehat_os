@@ -22,27 +22,46 @@ PADS = ["KICK_01", "SNARE_02", "HAT_CL", "HAT_OP", "CLAP_X", "RIM_09", "TOM_LO",
 OTHER = ["Grid Seq", "Chop Shop", "Pad Mute", "Scale Pads", "Seq Tools", "Master FX"]
 
 
-def demo_arena(total):
-    """Sequence blocks that fill exactly `total` bytes of the arena (the virtual MPC's current sequence comes right
-    after them). (number, name, bars, tempo, events); the last one takes whatever room is left."""
+def demo_arena():
+    """Sequence blocks before the virtual MPC's current sequence (it comes right after them), each a short drum
+    pattern on track 1 that fits its own bars, with the track records the OS gives a recorded track (name, program
+    Demo_Kit, 'recorded on'); every other track OFF, like demo_block. (number, name, bars, tempo x10, pattern):
+    Verse = kick / snare on the beats + an open hat on each bar's 1 (20 events, the tests count them);
+    Break = empty; Chorus = kick / snare on the beats + closed hats on the 8ths, all 8 bars.
+    (Until 2026-12-23 this filled a fixed 0x1B120 bytes: the Chorus then held 5560 notes, far past its 8 bars.)"""
     import struct
     import seqread as S
-    specs = [(3, "Verse", 4, 1200, 20), (12, "Break", 1, 900, 0), (7, "Chorus", 8, 955, None)]
+    kick, snare, hat, ohat = (P.DEFAULT_NOTES[i] for i in (0, 1, 2, 3))   # pads A01..A04 of Demo_Kit
+
+    def beats(bars, extra):
+        ev = []
+        for b in range(bars):
+            for q in range(4):
+                ev.append((b * 384 + q * 96, kick if q % 2 == 0 else snare, 110 if q % 2 == 0 else 100))
+            ev += [(b * 384 + t, n, v) for t, n, v in extra]
+        return sorted(ev)
+    specs = [(3, "Verse", 4, 1200, beats(4, [(0, ohat, 90)])),
+             (12, "Break", 1, 900, []),
+             (7, "Chorus", 8, 955, beats(8, [(e * 48, hat, 70 + 4 * e) for e in range(8)]))]
     out = bytearray()
-    for num, name, bars, tempo10, n in specs:
-        if n is None:
-            n = (total - len(out) - S.EV_OFF - S.EV_SIZE) // S.EV_SIZE
+    for num, name, bars, tempo10, ev in specs:
         blk = bytearray(S.EV_OFF)
         blk[S.NAME_OFF:S.NAME_OFF + 16] = name.encode().ljust(16, b"\0")
         blk[S.NUM_OFF] = num
         struct.pack_into("<H", blk, S.BARS_OFF, bars)
         struct.pack_into("<H", blk, S.TEMPO_OFF, tempo10)
-        for i in range(n):
-            blk += struct.pack(S.EVENT_FMT, i * 24, 1, S.TYPE_NOTE, 36, 100, 12, 0, 0, bytes(4))
+        for i in range((S.TRACK_OFF - S.BART_OFF) // 4):          # bar table: plain 4/4, like the OS fills it
+            struct.pack_into("<I", blk, S.BART_OFF + 4 * i, (0x60 << 24) | (384 * i))
+        for t in range(1, S.TRACKS + 1):
+            o = S.TRACK_OFF + S.TRACK_SIZE * t
+            blk[o:o + 16] = f"Track{t:02d}".encode().ljust(16, b"\0")
+            blk[o + 0x11:o + 0x21] = (b"Demo_Kit" if t == 1 and ev else b"OFF").ljust(16, b"\0")
+            blk[o + S.USED_OFF] = 1 if t == 1 and ev else 0
+        for tick, note, vel in ev:
+            blk += struct.pack(S.EVENT_FMT, tick, 1, S.TYPE_NOTE, note, vel, 24, 0, 0, bytes(4))
         blk += struct.pack("<I12x", S.END)
         struct.pack_into("<I", blk, 0, len(blk))
         out += blk
-    assert len(out) == total, (len(out), total)
     return bytes(out)
 
 
@@ -141,12 +160,12 @@ class VirtualMPC:
         self.trim = [800, 4600, 5487]
         # a sequence in "RAM" for the sequence reader (seqread.py), at an address inside the real sequence arena
         import seqread
-        self.seq_addr = seqread.ARENA_LO + 0x1B120
         self.seq_blk = bytearray(seqread.demo_block(P.DEFAULT_NOTES))
         self.seq_blk[seqread.NUM_OFF] = 1
         # more sequences BEFORE the current one, so the arena is a real chain of blocks (sequences panel):
         # in creation order, not number order, like the OS keeps them
-        self.arena_pre = demo_arena(self.seq_addr - seqread.ARENA_LO)
+        self.arena_pre = demo_arena()
+        self.seq_addr = seqread.ARENA_LO + len(self.arena_pre)
         self.arena_post = b""            # blocks AFTER the open one (new / copied sequences go to the end of the chain)
         self.seq_dummy = False           # True = the MPC is on an unused number (pointer on the OS's empty template)
         self.usb_on = False                      # USB_OP (v16): LOAD page Type = USB

@@ -15,9 +15,7 @@ SAFETY (Rufus' rules, built in):
     pip install mcp PySide6 mido python-rtmidi
 """
 import base64
-import json
 import os
-import socket
 import subprocess
 import sys
 import threading
@@ -31,6 +29,9 @@ except ImportError:                                 # mcp 1.x
     from mcp.server.fastmcp import FastMCP, Image
 
 HERE = Path(__file__).resolve().parent
+sys.path.insert(0, str(HERE))
+from debugclient import DebugClient, wait_for as _wait_for      # the socket protocol (request ids), no MCP code
+
 APP_DIR = HERE.parent / "app"                       # duncehat/app
 PORT = int(os.environ.get("DUNCEHAT_DEBUG_PORT", "8765"))
 ALLOW_REAL = os.environ.get("DUNCEHAT_ALLOW_REAL_MPC") == "1"
@@ -68,37 +69,32 @@ mcp.tool = tool
 
 
 class App:
-    """The running app (child process) + a socket to its debug server."""
+    """The running app (child process) + a socket to its debug server (debugclient.DebugClient)."""
 
     def __init__(self):
         self.proc = None
-        self.sock = None
-        self.buf = b""
-        self.next_id = 0
+        self.conn = DebugClient(PORT, timeout=30)
         self.out = deque(maxlen=400)                # the app's console output (prints, tracebacks)
         self.lock = threading.Lock()
 
     def running(self):
         if self.proc is None:
-            return self.sock is not None            # adopted: an app this server didn't start itself
+            return self.conn.connected              # adopted: an app this server didn't start itself
         return self.proc.poll() is None
 
     def _try_adopt(self):
         """An app from an earlier MCP session still holds the port (Claude restarted, the window stayed open):
         talk to that one instead of failing to start a second. Returns its ping, or None."""
         try:
-            self.sock = socket.create_connection(("127.0.0.1", PORT), timeout=1)
+            self.conn.connect(timeout=1)
         except OSError:
-            self.sock = None
+            self.conn.close()
             return None
-        self.sock.settimeout(30)
-        self.buf = b""
         self.proc = None
         try:
-            r = self.call("ping")
+            r = self.call("ping", _timeout=5)
         except Exception:
-            self.sock.close()
-            self.sock = None
+            self.conn.close()
             return None
         self.out.append(f"(took over the app that was already running on port {PORT})")
         return dict(r, adopted=True)
@@ -133,9 +129,7 @@ class App:
             if not self.running():
                 raise RuntimeError("the app stopped while starting:\n" + "\n".join(self.out))
             try:
-                self.sock = socket.create_connection(("127.0.0.1", PORT), timeout=1)
-                self.sock.settimeout(30)
-                self.buf = b""
+                self.conn.connect(timeout=1)
                 return self.call("ping")
             except OSError:
                 time.sleep(0.3)
@@ -148,7 +142,7 @@ class App:
                 self.out.append(line.rstrip())
 
     def stop(self):
-        if self.running() and self.sock:
+        if self.running() and self.conn.connected:
             try:
                 self.call("quit")                   # close the window the normal way: closeEvent runs
                 if self.proc:                       # (all notes off, piano roll pad put back, link stop)
@@ -157,9 +151,7 @@ class App:
                     time.sleep(1.5)                 # adopted app: no handle to wait on
             except Exception:
                 pass
-        if self.sock:
-            self.sock.close()
-            self.sock = None
+        self.conn.close()
         if self.running():
             self.proc.kill()                        # last resort: it didn't close by itself
         code = self.proc.returncode if self.proc else None
@@ -169,30 +161,35 @@ class App:
     def _wait_closed(self):
         pass
 
-    def call(self, cmd, **args):
-        """Send one command, wait for its answer line."""
-        if not self.running() or not self.sock:
+    def call(self, cmd, _timeout=None, **args):
+        """Send one command, wait for ITS answer (request ids: a late answer to an earlier call is thrown away)."""
+        if not self.running() or not self.conn.connected:
             raise RuntimeError("the app isn't running: call start_app first")
         with self.lock:
-            self.next_id += 1
-            msg = dict(args, id=self.next_id, cmd=cmd)
-            self.sock.sendall(json.dumps(msg).encode() + b"\n")
-            while b"\n" not in self.buf:
-                chunk = self.sock.recv(1 << 20)
-                if not chunk:
-                    raise RuntimeError("the app closed the connection:\n" + "\n".join(list(self.out)[-30:]))
-                self.buf += chunk
-            line, self.buf = self.buf.split(b"\n", 1)
-        res = json.loads(line)
-        if not res.get("ok"):
-            raise RuntimeError(res.get("error"))
-        return res["result"]
+            try:
+                return self.conn.call(cmd, _timeout=_timeout, **args)
+            except TimeoutError as e:               # the connection is marked dirty: the next call starts clean
+                raise TimeoutError(f"{e}. A late answer to it will be thrown away.") from None
+            except (ConnectionError, OSError) as e:
+                self.conn.close()
+                raise RuntimeError(f"lost the connection to the app ({e}):\n" + "\n".join(list(self.out)[-30:]))
 
 
 app = App()
 
 
 # ---------------------------------------------------------------- tools
+TARGETS = """Targets: 'w12' (id from `widgets`; an id stays with its widget and is never given to another one, a rebuilt
+    widget gets a new id), '#objectName', '=exact button text', '~part of a text or tooltip' (any case, '~play@1' =
+    the 2nd match), 'class:QListWidget@1' (2nd visible one of that class, Python classes too), a path from
+    `widgets` like '/QStackedWidget[0]/SeqTrackPage[0]/#seqs' (stable across rebuilds), and 'A > B' = B inside A."""
+
+
+def _targets(fn):
+    fn.__doc__ = inspect.cleandoc(fn.__doc__) + "\n" + inspect.cleandoc(TARGETS)
+    return fn
+
+
 @mcp.tool()
 def start_app(demo: bool = True, live_writes: bool = False, hidden: bool = False, extra_args: list[str] = [],
               chaos: str = "") -> dict:
@@ -219,40 +216,49 @@ def stop_app() -> dict:
 
 
 @mcp.tool()
+@_targets
 def screenshot(target: str | None = None) -> Image:
-    """Picture of the whole window, or of one widget (id from `widgets`, '#objectName' or '=button text')."""
+    """Picture of the whole window, or of one widget (target)."""
     r = app.call("screenshot", target=target)
     return Image(data=base64.b64decode(r["png"]), format="png")
 
 
 @mcp.tool()
+@_targets
 def widgets(filter: str | None = None) -> list:
-    """List visible widgets with ids (w0, w1, ...), class, name, text and rect [x, y, w, h] in the window.
-    filter = only rows containing this text. Ids change when the UI changes: list again after a click."""
+    """List visible widgets: id, class, name (objectName), text, tip, path and rect [x, y, w, h] in the window.
+    filter = only rows containing this text. For scripts aim with the path or a text / class selector, not with
+    an id you got before a rebuild (that one then says "gone")."""
     return app.call("widgets", filter=filter)
 
 
 @mcp.tool()
+@_targets
 def click(target: str | None = None, x: int | None = None, y: int | None = None, button: str = "left",
           double: bool = False, modifiers: str = "") -> dict:
     """Click a widget (its middle, or x/y inside it, for painted things like the grid and pads).
-    button left/right/middle, modifiers 'shift', 'ctrl', 'ctrl+shift'."""
+    button left/right/middle, modifiers 'shift', 'ctrl', 'ctrl+shift'. The answer says if a dialog / menu opened
+    (then use `dialog`), and has `t` (log clock) for wait_for(since=...)."""
     return app.call("click", target=target, x=x, y=y, button=button, double=double, modifiers=modifiers)
 
 
 @mcp.tool()
+@_targets
 def drag(target: str, x1: int, y1: int, x2: int, y2: int, button: str = "left", modifiers: str = "") -> dict:
     """Mouse drag inside one widget (e.g. move a note in the grid)."""
     return app.call("drag", target=target, x1=x1, y1=y1, x2=x2, y2=y2, button=button, modifiers=modifiers)
 
 
 @mcp.tool()
+@_targets
 def key(keys: str, target: str | None = None) -> dict:
-    """Press keys: 'Ctrl+2', 'Tab', 'Esc', 'Ctrl+A, Del'. Goes to the focused widget unless target is given."""
+    """Press keys: 'Ctrl+2', 'Tab', 'Esc', 'Ctrl+A, Del'. Goes to an open menu / dialog first, else the focused
+    widget unless target is given."""
     return app.call("key", keys=keys, target=target)
 
 
 @mcp.tool()
+@_targets
 def type_text(text: str, target: str | None = None) -> dict:
     """Type text into the focused field (or target)."""
     return app.call("text", text=text, target=target)
@@ -266,7 +272,8 @@ def set_mode(i: int) -> dict:
 
 @mcp.tool()
 def state() -> dict:
-    """The app's state: mode, status, LCD text, playing/rec, MPC sequence/track, sequence summary, open popups."""
+    """The app's state: mode, status, LCD text, playing/rec, MPC sequence/track, sequence summary, open popups
+    (popup, modal), busy (midi, read, writing, grid, seq_select, track_select) + idle, t (log clock now)."""
     return app.call("state")
 
 
@@ -278,14 +285,38 @@ def log(since: float = 0.0, kinds: list[str] | None = None, limit: int = 200) ->
 
 
 @mcp.tool()
-def dialog(press: str | None = None) -> list:
-    """The open dialog or menu (they are separate windows, not in `screenshot`): title, text, buttons or menu items,
-    and a picture. press = a button / item text to click, or 'close'."""
-    r = app.call("dialog", press=press)
+def dialog(press: str | None = None, value: str | None = None) -> list:
+    """The open dialog or menu (they are separate windows, not in `screenshot`): title, text, buttons or menu items
+    (+ submenus, disabled), the input of a QInputDialog, and a picture. Works while the dialog / menu is open
+    (QMessageBox, QInputDialog, QMenu from exec() or popup()).
+    press = a button / item text to click ('~part' = contains, any case), or 'close'. Submenu item: 'Move 2 notes
+    to track > ~A1 – A12 > ~A3'. value = put this in the input first (text, number or list item), e.g.
+    dialog(press='OK', value='NEWNAME'). After a press the answer has `after` = what is open now."""
+    r = app.call("dialog", press=press, value=value)
     if not r.get("open"):
         return [{"open": False}]
     png = r.pop("png")
     return [r, Image(data=base64.b64decode(png), format="png")]
+
+
+@mcp.tool()
+def wait_for(status: str | None = None, lcd: str | None = None, log: str | None = None,
+             log_kinds: list[str] | None = None, since: float | None = None, idle: bool | None = None,
+             dialog: bool | None = None, mode: int | None = None, fields: dict | None = None,
+             timeout_s: float = 10.0) -> dict:
+    """Wait (instead of sleeping) until ALL given conditions hold, or timeout_s (max 120) passes:
+    status = text in the status bar, lcd = text on the LCD, log = text in a log line (log_kinds e.g. ['sent']) newer
+    than `since` (the `t` from a click / key answer or from state(); default: from when wait_for starts),
+    idle = True: no MIDI request, sequence read or write job busy, dialog = True/False: a dialog or menu is (not)
+    open, mode = tab index, fields = other state() values by path, e.g. {"sequence.name": "DemoSeq01",
+    "playing": True, "sequence": True} (True/False = there/not, text = contains, else equal).
+    Texts: any case, part is enough, 're:...' = regular expression. idle=True alone can be true BEFORE a job
+    started: wait for its result (fields / status / log) instead where you can.
+    Returns met (True/False), after_s, the last state and the matching log line."""
+    if all(v is None for v in (status, lcd, log, idle, dialog, mode)) and not fields:
+        raise ValueError("give at least one condition: status, lcd, log, idle, dialog, mode or fields")
+    return _wait_for(app.call, status=status, lcd=lcd, log=log, log_kinds=log_kinds, since=since, idle=idle,
+                     dialog=dialog, mode=mode, fields=fields, timeout_s=max(0.0, min(float(timeout_s), 120.0)))
 
 
 @mcp.tool()
@@ -328,13 +359,14 @@ def run_tests(names: list[str] | None = None, timeout_s: int = 300) -> dict:
 # approval covers a whole test session. Same safety rules: it just calls the functions above.
 COMMANDS = {"start_app": start_app, "stop_app": stop_app, "screenshot": screenshot, "widgets": widgets,
             "click": click, "drag": drag, "key": key, "type_text": type_text, "set_mode": set_mode, "state": state,
-            "log": log, "history": history, "dialog": dialog, "eval_in_app": eval_in_app, "run_tests": run_tests}
+            "log": log, "history": history, "dialog": dialog, "eval_in_app": eval_in_app, "run_tests": run_tests,
+            "wait_for": wait_for}
 
 
 @mcp.tool(name="app")
 def app_command(command: str, args: dict = {}):     # NOT named `app`: that is the running App() above
     """Everything in one tool: command = start_app, stop_app, screenshot, widgets, click, drag, key, type_text,
-    set_mode, state, log, history, dialog, eval_in_app or run_tests; args = that tool's arguments, e.g.
+    set_mode, state, log, history, dialog, wait_for, eval_in_app or run_tests; args = that tool's arguments, e.g.
     app("click", {"target": "=PLAY"}), app("set_mode", {"i": 1}), app("eval_in_app", {"code": "win.stack.count()"})."""
     fn = COMMANDS.get(command)
     if fn is None:

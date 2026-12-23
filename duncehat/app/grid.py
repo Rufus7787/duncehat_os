@@ -1332,7 +1332,7 @@ class GridPage(QWidget):
         if lost:
             extra.append(f"{lost} notes skipped (no pad plays them in the current program)")
         if seq["skipped"]:
-            extra.append(f"{seq['skipped']} non-note events skipped (SysEx...)")
+            extra.append(f"{seq['skipped']} non-note event{'' if seq['skipped'] == 1 else 's'} skipped (SysEx...)")
         if not L.note_map_real:
             extra.append("pad mapping not read from the MPC yet: rows may be off")
         self.message.emit(info + ("  ·  " + "  ·  ".join(extra) if extra else ""))

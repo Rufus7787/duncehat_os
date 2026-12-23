@@ -11,7 +11,7 @@ The demo sequence has a 12 LEVELS run on pad A09 (track 3): tunes -12 .. -1. Che
     3. drag a note up 2 rows = only its tune byte changes on the MPC (-5 -> -3)
     4. double-click in a darker row (+20, beyond what a note holds) = refused, nothing added;
        double-click in the +3 row = a new note on the highlighted track with tune byte 0x1E
-    5. Esc = back to all pads (rows as before, the ▸ unfold state kept), the pad's tune is put back
+    5. Esc = selection cleared, Esc again = back to all pads (rows as before, the ▸ unfold state kept), the pad's tune is put back
     5b. the roll has its own zoom: starts at 12 px rows, zooms down to 6 px (73 keys fit), the pads keep theirs
     6. ◂ PADS in the corner closes it too; no highlighted track and no MPC track = asks to pick a track
 """
@@ -241,13 +241,16 @@ QTest.mousePress(grid, Qt.LeftButton, Qt.NoModifier, QPoint(30, key_y(4)))     #
 wait(lambda: page.aud.cur == 4, what="retuned")
 QTest.mouseRelease(grid, Qt.LeftButton, Qt.NoModifier, QPoint(30, key_y(4)))
 grid.setFocus()
-QTest.keyClick(grid, Qt.Key_Escape)
+assert grid.sel                                      # (the note added in 4b is selected)
+QTest.keyClick(grid, Qt.Key_Escape)                  # first Esc: the selection goes, still in the roll
+assert grid.roll == PAD and not grid.sel
+QTest.keyClick(grid, Qt.Key_Escape)                  # next Esc: back to the pads
 assert grid.roll is None and grid.unfolded == {2}, grid.unfolded
 wait(lambda: page.aud.idle() and page.aud.cur == 0, what="restore")
 assert struct.unpack_from("<h", mpc.prog, LAYER0 + 0x14)[0] == orig
 assert all(n.pad != PAD or True for n in grid.visible_notes()) and len(grid.visible_notes()) > len(vis)
 assert grid.row_h == pads_h, (grid.row_h, pads_h)
-print("ok  5. Esc: all pads again (A03's unfold kept, pad row height back), A09's tune put back")
+print("ok  5. Esc = selection cleared, Esc again = all pads again (A03's unfold kept, pad row height back), A09's tune put back")
 QTest.mouseDClick(grid, Qt.LeftButton, Qt.NoModifier, QPoint(40, int(grid.y_of(PAD) + grid.row_h / 2)))
 wait(lambda: grid.roll == PAD)
 for _ in range(20):

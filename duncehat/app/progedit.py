@@ -319,6 +319,10 @@ def fmt_value(name, v):
 
 
 # ------------------------------------------------------------------ the panel
+SLIDER_MAX_W = 380            # a maximised window: sliders stop here (they used to stretch to ~700 px next to small pads)
+TUNE_MAX_W = 130              # the Tune box: room for "-36.00 st", not the whole column
+
+
 class PadPanel(QWidget):
     pad_chosen = Signal(int)
 
@@ -347,6 +351,7 @@ class PadPanel(QWidget):
         self.title.setStyleSheet("font-weight: bold;")
         self.state = QLabel("")
         self.state.setStyleSheet(f"color: {C['text_dim']};")
+        self._state = ""                          # ProgLive's last status line (see _status)
         top.addWidget(h)
         top.addWidget(self.title)
         top.addStretch(1)
@@ -420,12 +425,14 @@ class PadPanel(QWidget):
                 w.setDecimals(2)
                 w.setSingleStep(1.0)
                 w.setSuffix(" st")
+                w.setMaximumWidth(TUNE_MAX_W)
                 w.valueChanged.connect(lambda v, n=name: self._changed(n, round(v * 100)))
                 val = None
             else:
                 w = QSlider(Qt.Horizontal)
                 w.setRange(lo, hi)
                 w.setMinimumWidth(90)
+                w.setMaximumWidth(SLIDER_MAX_W)
                 val = QLabel("—")
                 val.setFixedWidth(26)
                 show = pan_text if name == "pan" else str
@@ -437,13 +444,15 @@ class PadPanel(QWidget):
                 self.vals[name] = val
             self.ctrl[name] = w
         form.setColumnMinimumWidth(3, 18)
+        form.setColumnStretch(1, 100)            # the sliders grow up to SLIDER_MAX_W, then the gap before the
+        form.setColumnStretch(3, 1)              # dropdowns takes the rest (they stay on the right)
         right.addLayout(form)
         root.addLayout(right, 1)
 
         L = self.live
         L.loaded.connect(self._loaded)
         L.names.connect(self._names)
-        L.status.connect(self.state.setText)
+        L.status.connect(self._status)
         link.state_changed.connect(self._enable)
         self._enable()
         self.pad_btns[0].setChecked(True)
@@ -452,6 +461,16 @@ class PadPanel(QWidget):
         """One line about whose program the panel shows; warn = orange (it's not the one you might expect)."""
         self.context.setText(text)
         self.context.setStyleSheet(f"color: {C['danger'] if warn else C['text_dim']};")
+        self._status(self._state)
+
+    def _status(self, text):
+        """ProgLive's line, top right. 'program #N name' only while no context line names the program already
+        (it was shown twice: 'Program Demo_Kit · track 01' and 'program #0 Demo_Kit'); the number stays in
+        the tooltip."""
+        self._state = text
+        dup = text.startswith("program #") and self.context.text()
+        self.state.setText("" if dup else text)
+        self.context.setToolTip(text if dup else "")
 
     def set_active(self, on):
         self.live.active = on

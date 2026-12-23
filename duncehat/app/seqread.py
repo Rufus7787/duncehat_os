@@ -305,6 +305,15 @@ class SeqReader(QObject):
             self._fail("The MPC stopped answering while reading the sequence (is MIDI Screen loaded?). Try again.")
             return
         b = bytes(d.get("bytes") or [])
+        if what == "ptr2":
+            # The MPC switched to another sequence while we read this one (the wheel, a loop end with a queued
+            # sequence, a click in the list): what we read is right, but no longer what the MPC shows. Read the
+            # one it is on now instead of handing out the old one (the grid would show it until the next watch).
+            if len(b) >= 4 and struct.unpack("<I", b[:4])[0] != self.seq:
+                self.start()
+            else:
+                self._finish()
+            return
         if what == "ptr":
             self.seq = struct.unpack("<I", b[:4])[0] if len(b) >= 4 else 0
             if not ARENA_LO <= self.seq < ARENA_HI:
@@ -338,7 +347,7 @@ class SeqReader(QObject):
             if self.buf != self.head_raw:
                 self._fail("The sequence changed while it was being read. Read it again.")
                 return
-            self._finish()
+            self._peek("ptr2", CURSEQ, 4)     # and is the MPC still ON it? (switched mid-read: read the new one)
         elif what == "events":
             self.notes, self.skipped = parse_events(self.buf)
             self.ticks = event_ticks(self.buf)
@@ -372,7 +381,7 @@ def demo_block(note_for_pad):
     """A small MPC-style sequence block: 2 bars, track 1 kick/snare, track 2 hats, track 3 (muted) a 12-LEVELS Tune
     run (-12 .. -1 semitones), track 4 a long note over the bar line, plus one SysEx event that the reader must skip.
     note_for_pad = the program's pad -> note list (48)."""
-    kick, snare, hat, perc = (note_for_pad[i] for i in (1, 5, 2, 8))
+    kick, snare, hat, perc = (note_for_pad[i] for i in (0, 1, 2, 8))    # A01 KICK_01, A02 SNARE_02, A03, A09
     ev = []
     for bar in range(2):
         t0 = bar * 384

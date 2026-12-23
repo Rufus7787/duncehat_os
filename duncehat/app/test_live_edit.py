@@ -536,6 +536,7 @@ mpc.track = target                                    # like turning the DATA wh
 wait(lambda: L.mpc_track == target and grid.focus_track == target, 5, "app follows the MPC's track")
 assert page.rows[target].num_lbl.toolTip() and not any(page.rows[t].num_lbl.toolTip() for t in listed if t != target)
 empty = next(t for t in range(1, 49) if t not in page.rows)
+page.GHOST_KEEP = 60                                  # the MPC only passes it here (staying on one: test_tracklist.py)
 mpc.track = empty
 wait(lambda: L.mpc_track == empty and empty in page.rows and grid.focus_track == empty, 5,
      "MPC's empty track listed (ghost)")
@@ -783,7 +784,9 @@ in_sync("copied to used track")
 print(f"ok  copy to track {tgt:02d} (has notes): +{len(src)} events on the MPC, track count {cnt0} -> "
       f"{cnt0 + len(src)}")
 
-# ---- 30. narrow notes: the note itself = move, the length grip sits just after it
+# ---- 30. narrow notes: the note itself = move; the length grip is inside the note's right end (from 9 px), never
+# outside it: just after a note = an empty spot (box). (Claude 2026-12-23: the old grip 6 px past narrow notes made a
+# box started next to a note grab its length instead.)
 page._focus(None)
 grid.sel = set()
 nn = next(n for n in grid.pat.notes.values() if n.ev is not None and n.length <= 24)
@@ -812,14 +815,17 @@ before = blk()
 r = show(nn, 4.0)
 y = int(r.center().y())
 assert press_mode(QPoint(int(r.center().x()), y)) == "move", "narrow note: middle should move"
-assert press_mode(QPoint(int(r.right()) + 3, y)) == "len", "narrow note: just after it should be length"
+assert press_mode(QPoint(int(r.right()) + 3, y)) == "box", "narrow note: just after it = empty spot (box)"
+r = show(nn, 12.0)
+assert press_mode(QPoint(int(r.right()) - 1, y := int(r.center().y()))) == "len", "12 px note: right end = length"
+assert press_mode(QPoint(int(r.left()) + 3, y)) == "move"
 r = show(nn, 60.0)
 assert press_mode(QPoint(int(r.center().x()), y := int(r.center().y()))) == "move"
 assert press_mode(QPoint(int(r.right()) - 2, y)) == "len"
 assert blk() == before, "a press without dragging wrote something"
 grid.fit()
-print("ok  narrow note (4 px): body = move, grip just after = length; wide note (60 px): middle = move, end = "
-      "length; no drag = nothing written")
+print("ok  narrow note (4 px): body = move, just after = box (no grip outside the note); 12 px: right end = length; "
+      "wide note (60 px): middle = move, end = length; no drag = nothing written")
 
 # ---- 31. each track's notes on ITS OWN program's pad rows (HW 2026-12-15: rows jumped when the MPC changed program)
 import protocol as P
@@ -883,7 +889,8 @@ QTest.keyClick(grid, Qt.Key_A, Qt.ControlModifier)    # select all
 assert grid.selected() and all(n.track == listed[1] for n in grid.selected())
 r = grid.note_rect(next(n for n in grid.pat.notes.values() if n.track == listed[0] and n.pad == row))
 grid.sel = set()                                      # a box over the stacked row: only the highlighted track's notes
-QTest.mousePress(grid, Qt.LeftButton, Qt.NoModifier, QPoint(int(r.left()) - 3, int(r.top()) - 2))
+top = max(int(r.top()) - 2, int(grid.grid_rect().top()) + 1)   # (kick = A01 since 2026-12-23: the top row)
+QTest.mousePress(grid, Qt.LeftButton, Qt.NoModifier, QPoint(int(r.left()) - 3, top))
 QTest.mouseMove(grid, QPoint(int(grid.grid_rect().right()) - 2, int(r.bottom()) + 2))
 QTest.mouseRelease(grid, Qt.LeftButton, Qt.NoModifier, QPoint(int(grid.grid_rect().right()) - 2, int(r.bottom()) + 2))
 picked_box = grid.selected()
@@ -1374,8 +1381,9 @@ assert mpc.next_seq == 12 and "empty" in msgs[-1], (mpc.next_seq, msgs)
 print("ok  queue 07 -> 12 skips the empty 08..11 (one click, checked); empty 05 refused")
 
 # 54c. click the playing sequence = cancel the queue ([<STEP])
-pick_seq(1)
-assert mpc.next_seq is None and L.mpc_next == 0 and "cancelled" in msgs[-1], (mpc.next_seq, msgs)
+pick_seq(1)                                     # (pick_seq clears msgs first)
+# (any message since the click: a re-read's info line, e.g. "⚠ 1 SysEx event", can land after "cancelled")
+assert mpc.next_seq is None and L.mpc_next == 0 and any("cancelled" in m for m in msgs), (mpc.next_seq, msgs)
 wait(lambda: not SP.next_row.isVisibleTo(SP), 3, "Next line hidden")
 print("ok  click the playing 01 = queue cancelled ([<STEP]), read back 0")
 
@@ -1472,6 +1480,51 @@ assert "New sequence 02" in acts and any(t.startswith("Delete 03 Verse") for t i
 assert "30  (unused)" in acts and "07  Chorus  (replace)" in acts and "03  (unused)" not in acts, list(acts)
 print("ok  v14 menu: new (first free number) / copy to ▸ 01-10 … (unused / replace) / delete; greyed out + why: "
       "LIVE EDIT off, playing, MIDI Screen v13")
+
+# 58b. a full read still in flight when the MPC moves on (the 'after NEW' failure, 2026-12-23: the loop end of 54e
+#      had started reading 07's 5560 notes, the MPC was back on 01, and NEW's "read again" was dropped because the
+#      reader was busy: the app showed 07 while the MPC was on 01)
+def mid_read(action):
+    """Run action() once, from inside the read, after its first piece of events is in."""
+    def hook(got, total):
+        if got >= 32:
+            live.reader.progress.disconnect(hook)
+            action()
+    live.reader.progress.connect(hook)
+
+
+wait(lambda: not live.reader.busy, 15, "reader idle")
+#  (a) the MPC switches to another sequence mid-read: the reader checks the pointer at the end, reads that one
+mpc._select(3)
+mid_read(lambda: mpc._select(1))
+r0 = reads()
+live.read()
+wait(lambda: not live.reader.busy, 30, "read 03 -> 01")
+assert live.seq["addr"] == mpc.seq_addr and reads() == r0 + 2, (hex(live.seq["addr"]), hex(mpc.seq_addr), reads(), r0)
+in_sync("MPC switched mid-read")
+#  (b) something changed on the MPC after the reader passed it, and the page asks to read again (what a sequence op
+#      reply does): the ask isn't dropped, the old result isn't shown, the next read has the change
+ev0 = live.seq["notes"][0]["idx"]
+vel0 = mpc.seq_blk[S.EV_OFF + S.EV_SIZE * ev0 + 7]
+
+
+def change_then_ask():
+    mpc.seq_blk[S.EV_OFF + S.EV_SIZE * ev0 + 7] = 1
+    page._read_again()
+
+
+mid_read(change_then_ask)
+r0 = reads()
+live.read()
+wait(lambda: not live.reader.busy, 30, "read again")
+assert reads() == r0 + 2 and live.seq["notes"][0]["vel"] == 1, (reads(), r0, live.seq["notes"][0])
+in_sync("changed mid-read, read again")
+mpc.seq_blk[S.EV_OFF + S.EV_SIZE * ev0 + 7] = vel0
+page._read_again()
+wait(lambda: not live.reader.busy and not SP.lst.busy, 30, "read back")
+in_sync("velocity back")
+print("ok  read in flight: MPC switched to 01 mid-read -> 01 read (not the old 03); 'read again' asked mid-read ->")
+print("     read once more when it ends, the old result not shown")
 
 # 59. NEW 20 (from its own row): an empty 2-bar sequence at the end of the chain; the MPC stays on 01
 SP.unused_cb.setChecked(True)
@@ -1768,7 +1821,7 @@ mpc.track = 7
 wait(lambda: L.mpc_track == 7 and grid.focus_track == 7 and not page.sel.busy, 10, "MPC on 07")
 seen = []
 real_select = page.sel.select
-page.sel.select = lambda v: (seen.append(v), real_select(v))[1]
+page.sel.select = lambda v, **kw: (seen.append(v), real_select(v, **kw))[1]
 prog_menu(7)["Other_Kit"].trigger()
 wait(lambda: seen == [8, 7] and not page.sel.busy and mpc.track == 7 and L.mpc_track == 7, 20, "re-picked 07")
 page.sel.select = real_select
