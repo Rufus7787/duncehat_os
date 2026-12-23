@@ -333,9 +333,15 @@ page._rebuilt_name = "(another sequence)"            # like after a sequence swi
 r0 = live.reader.gen
 live.read()
 wait(lambda: live.reader.gen > r0 and not live.reader.busy, 15, "read as another sequence")
+wait(lambda: page._table_name == live.seq["name"], 15, "its track table")   # (37 reads with v18: often in 0.3 s)
 settle(0.3)
-assert empty1 not in page.rows and small not in page.rows, sorted(page.rows)
-print("ok  another sequence: the kept empty tracks are not carried over")
+# not carried over = not pinned any more; a track that is SET UP on the MPC is listed anyway (48 off, check 6):
+# the demo's tracks 01-04 have program Demo_Kit, so `small` may come back for that reason (not as a kept one)
+assert not page._pinned, page._pinned
+for t in (empty1, small):
+    has_notes = any(n["track"] == t for n in live.seq["notes"])
+    assert (t in page.rows) == (has_notes or page._set_up(t, page._table.get(t, {}))), (t, sorted(page.rows))
+print("ok  another sequence: the kept empty tracks are not carried over (only tracks set up on the MPC are listed)")
 
 # ---- 6. the 48 button
 def reread_as_other():

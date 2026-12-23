@@ -29,6 +29,7 @@
 #     20 SEQ_OP (v14, duncehat): new / copy / delete a sequence with the OS's own routines (see the v14 block below)
 #     22 TRACK_OP (v15, duncehat): mute / solo a track, the MPC's solo switch, page redraw (see the v15 block below)
 #     24 USB_OP (v16, duncehat): LOAD page USB mode on / off without pulling the cable (see the v16 block below)
+#     28 PEEK7 / 2A HASH (v18, duncehat): fast reads (packed7, up to 63 B) + a hash of a memory range (see fast_subs)
 #   Una risposta alla volta (il Mac aspetta prima di mandare la richiesta dopo); parte appena c'e' posto nella coda TX.
 # Display: copia dell'OS LCD_OBJ+0x28 (32 byte: codici CGRAM 0..7, ASCII, >= 0x80 -> 0x7F).
 import sys, os, struct
@@ -66,7 +67,7 @@ MBSEQ, CPART, CACT, CN, CHOPF = [pg.alloc_slot() for _ in range(5)]   # tagli: s
 pg.defaults[MBSEQ] = -1
 LASTCUR, PSEQ = pg.alloc_slot(), pg.alloc_slot(default=-1)   # cursore mandato, contatore ascolto mandato
 RXQ, RXQ_END, RXWR = 0x8848CBF8, 0x8848CC77, 0x881C067C
-VER = 17                  # v17: USB_OP writes the USB control register like JJOS (2nd connect works). v16: USB_OP (USB mode on / off without a cable pull).  v15: TRACK_OP (mute / solo / solo switch / redraw with the OS's own routines).  v13 (duncehat fork): NOTE_ADD / NOTE_DEL / NOTE_MOVE, see note_subs (v12: TX copy in pieces)
+VER = 18                  # v18: PEEK7 (packed7 PEEK, 63 B) + HASH (FNV-1a of a range) for fast app loads.  v17: USB_OP writes the USB control register like JJOS (2nd connect works). v16: USB_OP (USB mode on / off without a cable pull).  v15: TRACK_OP (mute / solo / solo switch / redraw with the OS's own routines).  v13 (duncehat fork): NOTE_ADD / NOTE_DEL / NOTE_MOVE, see note_subs (v12: TX copy in pieces)
 DIN_CHUNK = 16            # bytes copied per blocked stretch (v11: the whole packet, up to 70 B)
 # v8 (2026-10-16) VISTE (docs/PROTOCOL.md §4.2): ogni vista viva della cassetta B+VBOX_OFF (battito < VALIVE) e' mandata
 #   quando il suo seq cambia e ogni VKEEP:  F0 7D 30 vista ver seq parte nparti <packed7 di <= VPART_B byte> chk F7
@@ -651,6 +652,87 @@ def usb_subs(m):
     a.movl_pool('ms_chk', 2); a.jmp(2); a.nop()
     m.pool_jump()
 
+# v18 (duncehat, 2026-12-23) FAST READS. The app's loads were limited by PEEK's nibble format: 32 data bytes = 70 B on
+#   the wire (46 %). Two new commands; nothing else changes (PEEK 12 stays for old apps and tools):
+#     28 PEEK7 F0 7D 28 id addr5x7 n chk F7  (n 1..63)  -> F0 7D 29 id n <packed7 of n bytes> chk F7
+#        n = 63: 79 B on the wire (80 % data). packed7 as the views: groups of 7 bytes, 1 byte with the high bits
+#        (bit j = byte j) + the 7 low 7-bit parts. Refused (length, chk, n 0 or > 63): F0 7D 29 id 7F chk F7.
+#     2A HASH  F0 7D 2A id addr5x7 len2x7 chk F7      -> F0 7D 2B id st h5x7 chk F7
+#        h = FNV-1a over the u32 words (as mov.l reads them, little endian): h = 0x811C9DC5; h = (h ^ w) * 0x01000193.
+#        st 0 ok (h), 3 bad request (length, chk, len 0 / > 4096 / not a multiple of 4, addr not 4-aligned, range
+#        not inside 0x88000000..0x8FFFFFFF = SDRAM; h = 0). 4096 B = 1024 words, ~6200 instructions in one fire (the
+#        PADS view already does ~16,500). Interrupts are never blocked. The app hashes a sequence it has cached and
+#        only reads it again when the hash differs.
+#   chk (both ways) = XOR of the bytes after F0 7D up to the chk, & 0x7F (as USB_OP).
+PEEK7, PK7_LEN, PK7_MAX, PK7_BAD = 0x28, 10, 63, 0x7F           # RXN = 7D 28 id a0..a4 n chk
+HASH, HASH_LEN, HASH_MAX = 0x2A, 11, 4096                         # RXN = 7D 2A id a0..a4 l0 l1 chk
+FNV_SEED, FNV_PRIME = 0x811C9DC5, 0x01000193
+RAM_TOP5 = 0x11                                                   # addr >> 27 == 0x11: 0x88000000..0x8FFFFFFF
+
+def fast_subs(m):
+    """v18: ms_pk7 = PEEK7, ms_hash = HASH. Continue ms_cmd's dispatcher (r10 = reply, after F0 7D cmd+1 id); end at
+    ms_chk. No OS calls."""
+    a = m.a
+    def rx_v(off, nb):                                            # r0 = nb 7-bit bytes at RXBUF+off (LSB first); r1, r2
+        a.mov_imm(0, 0)
+        for i in reversed(range(nb)):
+            a.shll2(0); a.shll2(0); a.shll2(0); a.shll(0); m.imm32(RXBUF + off + i, 1); a.movb_ld(1, 2); a.extu_b(2, 2); a.or_rr(2, 0)
+    def rx_chk(n, bad):                                           # RXN == n and chk right, else -> bad. r0-r4
+        ld(m, RXN, 0); a.mov_imm(n, 1); a.cmpeq(1, 0); m.bf_far(bad)
+        m.imm32(RXBUF + 1, 1); a.mov_imm(0, 3); a.mov_imm(n - 2, 4)
+        xl = m.newlabel('fxl'); a.deflabel(xl)
+        a.movb_ld(1, 0); a.extu_b(0, 0); a.xor_rr(0, 3); a.add_imm(1, 1); a.dt(4); a.bf_lbl(xl)
+        a.movb_ld(1, 4); a.extu_b(4, 4); a.mov_rm_rn(3, 0); a.and_imm(0x7F); a.cmpeq(4, 0); m.bf_far(bad)
+    def top5(r):                                                  # r0 = r >> 27
+        a.mov_rm_rn(r, 0); a.shlr16(0); a.shlr8(0); a.shlr2(0); a.shlr(0)
+
+    # ---- PEEK7 ----
+    kbad = m.newlabel('kbad')
+    a.deflabel('ms_pk7')
+    rx_chk(PK7_LEN, kbad)
+    m.pool_jump()
+    rx_v(3, 5); a.mov_rm_rn(0, 4)                                 # r4 = source
+    m.imm32(RXBUF + 8, 1); a.movb_ld(1, 5); a.extu_b(5, 5)        # r5 = n
+    a.tst_rr(5, 5); m.bt_far(kbad)
+    a.mov_imm(PK7_MAX, 0); a.cmphs(5, 0); m.bf_far(kbad)          # T = 63 >= n
+    a.movb_st(5, 10); a.add_imm(1, 10)
+    kgl = m.newlabel('kgl'); kge = m.newlabel('kge'); a.deflabel(kgl); a.tst_rr(5, 5); a.bt_lbl(kge)
+    a.mov_rm_rn(10, 12); a.add_imm(1, 10); a.mov_imm(0, 3); a.mov_imm(1, 1); a.mov_imm(7, 2)   # r12 = high-bit byte, r1 = bit
+    kbl = m.newlabel('kbl'); kbe = m.newlabel('kbe'); a.deflabel(kbl)
+    a.movb_ld(4, 0); a.add_imm(1, 4); a.tst_imm(0x80); khb = m.newlabel('khb'); a.bt_lbl(khb); a.or_rr(1, 3); a.deflabel(khb)
+    a.and_imm(0x7F); a.movb_st(0, 10); a.add_imm(1, 10); a.shll(1)
+    a.dt(5); a.bt_lbl(kbe); a.dt(2); a.bf_lbl(kbl)
+    a.deflabel(kbe); a.movb_st(3, 12); a.bra_lbl(kgl); a.nop()
+    a.deflabel(kge); a.movl_pool('ms_chk', 2); a.jmp(2); a.nop()
+    m.pool_jump()
+    a.deflabel(kbad); a.mov_imm(PK7_BAD, 0); a.movb_st(0, 10); a.add_imm(1, 10)
+    a.movl_pool('ms_chk', 2); a.jmp(2); a.nop()
+    m.pool_jump()
+
+    # ---- HASH ----
+    hbad = m.newlabel('hbad'); hrep = m.newlabel('hrep')
+    a.deflabel('ms_hash')
+    rx_chk(HASH_LEN, hbad)
+    m.pool_jump()
+    rx_v(3, 5); a.mov_rm_rn(0, 11)                                # r11 = addr
+    rx_v(8, 2); a.mov_rm_rn(0, 12)                                # r12 = len
+    a.tst_rr(12, 12); m.bt_far(hbad)
+    m.imm32(HASH_MAX, 0); a.cmphs(12, 0); m.bf_far(hbad)          # T = 4096 >= len
+    a.mov_rm_rn(11, 0); a.or_rr(12, 0); a.tst_imm(3); m.bf_far(hbad)   # addr and len 4-aligned
+    top5(11); a.mov_imm(RAM_TOP5, 1); a.cmpeq(1, 0); m.bf_far(hbad)
+    a.mov_rm_rn(11, 2); a.add_rr(12, 2); a.add_imm(-1, 2); top5(2); a.mov_imm(RAM_TOP5, 1); a.cmpeq(1, 0); m.bf_far(hbad)
+    m.pool_jump()
+    m.imm32(FNV_SEED, 3); m.imm32(FNV_PRIME, 6); a.shlr2(12)      # r3 = h, r12 = words
+    hl = m.newlabel('hl'); a.deflabel(hl)
+    a.movl_ld_inc(11, 0); a.xor_rr(0, 3); a.mul_l(6, 3); a.sts_macl(3); a.dt(12); a.bf_lbl(hl)
+    a.mov_imm(ST_OK, 7); a.bra_lbl(hrep); a.nop()
+    a.deflabel(hbad); a.mov_imm(ST_BAD, 7); a.mov_imm(0, 3)
+    a.deflabel(hrep); a.movb_st(7, 10); a.add_imm(1, 10)
+    for _ in range(5):
+        a.mov_rm_rn(3, 0); a.and_imm(0x7F); a.movb_st(0, 10); a.add_imm(1, 10); a.shlr2(3); a.shlr2(3); a.shlr2(3); a.shlr(3)
+    a.movl_pool('ms_chk', 2); a.jmp(2); a.nop()
+    m.pool_jump()
+
 def fire(m):
     a = m.a
     call(m, 'ms_maint')
@@ -859,6 +941,12 @@ def inactive_and_subs(m):
     nus = m.newlabel('nus'); a.mov_imm(USB_OP, 0); a.cmpeq(0, 13); a.bf_lbl(nus)          # v16: USB_OP
     a.movl_pool('ms_usb', 2); a.jmp(2); a.nop()
     a.deflabel(nus)
+    nk7 = m.newlabel('nk7'); a.mov_imm(PEEK7, 0); a.cmpeq(0, 13); a.bf_lbl(nk7)          # v18: PEEK7
+    a.movl_pool('ms_pk7', 2); a.jmp(2); a.nop()
+    a.deflabel(nk7)
+    nhs = m.newlabel('nhs'); a.mov_imm(HASH, 0); a.cmpeq(0, 13); a.bf_lbl(nhs)           # v18: HASH
+    a.movl_pool('ms_hash', 2); a.jmp(2); a.nop()
+    a.deflabel(nhs)
     ntk = m.newlabel('ntk'); a.mov_imm(TRACK_OP, 0); a.cmpeq(0, 13); a.bf_lbl(ntk)        # v15: TRACK_OP
     a.movl_pool('ms_trk', 2); a.jmp(2); a.nop()
     a.deflabel(ntk)
@@ -1183,6 +1271,7 @@ def inactive_and_subs(m):
     seq_subs(m)
     trk_subs(m)
     usb_subs(m)
+    fast_subs(m)
     a.deflabel('ms_end')
 pg.on_inactive(inactive_and_subs)
 
@@ -1347,6 +1436,54 @@ if __name__ == '__main__':
     r = ask([0xF0, 0x7D, 0x14, 7] + v(0x88E30000, 5) + [5] + sum(([x >> 4, x & 15] for x in data), []) + [0xF7], 0x15)
     assert r[2] == 7 and [e.rd(0x88E30000 + i, 1) for i in range(5)] == data
     print("  ok telecomando: PING (ver %d), PEEK 16 byte, POKE 5 byte" % VER)
+    # ---- v18 (duncehat) tests: PEEK7 + HASH ----
+    def ck(bs):
+        x = 0
+        for b_ in bs: x ^= b_
+        return x & 0x7F
+    def unpk7(b, n):
+        out, i = [], 0
+        while len(out) < n:
+            hi = b[i]; i += 1
+            for j in range(7):
+                if len(out) == n: break
+                out.append(b[i] | (((hi >> j) & 1) << 7)); i += 1
+        return out, i
+    def pk7_req(idn, addr, n, bad_chk=False, extra=False):
+        body = [0x28, idn] + v(addr, 5) + [n] + ([0] if extra else [])
+        return [0xF0, 0x7D] + body + [ck(body) ^ (1 if bad_chk else 0), 0xF7]
+    def fnv(addr, ln):
+        h = 0x811C9DC5
+        for i in range(0, ln, 4):
+            w = e.rd(addr + i, 1) | e.rd(addr + i + 1, 1) << 8 | e.rd(addr + i + 2, 1) << 16 | e.rd(addr + i + 3, 1) << 24
+            h = ((h ^ w) * 0x01000193) & 0xFFFFFFFF
+        return h
+    def hash_req(idn, addr, ln, bad_chk=False):
+        body = [0x2A, idn] + v(addr, 5) + v(ln, 2)
+        return [0xF0, 0x7D] + body + [ck(body) ^ (1 if bad_chk else 0), 0xF7]
+    P7 = 0x88E32000; pat = [(i * 151 + 7) & 0xFF for i in range(4096)]
+    for i, b_ in enumerate(pat): h.ram_w8(P7 + i, b_)
+    for k, n_ in enumerate((1, 6, 7, 8, 14, 32, 62, 63)):
+        r = ask(pk7_req(50 + k, P7 + 3 * k, n_), 0x29)
+        assert r[2] == 50 + k and r[3] == n_ and ck(r[1:-1]) == r[-1], r
+        data, used = unpk7(r[4:-1], n_)
+        assert used == len(r) - 5 and data == pat[3 * k:3 * k + n_], (n_, data[:8])
+        assert all(x < 0x80 for x in r), r
+    assert len(r) + 2 == 79, len(r)                                             # 63 bytes: 79 on the wire
+    for k, (n_, kw) in enumerate(((0, {}), (64, {}), (100, {}), (10, dict(bad_chk=True)), (10, dict(extra=True)))):
+        r = ask(pk7_req(60 + k, P7, n_, **kw), 0x29); assert r[2:4] == [60 + k, 0x7F] and len(r) == 5, (n_, kw, r)
+    print("  ok v18 PEEK7: 1..63 bytes packed7 + chk (63 B = 79 B on the wire, was 32 B = 70 B); refused: n 0 / > 63, chk, length")
+    for k, (ad, ln) in enumerate(((P7, 4096), (P7 + 4, 16), (P7 + 100, 1000), (0x881DB59C, 2048))):
+        r = ask(hash_req(70 + k, ad, ln), 0x2B, nf=30)
+        assert r[2:4] == [70 + k, 0] and ck(r[1:-1]) == r[-1], r
+        assert v35(r[4:9]) == fnv(ad, ln), (hex(v35(r[4:9])), hex(fnv(ad, ln)))
+    h1 = v35(r[4:9]); old_ = e.rd(0x881DB59C + 1000, 1); h.ram_w8(0x881DB59C + 1000, old_ ^ 1)
+    r = ask(hash_req(75, 0x881DB59C, 2048), 0x2B); assert v35(r[4:9]) != h1; h.ram_w8(0x881DB59C + 1000, old_)
+    for k, (ad, ln, kw) in enumerate(((P7, 0, {}), (P7, 4100, {}), (P7, 6, {}), (P7 + 2, 16, {}), (P7, 16, dict(bad_chk=True)),
+                                     (0x87FFFFF0, 32, {}), (0x8FFFFFF0, 32, {}), (0xA4000000, 4, {}))):
+        r = ask(hash_req(80 + k, ad, ln, **kw), 0x2B); assert r[2:4] == [80 + k, ST_BAD] and v35(r[4:9]) == 0, (hex(ad), ln, kw, r)
+    print("  ok v18 HASH: FNV-1a of 4..4096 bytes = the Python reference, one changed bit changes it; refused 3: len 0 / > 4096 /"
+          "\n     not x4, addr not x4, chk, outside SDRAM 0x88000000..0x8FFFFFFF (nothing read)")
     r = ask([0xF0, 0xF8, 0x7D, 0x16, 8] + v(2, 2) + v(0x1D, 2) + v(0, 5) + [0xF8, 0xF7], 0x17)    # PLAY premuto (clock in mezzo)
     rx([0x90, 0x24, 0x40]); r = ask([0xF0, 0x7D, 0x16, 9] + v(6, 2) + v(0, 2) + v((-3) & 0xFFFFFFFF, 5) + [0xF7], 0x17)  # rotella -3
     n_ = h.ram_r32(EVLOG); ev = [(h.ram_r32(EVLOG + 8 * k + 8), h.ram_r32(EVLOG + 8 * k + 12)) for k in range(n_)]
@@ -1510,6 +1647,41 @@ if __name__ == '__main__':
     assert nf8 == cnt[1] and cnt[1] > 50, (nf8, cnt)
     print("  ok v12 gara con l'OS: %d byte F8 dell'OS fra i pezzi, tutti fuori dai pacchetti; %d PEEK giuste (ripetute intere)"
           % (cnt[1], nrep))
+    # v18: the same app-style load with PEEK7 63: data bytes per emulated second vs PEEK 32, interrupts still short
+    def load7(seconds):
+        nrep = fr = 0; idn = 30
+        want7 = [e.rd(P7 + i, 1) for i in range(63)]
+        while fr < int(seconds * 344):
+            idn = idn % 120 + 1; rx(pk7_req(idn, P7, 63)); ok = False
+            for _ in range(80):
+                fire_t(1); fr += 1
+                for p_ in pkts():
+                    if p_[:3] == [0x7D, 0x29, idn]:
+                        assert unpk7(p_[4:-1], 63)[0] == want7; ok = True
+                if ok: nrep += 1; break
+            assert ok, "no reply to PEEK7 id %d" % idn
+        return nrep
+    def load7x2(seconds):
+        """the app's v18 way: two PEEK7 in flight (the next goes out while the MPC still sends the last reply)"""
+        nrep = fr = 0; idn = 30; out = []
+        want7 = [e.rd(P7 + i, 1) for i in range(63)]
+        while fr < int(seconds * 344):
+            while len(out) < 2:
+                idn = idn % 120 + 1; rx(pk7_req(idn, P7, 63)); out.append(idn)
+            fire_t(1); fr += 1
+            for p_ in pkts():
+                if p_[:2] == [0x7D, 0x29]:
+                    assert p_[2] == out[0], (p_[2], out)                 # in order, none lost
+                    assert unpk7(p_[4:-1], 63)[0] == want7; out.pop(0); nrep += 1
+        return nrep
+    srun[1] = 0; n32, _, _ = load(2, lambda: None); m32 = srun[1]
+    srun[1] = 0; n63 = load7(2); m63 = srun[1]
+    srun[1] = 0; n2 = load7x2(2); m2 = srun[1]; fire_t(60); pkts()
+    assert max(m63, m2) <= MASK_MAX, (m63, m2)
+    assert n63 * 63 > 1.6 * n32 * 32 and n2 > n63, (n63, n32, n2)
+    print("  ok v18 carico PEEK7 63: %d B/s (PEEK 32: %d B/s, x%.2f); due in volo: %d B/s (x%.2f), in ordine, nessuna persa;"
+          "\n     interrupt bloccati al massimo %d istruzioni"
+          % (n63 * 63 // 2, n32 * 32 // 2, n63 * 63 / (n32 * 32), n2 * 63 // 2, n2 * 63 / (n32 * 32), max(m63, m2)))
     # ---- v13 (duncehat) tests: NOTE_ADD / NOTE_DEL / NOTE_MOVE on a fake arena (current sequence + one after it) ----
     from testseq import make_seq
     SEQA, SEQB = make_seq(), make_seq(bars=4, track=2)

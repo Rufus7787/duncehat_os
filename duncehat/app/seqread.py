@@ -17,11 +17,15 @@ Memory layout (found with Open500's Grid Seq source + tools/seq_probe.py on the 
 
 The two halves of this file:
     parse_*()   pure functions: bytes in, Python data out. No MIDI, no Qt -> easy to test.
-    SeqReader   asks the MPC for those bytes, one PEEK (max 32 bytes) at a time, through Link.
+    SeqReader   asks the MPC for those bytes, one PEEK (max 32 bytes; 63 with MIDI Screen v18) at a time, through Link.
+    SeqCache    what was read before; checked with HASH (v18) instead of read again.
 """
+import os
 import struct
 
 from PySide6.QtCore import QObject, Signal
+
+import protocol as P
 
 CURSEQ = 0x8847CBC8
 ARENA_LO, ARENA_HI = 0x881DB59C, 0x881DB59C + 0x1A0000
@@ -253,9 +257,93 @@ def event_bytes(tick, track, note, vel, length, level=0):
 
 
 # ------------------------------------------------------------------ talking to the MPC
+class SeqCache:
+    """What SeqReader read last, per sequence: the event list and the track records (raw bytes). Nothing in here is
+    trusted by itself: SeqReader asks the MPC for a HASH of each piece (MIDI Screen v18) and uses the cached bytes only
+    when the hash matches. So a stale cache (other autoload, edits on the MPC, a recording) only costs a few hashes.
+
+    Key = sequence number + name. Kept in memory; with a folder also on disk (one small file per sequence), so the
+    first load after starting the app is fast too."""
+    MAGIC = b"DHSQ1"
+
+    def __init__(self, folder=None):
+        self.folder = folder
+        self.mem = {}
+
+    @staticmethod
+    def key(num, name):
+        return f"{num:02d}_" + "".join(c if c.isalnum() or c in "-_" else "_" for c in name)[:24]
+
+    def get(self, key):
+        """-> {"events": bytes, "tracks": {track: 48 bytes}} or None."""
+        if key in self.mem:
+            return self.mem[key]
+        if not self.folder:
+            return None
+        try:
+            with open(os.path.join(self.folder, key + ".bin"), "rb") as f:
+                b = f.read()
+            if not b.startswith(self.MAGIC):
+                return None
+            p = len(self.MAGIC)
+            n = struct.unpack_from("<I", b, p)[0]
+            p += 4
+            ev = b[p:p + n]
+            p += n
+            tracks = {}
+            count, p = b[p], p + 1
+            for _ in range(count):                    # per track: its number, then its 0x30-byte record
+                tracks[b[p]] = b[p + 1:p + 1 + TRACK_SIZE]
+                p += 1 + TRACK_SIZE
+            if len(ev) != n or any(len(r) != TRACK_SIZE for r in tracks.values()):
+                return None
+        except (OSError, IndexError, struct.error):
+            return None
+        self.mem[key] = {"events": ev, "tracks": tracks}
+        return self.mem[key]
+
+    def put(self, key, events, tracks):
+        self.mem[key] = {"events": bytes(events), "tracks": {t: bytes(r) for t, r in tracks.items()}}
+        if not self.folder:
+            return
+        b = bytearray(self.MAGIC) + struct.pack("<I", len(events)) + bytes(events) + bytes([len(tracks)])
+        for t, r in sorted(tracks.items()):
+            b += bytes([t]) + bytes(r)
+        try:
+            os.makedirs(self.folder, exist_ok=True)
+            tmp = os.path.join(self.folder, key + ".tmp")
+            with open(tmp, "wb") as f:
+                f.write(b)
+            os.replace(tmp, os.path.join(self.folder, key + ".bin"))
+        except OSError:
+            pass                              # only a cache: next time it reads from the MPC again
+
+
+def default_cache_folder():
+    """Documents/duncehatOS/seqcache (next to the app's settings.json)."""
+    from PySide6.QtCore import QStandardPaths
+    return os.path.join(QStandardPaths.writableLocation(QStandardPaths.DocumentsLocation), "duncehatOS", "seqcache")
+
+
+_CACHES = {}
+
+
+def cache_for(link):
+    """One cache per kind of link: the real MPC gets the disk cache, the virtual one (demo, tests) memory only."""
+    real = not getattr(link, "demo", True)
+    if real not in _CACHES:
+        _CACHES[real] = SeqCache(default_cache_folder() if real else None)
+    return _CACHES[real]
+
+
 class SeqReader(QObject):
-    """Reads the current sequence step by step. Each step = one PEEK; the next one goes out when its reply is in,
-    so a button you press in the app meanwhile gets its turn in between (the link sends requests one at a time).
+    """Reads the current sequence piece by piece. The next piece goes out when a reply is in (two at a time with
+    MIDI Screen v18, whose replies overlap on the line), so a button you press in the app meanwhile gets its turn in
+    between. Steps: pointer -> header -> events -> records of the tracks in use -> header again -> pointer again.
+
+    MIDI Screen v18: pieces of up to 63 bytes (PEEK7), and every part we have in the cache (SeqCache) is checked with
+    a HASH (4 KB of events, or one track record) instead of being read: a sequence seen before loads in a few round
+    trips. A part whose hash differs (a note changed on the MPC) is read again, the rest is kept.
 
         reader = SeqReader(link); reader.done.connect(...); reader.start()
     """
@@ -263,12 +351,18 @@ class SeqReader(QObject):
     done = Signal(dict)             # {"name", "bars", "tempo", "tracks": {n: track}, "notes": [...], "skipped": n}
     failed = Signal(str)
 
-    def __init__(self, link):
+    def __init__(self, link, cache=None):
         super().__init__()
         self.link = link
         self.busy = False
         self.gen = 0                 # bumps on every start(): late replies of an older read are ignored
+        self._cache = cache          # None = cache_for(link) (decided at start: the link can switch to demo)
+        self.stats = {}              # last read: {"read": bytes PEEKed, "hashed": bytes checked by HASH, "hashes": n}
         link.peek_reply.connect(self._on_reply)
+
+    @property
+    def cache(self):
+        return self._cache if self._cache is not None else cache_for(self.link)
 
     def start(self):
         if self.link.recording:
@@ -278,18 +372,48 @@ class SeqReader(QObject):
         self.busy = True
         self.seq = None
         self.head = None
-        self.jobs = []               # (what, address, total length) still to read
-        self.buf = b""
         self.total = self.got = 0
-        self._peek("ptr", CURSEQ, 4)
+        self.stats = {"read": 0, "hashed": 0, "hashes": 0}
+        fast = bool(getattr(self.link, "fast_reads", lambda: False)())
+        self.fast = fast
+        self.step = getattr(self.link, "peek_max", PEEK_MAX) if fast else PEEK_MAX
+        self.window = 2 if fast else 1
+        self.units, self.todo, self.out, self.k = {}, [], 0, 0
+        self.ptr = bytearray(4)
+        self._phase([self._read(CURSEQ, self.ptr, 0, 4)], self._got_ptr)
 
     def cancel(self):
         self.gen += 1
         self.busy = False
 
-    # one PEEK; the tag carries which read (gen) and which step this is
-    def _peek(self, what, addr, n):
-        self.link.peek(addr, min(PEEK_MAX, n), f"seq:{self.gen}:{what}")
+    # ---- units: one PEEK (or PEEK7) or one HASH each; replies land in a buffer at an offset, in any order ----
+    def _read(self, addr, buf, off, n, count=False):
+        return {"kind": "read", "addr": addr, "buf": buf, "off": off, "n": n, "count": count}
+
+    def _reads(self, addr, buf, off, n, count=True):
+        return [self._read(addr + k, buf, off + k, min(self.step, n - k), count) for k in range(0, n, self.step)]
+
+    def _hash(self, addr, buf, off, cached):
+        return {"kind": "hash", "addr": addr, "buf": buf, "off": off, "n": len(cached), "cached": cached}
+
+    def _phase(self, units, then):
+        self.todo, self.then = list(units), then
+        self._pump()
+
+    def _pump(self):
+        while self.busy and self.out < self.window and self.todo:
+            u = self.todo.pop(0)
+            self.k += 1
+            self.units[self.k] = u
+            self.out += 1
+            tag = f"seq:{self.gen}:{self.k}"
+            if u["kind"] == "hash":
+                self.link.hash(u["addr"], u["n"], tag)
+            else:
+                self.link.peek(u["addr"], u["n"], tag)
+        if self.busy and not self.out and not self.todo:
+            self.units = {}
+            self.then()
 
     def _fail(self, text):
         self.busy = False
@@ -298,76 +422,113 @@ class SeqReader(QObject):
     def _on_reply(self, tag, d):
         if not tag.startswith("seq:"):
             return
-        _, gen, what = tag.split(":", 2)
-        if not self.busy or int(gen) != self.gen:
+        _, gen, k = tag.split(":", 2)
+        if not self.busy or int(gen) != self.gen or not k.isdigit() or int(k) not in self.units:
             return
+        u = self.units.pop(int(k))
+        self.out -= 1
         if d.get("timeout"):
             self._fail("The MPC stopped answering while reading the sequence (is MIDI Screen loaded?). Try again.")
             return
-        b = bytes(d.get("bytes") or [])
-        if what == "ptr2":
-            # The MPC switched to another sequence while we read this one (the wheel, a loop end with a queued
-            # sequence, a click in the list): what we read is right, but no longer what the MPC shows. Read the
-            # one it is on now instead of handing out the old one (the grid would show it until the next watch).
-            if len(b) >= 4 and struct.unpack("<I", b[:4])[0] != self.seq:
-                self.start()
-            else:
-                self._finish()
-            return
-        if what == "ptr":
-            self.seq = struct.unpack("<I", b[:4])[0] if len(b) >= 4 else 0
-            if not ARENA_LO <= self.seq < ARENA_HI:
-                self._fail("No sequence selected on the MPC.")
-                return
-            self._job("head", self.seq, HEAD_LEN)
-        else:                               # a piece of the current job
-            self.buf += b
-            if what not in ("head", "check"):
-                self.got += len(b)
-                self.progress.emit(self.got, self.total)
-            self._next_piece()
-
-    def _job(self, what, addr, length):
-        self.cur = (what, addr, length)
-        self.buf = b""
-        self._next_piece()
-
-    def _next_piece(self):
-        what, addr, length = self.cur
-        if len(self.buf) < length:
-            self._peek(what, addr + len(self.buf), length - len(self.buf))
-            return
-        # job finished
-        if what == "head":
-            self.head = parse_header(self.buf)
-            self.head_raw = self.buf
-            self.total = EV_SIZE * (self.head["events"] + 1)
-            self._job("events", self.seq + EV_OFF, self.total)
-        elif what == "check":               # header again at the end: did the sequence change meanwhile?
-            if self.buf != self.head_raw:
-                self._fail("The sequence changed while it was being read. Read it again.")
-                return
-            self._peek("ptr2", CURSEQ, 4)     # and is the MPC still ON it? (switched mid-read: read the new one)
-        elif what == "events":
-            self.notes, self.skipped = parse_events(self.buf)
-            self.ticks = event_ticks(self.buf)
-            self.types = event_types(self.buf)
-            used = sorted({n["track"] for n in self.notes if 1 <= n["track"] <= TRACKS})
-            self.tracks = {}
-            self.track_list = used
-            self.total += TRACK_SIZE * len(used)
-            self._next_track()
-        elif what.startswith("track"):
-            self.tracks[int(what[5:])] = parse_track(self.buf)
-            self._next_track()
-
-    def _next_track(self):
-        todo = [t for t in self.track_list if t not in self.tracks]
-        if todo:
-            t = todo[0]
-            self._job(f"track{t}", self.seq + TRACK_OFF + TRACK_SIZE * t, TRACK_SIZE)
+        if u["kind"] == "hash":
+            self.stats["hashes"] += 1
+            if d.get("status") == 0 and d.get("hash") == P.fnv_hash(u["cached"]):
+                u["buf"][u["off"]:u["off"] + u["n"]] = u["cached"]
+                self.stats["hashed"] += u["n"]
+                self._count(u["n"])
+            else:                           # changed on the MPC (or refused): read that part
+                self.todo += self._reads(u["addr"], u["buf"], u["off"], u["n"])
         else:
-            self._job("check", self.seq, HEAD_LEN)
+            b = bytes(d.get("bytes") or [])[:u["n"]]
+            if not b or d.get("refused"):
+                self._fail("The MPC sent an empty reply while reading the sequence. Try again.")
+                return
+            u["buf"][u["off"]:u["off"] + len(b)] = b
+            self.stats["read"] += len(b)
+            if u["count"]:
+                self._count(len(b))
+            if len(b) < u["n"]:             # short reply: ask for the rest
+                self.todo.insert(0, self._read(u["addr"] + len(b), u["buf"], u["off"] + len(b), u["n"] - len(b),
+                                               u["count"]))
+        self._pump()
+
+    def _count(self, n):
+        self.got += n
+        self.progress.emit(self.got, self.total)
+
+    def _can_hash(self, addr):
+        return self.fast and not addr & 3 and hasattr(self.link, "hash")
+
+    # ---- the steps ----
+    def _got_ptr(self):
+        self.seq = struct.unpack("<I", bytes(self.ptr))[0]
+        if not ARENA_LO <= self.seq < ARENA_HI:
+            self._fail("No sequence selected on the MPC.")
+            return
+        self.hbuf = bytearray(HEAD_LEN)
+        self._phase(self._reads(self.seq, self.hbuf, 0, HEAD_LEN, count=False), self._got_head)
+
+    def _got_head(self):
+        self.head_raw = bytes(self.hbuf)
+        self.head = parse_header(self.head_raw)
+        self.key = SeqCache.key(self.head_raw[NUM_OFF], self.head["name"])
+        self.cached = self.cache.get(self.key) or {"events": b"", "tracks": {}}
+        n = EV_SIZE * (self.head["events"] + 1)
+        self.total = n
+        self.evbuf = bytearray(n)
+        base, old, units = self.seq + EV_OFF, self.cached["events"], []
+        for off in range(0, n, P.HASH_MAX):
+            ln = min(P.HASH_MAX, n - off)
+            have = max(0, min(ln, len(old) - off)) & ~(EV_SIZE - 1)     # bytes of this piece in the cache
+            if not self._can_hash(base + off):
+                have = 0                       # no HASH (MIDI Screen < v18): the cache can't be checked, read it all
+            if have:
+                units.append(self._hash(base + off, self.evbuf, off, old[off:off + have]))
+            units += self._reads(base + off + have, self.evbuf, off + have, ln - have) if ln > have else []
+        self._phase(units, self._got_events)
+
+    def _got_events(self):
+        raw = bytes(self.evbuf)
+        self.events_raw = raw
+        self.notes, self.skipped = parse_events(raw)
+        self.ticks = event_ticks(raw)
+        self.types = event_types(raw)
+        used = sorted({n["track"] for n in self.notes if 1 <= n["track"] <= TRACKS})
+        self.track_list = used
+        self.total += TRACK_SIZE * len(used)
+        self.tbufs, units = {}, []
+        for t in used:
+            a = self.seq + TRACK_OFF + TRACK_SIZE * t
+            self.tbufs[t] = bytearray(TRACK_SIZE)
+            old = self.cached["tracks"].get(t)
+            if old and len(old) == TRACK_SIZE and self._can_hash(a):
+                units.append(self._hash(a, self.tbufs[t], 0, old))
+            else:
+                units += self._reads(a, self.tbufs[t], 0, TRACK_SIZE)
+        self._phase(units, self._got_tracks)
+
+    def _got_tracks(self):
+        self.tracks = {t: parse_track(bytes(b)) for t, b in self.tbufs.items()}
+        self.cbuf = bytearray(HEAD_LEN)          # header again at the end: did the sequence change meanwhile?
+        self._phase(self._reads(self.seq, self.cbuf, 0, HEAD_LEN, count=False), self._got_check)
+
+    def _got_check(self):
+        if bytes(self.cbuf) != self.head_raw:
+            self._fail("The sequence changed while it was being read. Read it again.")
+            return
+        self.ptr2 = bytearray(4)                  # and is the MPC still ON it? (switched mid-read: read the new one)
+        self._phase([self._read(CURSEQ, self.ptr2, 0, 4)], self._got_ptr2)
+
+    def _got_ptr2(self):
+        # The MPC switched to another sequence while we read this one (the wheel, a loop end with a queued
+        # sequence, a click in the list): what we read is right, but no longer what the MPC shows. Read the
+        # one it is on now instead of handing out the old one (the grid would show it until the next watch).
+        if struct.unpack("<I", bytes(self.ptr2))[0] != self.seq:
+            self.start()
+            return
+        if self.stats["read"] or self.key not in self.cache.mem:
+            self.cache.put(self.key, self.events_raw, {t: bytes(b) for t, b in self.tbufs.items()})
+        self._finish()
 
     def _finish(self):
         self.busy = False

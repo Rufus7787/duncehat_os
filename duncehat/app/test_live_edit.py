@@ -517,7 +517,7 @@ before = blk()
 QTest.mouseDClick(grid, Qt.LeftButton, Qt.NoModifier, pt)
 settle(0.3)
 assert blk() == before and any("v13" in m for m in msgs), msgs
-wait(lambda: L.version == 17, 10, "ping again")
+wait(lambda: L.version == mpc.ms_version, 10, "ping again")      # the virtual MPC's own version (v18 now)
 print("ok  MIDI Screen v12: refused ('needs MIDI Screen v13'), version asked again")
 
 # ---- 8. LIVE EDIT off: the edge does nothing

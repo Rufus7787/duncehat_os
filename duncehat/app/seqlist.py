@@ -136,7 +136,9 @@ class SeqList(QObject):
         self._walk()
 
     def _ask(self):
-        self.link.peek(self.addr, READ1, "seql:h")
+        # MIDI Screen v18 (63-byte reads): size ... tempo in ONE read instead of two
+        both = READ1 + READ2 if getattr(self.link, "peek_max", READ1) >= READ1 + READ2 else READ1
+        self.link.peek(self.addr, both, "seql:h")
 
     def _finish(self, error=None):
         # Most failures mean the chain changed while we walked it (a note added / removed, a take recorded, a
@@ -175,20 +177,27 @@ class SeqList(QObject):
             if size == 0:
                 self._finish()
                 return
-            self._head = b
+            self._head = b[:READ1]
+            if len(b) >= READ1 + READ2:            # v18: the tempo came along
+                self._entry(b[READ1:READ1 + READ2])
+                return
             self.link.peek(self.addr + READ1, READ2, "seql:t")
         elif tag == "seql:t":
-            e = parse_entry(self.addr, self._head + b)
-            if 1 <= e["num"] <= SEQ_MAX and e["num"] not in self._new:
-                self._new[e["num"]] = e
-            else:
-                self._other.append(e)
-            self._n += 1
-            self.addr += e["size"]
-            if self._n >= MAX_BLOCKS:
-                self._finish(f"more than {MAX_BLOCKS} blocks: stopped")
-                return
-            self._ask()
+            self._entry(b)
+
+    def _entry(self, b):
+        """b = the tempo bytes of the block at self.addr (its first READ1 bytes are in self._head): note it, go on."""
+        e = parse_entry(self.addr, self._head + b)
+        if 1 <= e["num"] <= SEQ_MAX and e["num"] not in self._new:
+            self._new[e["num"]] = e
+        else:
+            self._other.append(e)
+        self._n += 1
+        self.addr += e["size"]
+        if self._n >= MAX_BLOCKS:
+            self._finish(f"more than {MAX_BLOCKS} blocks: stopped")
+            return
+        self._ask()
 
 
 class SeqPanel(QWidget):

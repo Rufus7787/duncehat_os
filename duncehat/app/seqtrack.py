@@ -988,14 +988,15 @@ class LiveSeq(QObject):
 
     def read_track(self, t, done, n=1):
         """Read track t's 0x30-byte record (2 PEEKs) -> done(dict from seqread.parse_track, or None).
-        n > 1: the records of tracks t .. t+n-1 in one go (the whole table: read_track(1, done, 48) = 72 PEEKs)
+        n > 1: the records of tracks t .. t+n-1 in one go (the whole table: read_track(1, done, 48) = 72 PEEKs,
+        37 with MIDI Screen v18's 63-byte PEEK7)
         -> done({track: dict}) or None. All PEEKs go to the block the read started on (its address is kept)."""
         if not self.seq or self.link.recording:      # no PEEKs while recording (they'd land in the sequence)
             done(None)
             return
         self._tr = {"t": t, "n": n, "addr": self.seq["addr"], "buf": b"", "done": done}
-        self.link.peek(self.seq["addr"] + S.TRACK_OFF + S.TRACK_SIZE * t, min(S.PEEK_MAX, S.TRACK_SIZE * n),
-                       "seqw:tr")
+        self.link.peek(self.seq["addr"] + S.TRACK_OFF + S.TRACK_SIZE * t,
+                       min(getattr(self.link, "peek_max", S.PEEK_MAX), S.TRACK_SIZE * n), "seqw:tr")
 
     def _tr_step(self, d):
         tr = self._tr
@@ -1013,7 +1014,7 @@ class LiveSeq(QObject):
                 tr["done"](None)
                 return
             a = tr["addr"] + S.TRACK_OFF + S.TRACK_SIZE * tr["t"] + len(tr["buf"])
-            self.link.peek(a, min(S.PEEK_MAX, total - len(tr["buf"])), "seqw:tr")
+            self.link.peek(a, min(getattr(self.link, "peek_max", S.PEEK_MAX), total - len(tr["buf"])), "seqw:tr")
             return
         self._tr = None
         b, size = tr["buf"], S.TRACK_SIZE

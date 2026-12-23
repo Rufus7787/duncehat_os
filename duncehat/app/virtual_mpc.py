@@ -170,7 +170,9 @@ class VirtualMPC:
         self.seq_dummy = False           # True = the MPC is on an unused number (pointer on the OS's empty template)
         self.usb_on = False                      # USB_OP (v16): LOAD page Type = USB
         self.ls_mode = 0                         # LOAD page function 0 Load .. 3 USB
-        self.ms_version = P.USBOPS_VERSION       # MIDI Screen version it answers to PING (tests set 14 for the old path)
+        self.ms_version = P.FAST_VERSION         # MIDI Screen version it answers to PING (tests set 14 for the old path)
+        self.hashes = 0                          # HASH requests answered (tests: the cache checks instead of reading)
+        self.peek_bytes = 0                      # bytes sent back by PEEK / PEEK7 (tests: how much was read)
         self.solo_switch = 0             # P.SOLO_SWITCH: the OS sets it when TRACK MUTE opens in SOLO mode, clears it
         self.redraws = 0                 # TRACK_OP page redraws (tests)
         self.tempo = 92.0                # lives in the sequence header (+0x20, x10), like on the real MPC
@@ -465,9 +467,26 @@ class VirtualMPC:
                 st, idx = self.note_cmd(cmd, body)
                 b = [P.OPEN500, cmd + 1, rid, st] + P.enc7(idx, 3)
                 self.sysex(b + [P.chk(b, 1, len(b))])
+            elif cmd == P.PEEK7 and self.ms_version >= P.FAST_VERSION:
+                if len(body) != 10 or P.chk(body, 1, 9) != body[9] or not 1 <= body[8] <= P.PEEK7_MAX:
+                    b = [P.OPEN500, P.PEEK7_R, rid, P.PEEK7_REFUSED]
+                else:
+                    data = [int(x) & 0xFF for x in self.peek(P.num7(body, 3, 5), body[8])][:body[8]]
+                    self.peek_bytes += len(data)
+                    b = [P.OPEN500, P.PEEK7_R, rid, len(data)] + P.pack7(data)
+                self.sysex(b + [P.chk(b, 1, len(b))])
+            elif cmd == P.HASH and self.ms_version >= P.FAST_VERSION:
+                addr, ln = P.num7(body, 3, 5), P.num7(body, 8, 2)
+                ok = (len(body) == 11 and P.chk(body, 1, 10) == body[10] and 0 < ln <= P.HASH_MAX
+                      and not (addr | ln) & 3 and addr >> 27 == 0x11 and (addr + ln - 1) >> 27 == 0x11)
+                h = P.fnv_hash(bytes(int(x) & 0xFF for x in self.peek(addr, ln))) if ok else 0
+                self.hashes += ok
+                b = [P.OPEN500, P.HASH_R, rid, 0 if ok else P.NOTE_BAD] + P.enc7(h, 5)
+                self.sysex(b + [P.chk(b, 1, len(b))])
             elif cmd == P.PEEK:
                 addr, n = P.num7(body, 3, 5), body[8]
                 data = self.peek(addr, n)
+                self.peek_bytes += len(data)
                 b = [P.OPEN500, P.PEEK_R, rid, len(data)]
                 for v in data:
                     b += [v >> 4, v & 15]

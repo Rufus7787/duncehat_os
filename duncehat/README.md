@@ -45,9 +45,11 @@ The sequence that is selected on the MPC, read straight from its memory and kept
 
 - An Akai MPC500 with Open500 installed (OS 1.31 patched with the
   [Open500 installer](https://github.com/M45K/open500): no hardware mod, fully reversible) and `HUB.WAV` loaded.
-- **The duncehatOS version of MIDI Screen** (`MIDISCR.WAV`, v15). It is Open500's MIDI Screen plus a fix for
+- **The duncehatOS version of MIDI Screen** (`MIDISCR.WAV`, v18). It is Open500's MIDI Screen plus a fix for
   audio crackle while playing (v12), commands to add, remove and move notes (v13), to make, copy and delete
-  whole sequences (v14), and to mute / solo tracks and redraw the MPC's screen with the OS's own routines (v15). See
+  whole sequences (v14), to mute / solo tracks and redraw the MPC's screen with the OS's own routines (v15), the
+  LOAD page's USB mode without pulling the cable (v16 / v17), and fast reads (v18: packed reads + a hash, so the app
+  loads a sequence it has seen before in a moment; older versions still work, just slower). See
   [Building MIDI Screen](#building-midi-screen) below.
 - A MIDI interface connected both ways (MPC MIDI OUT → PC, PC → MPC MIDI IN). I use a CME U2MIDI Pro.
 - A computer with Python 3 (I use Windows; the app is plain Qt, so other systems should work but

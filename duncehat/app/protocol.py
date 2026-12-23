@@ -54,6 +54,14 @@ USB_F_ON, USB_F_CABLE, USB_F_LOADPAGE = 1, 2, 4  # reply flags
 USB_STATUS = {0: "ok", 3: "the MPC refused the request", USB_NOT_LOAD_PAGE: "the MPC is not on the LOAD page",
               USB_ALREADY: "the MPC is already in / out of USB mode"}
 USBOPS_VERSION = 17              # MIDI Screen version with a working USB_OP (v16: 2nd connect needed a replug)
+# MIDI Screen v18: fast reads. PEEK7 = PEEK with the data packed7 (63 bytes per reply: 79 B on the wire instead of
+#   32 bytes in 70 B), HASH = FNV-1a over the u32 words of a range (<= 4096 B), so the app can check a cached sequence
+#   without reading it again. Both carry a chk both ways. Firmware: sdk/addons/wav_midiscreen.py fast_subs.
+#   PEEK7 request 7D 28 id addr5x7 n chk, reply 7D 29 id n <packed7> chk (n = 7F: refused)
+#   HASH  request 7D 2A id addr5x7 len2x7 chk, reply 7D 2B id status h5x7 chk (status 0 ok, 3 bad request)
+PEEK7, PEEK7_R, HASH, HASH_R = 0x28, 0x29, 0x2A, 0x2B
+PEEK7_MAX, PEEK7_REFUSED, HASH_MAX = 63, 0x7F, 4096
+FAST_VERSION = 18                # MIDI Screen version that knows PEEK7 + HASH
 LS_MODES = ["Load", "Save", "Delete", "USB", "Format"]     # LOAD page function, byte 0x881C3F5C
 SOLO_SWITCH = 0x881D3B78         # u16: 1 = solo is on (only bit-6 tracks play, mutes ignored). The OS sets it when
                                  # TRACK MUTE opens in SOLO mode and clears it when the page is left.
@@ -196,6 +204,14 @@ def chk(d, start, end):
     return x & 0x7F
 
 
+def fnv_hash(b):
+    """The HASH command's hash: FNV-1a over little-endian u32 words (len(b) must be a multiple of 4)."""
+    h = 0x811C9DC5
+    for i in range(0, len(b) - 3, 4):
+        h = ((h ^ (b[i] | b[i + 1] << 8 | b[i + 2] << 16 | b[i + 3] << 24)) * 0x01000193) & 0xFFFFFFFF
+    return h
+
+
 def u16(b, i):
     return b[i] | b[i + 1] << 8
 
@@ -239,6 +255,16 @@ def decode(data):
         cnt = data[3]
         out = [(data[4 + 2 * i] << 4) | data[5 + 2 * i] for i in range(cnt) if 5 + 2 * i < n]
         return {"type": "reply", "cmd": cmd, "id": data[2], "bytes": out}
+    if cmd == PEEK7_R and n >= 5:
+        if chk(data, 1, n - 1) != data[n - 1]:
+            return {"type": "bad"}
+        if data[3] == PEEK7_REFUSED:
+            return {"type": "reply", "cmd": cmd, "id": data[2], "bytes": [], "refused": True}
+        return {"type": "reply", "cmd": cmd, "id": data[2], "bytes": unpack7(data[4:n - 1])[:data[3]]}
+    if cmd == HASH_R and n >= 10:
+        if chk(data, 1, n - 1) != data[n - 1]:
+            return {"type": "bad"}
+        return {"type": "reply", "cmd": cmd, "id": data[2], "status": data[3], "hash": num7(data, 4, 5)}
     if cmd in (POKE_R, EVENT_R) and n >= 3:
         return {"type": "reply", "cmd": cmd, "id": data[2]}
     if cmd == CAPS_R and n >= 6:
@@ -322,6 +348,18 @@ def encode_peek(rid, addr, n):
     return [OPEN500, PEEK, rid & 0x7F] + enc7(addr, 5) + [min(32, n)]
 
 
+def encode_peek7(rid, addr, n):
+    """PEEK7 0x28 (MIDI Screen v18): read 1..63 bytes, reply packed7 + chk."""
+    body = [OPEN500, PEEK7, rid & 0x7F] + enc7(addr, 5) + [max(1, min(PEEK7_MAX, n))]
+    return body + [chk(body, 1, len(body))]
+
+
+def encode_hash(rid, addr, length):
+    """HASH 0x2A (MIDI Screen v18): FNV-1a (fnv_hash) of length bytes at addr; both multiples of 4, length <= 4096."""
+    body = [OPEN500, HASH, rid & 0x7F] + enc7(addr, 5) + enc7(length, 2)
+    return body + [chk(body, 1, len(body))]
+
+
 def encode_poke(rid, addr, data):
     """POKE 0x14: write len(data) bytes (max 32) at addr, sent as nibbles, high nibble first. Reply: 0x15 id."""
     data = [int(x) & 0xFF for x in list(data)[:32]]
@@ -389,7 +427,7 @@ def encode_usb_op(rid, op):
 def reply_for(cmd):
     return {PING: PONG, PEEK: PEEK_R, POKE: POKE_R, EVENT: EVENT_R, CAPS: CAPS_R, ACTION: ACTION_R,
             NOTE_ADD: NOTE_ADD_R, NOTE_DEL: NOTE_DEL_R, NOTE_MOVE: NOTE_MOVE_R, SEQ_OP: SEQ_OP_R,
-            TRACK_OP: TRACK_OP_R, USB_OP: USB_OP_R}[cmd]
+            TRACK_OP: TRACK_OP_R, USB_OP: USB_OP_R, PEEK7: PEEK7_R, HASH: HASH_R}[cmd]
 
 
 # ------------------------------------------------------------------ MPC500 default pad notes
@@ -420,4 +458,17 @@ if __name__ == "__main__":
     assert encode_usb_op(92, UOP_EXIT) == [0x7D, 0x24, 92, 2, 0x24 ^ 92 ^ 2]
     r = decode([0x7D, 0x25, 92, 0, 6, 0, 0x25 ^ 92 ^ 0 ^ 6 ^ 0])
     assert (r["status"], r["flags"], r["mode"], r["id"]) == (0, 6, 0, 92), r
+    # PEEK7 / HASH: same layout as the emulator test (pk7_req / hash_req in sdk/addons/wav_midiscreen.py)
+    body = encode_peek7(50, 0x88E32000, 63)
+    assert body[:3] == [0x7D, 0x28, 50] and body[8] == 63 and body[-1] == chk(body, 1, 9) and len(body) == 10
+    data = [(i * 151 + 7) & 0xFF for i in range(63)]
+    r = [0x7D, 0x29, 50, 63] + pack7(data)
+    d = decode(r + [chk(r, 1, len(r))])
+    assert d["bytes"] == data and d["id"] == 50 and len(r) + 3 == 79, d
+    assert decode([0x7D, 0x29, 51, 0x7F, 0x29 ^ 51 ^ 0x7F])["refused"]
+    assert decode(r + [chk(r, 1, len(r)) ^ 1])["type"] == "bad"
+    assert len(encode_hash(70, 0x881DB59C, 4096)) == 11
+    r = [0x7D, 0x2B, 70, 0] + enc7(0xDEADBEEF, 5)
+    d = decode(r + [chk(r, 1, len(r))]); assert d["hash"] == 0xDEADBEEF and d["status"] == 0, d
+    assert fnv_hash(b"") == 0x811C9DC5 and fnv_hash(bytes(4)) == (0x811C9DC5 * 0x01000193) & 0xFFFFFFFF
     print("protocol ok")

@@ -103,6 +103,12 @@ class Request:
         self.rid = self.deadline = self.sent_at = None
 
 
+# MIDI Screen v18 reads that may overlap: the next one goes out while the MPC still sends the reply to the one before,
+# so the MPC -> PC line never sits idle between replies (MIDI Screen answers one at a time, in order: it takes the
+# next request as soon as the last reply is in its MIDI OUT queue). Only reads: a lost reply is simply asked again.
+PIPE_KINDS = ("peek7", "hash")
+
+
 class LinkWorker(QThread):
     message = Signal(dict)            # decoded MPC -> PC message
     midi_in = Signal(int, int, int)   # status, data1, data2 (notes from the MPC's pads/sequencer)
@@ -114,11 +120,12 @@ class LinkWorker(QThread):
         super().__init__()
         self.factory = transport_factory
         self.raw = queue.Queue()             # notes, clock: sent at once
-        self.reqs = collections.deque()      # Open500 requests: one at a time
+        self.reqs = collections.deque()      # Open500 requests: one at a time (PEEK7 / HASH: two, see PIPE_KINDS)
         self.lock = __import__("threading").Lock()
-        self.pending = None
+        self.pending = None                  # the request in flight (the oldest one when two are)
+        self.pending2 = None                 # a second PEEK7 / HASH, sent while the reply to `pending` is on its way
         self.rid = 0
-        self.st = {"in": 0, "out": 0, "ok": 0, "timeouts": 0, "bad": 0, "rtt_ms": 0.0}
+        self.st = {"in": 0, "out": 0, "ok": 0, "timeouts": 0, "bad": 0, "rtt_ms": 0.0, "overlap": 0}
 
     # called from the GUI thread
     def put_raw(self, raw):
@@ -177,22 +184,22 @@ class LinkWorker(QThread):
                     self.st["out"] += len(raw)
                 # 3. requests
                 now = time.perf_counter()
+                if self.pending2 and now > self.pending2.deadline:
+                    p2, self.pending2 = self.pending2, None
+                    self._timed_out(p2)
                 if self.pending and now > self.pending.deadline:
-                    p = self.pending
-                    self.pending = None
-                    self.st["timeouts"] += 1
-                    p.tries -= 1
-                    if p.tries > 0:
-                        with self.lock:
-                            self.reqs.appendleft(p)
-                    elif p.tag:
-                        self.reply.emit(p.tag, {"timeout": True})
-                if not self.pending:
+                    p, self.pending, self.pending2 = self.pending, self.pending2, None
+                    self._timed_out(p)        # (goes back in front of the queue, before a re-queued pending2)
+                while not self.pending2:
                     with self.lock:
-                        req = self.reqs.popleft() if self.reqs else None
-                    if req:
-                        busy = True
-                        self._send_request(t, req)
+                        req = None
+                        if self.reqs and (not self.pending or (self.pending.kind in PIPE_KINDS
+                                                               and self.reqs[0].kind in PIPE_KINDS)):
+                            req = self.reqs.popleft()
+                    if not req:
+                        break
+                    busy = True
+                    self._send_request(t, req)
                 if now - last_stats > 0.5:
                     last_stats = now
                     self.stats.emit(dict(self.st))
@@ -200,6 +207,15 @@ class LinkWorker(QThread):
                     time.sleep(0.001)
         finally:
             t.close()
+
+    def _timed_out(self, p):
+        self.st["timeouts"] += 1
+        p.tries -= 1
+        if p.tries > 0:
+            with self.lock:
+                self.reqs.appendleft(p)
+        elif p.tag:
+            self.reply.emit(p.tag, {"timeout": True})
 
     def _send_request(self, t, r):
         self.rid = (self.rid + 1) & 0x7F
@@ -210,6 +226,10 @@ class LinkWorker(QThread):
             body = P.encode_event(r.rid, P.EV_WHEEL, 0, r.args[0])
         elif r.kind == "peek":
             body = P.encode_peek(r.rid, *r.args)
+        elif r.kind == "peek7":
+            body = P.encode_peek7(r.rid, *r.args)
+        elif r.kind == "hash":
+            body = P.encode_hash(r.rid, *r.args)
         elif r.kind == "poke":
             body = P.encode_poke(r.rid, *r.args)
         elif r.kind == "caps":
@@ -234,15 +254,22 @@ class LinkWorker(QThread):
             return
         r.sent_at = time.perf_counter()
         r.deadline = r.sent_at + r.timeout
-        self.pending = r
+        if self.pending:
+            self.pending2 = r
+            self.st["overlap"] += 1
+        else:
+            self.pending = r
         t.send_sysex(body)
         self.st["out"] += len(body) + 2
 
     def _got_reply(self, d):
         p = self.pending
-        if not p or d["id"] != p.rid:
+        if p and d["id"] == p.rid:
+            self.pending, self.pending2 = self.pending2, None
+        elif self.pending2 and d["id"] == self.pending2.rid:
+            p, self.pending2 = self.pending2, None     # the first one's reply got lost: it times out and goes again
+        else:
             return
-        self.pending = None
         self.st["ok"] += 1
         rtt = (time.perf_counter() - p.sent_at) * 1000
         self.st["rtt_ms"] = rtt if not self.st["rtt_ms"] else self.st["rtt_ms"] * 0.8 + rtt * 0.2
@@ -626,8 +653,25 @@ class Link(QObject):
     def all_notes_off(self):
         self.raw([0xB0 | self.channel, 123, 0])
 
+    def fast_reads(self):
+        """MIDI Screen v18 on the MPC: PEEK7 (63 bytes per read) + HASH."""
+        return (self.version or 0) >= P.FAST_VERSION
+
+    @property
+    def peek_max(self):
+        """The most bytes one peek() returns: 63 with MIDI Screen v18, else 32."""
+        return P.PEEK7_MAX if self.fast_reads() else 32
+
     def peek(self, addr, n, tag):
-        self._req("peek", (addr, n), tag, tries=2, timeout=0.6)
+        """Read n bytes (up to peek_max) of the MPC's memory. With v18 it goes as PEEK7: same reply dict ("bytes")."""
+        if self.fast_reads():
+            self._req("peek7", (addr, min(n, P.PEEK7_MAX)), tag, tries=2, timeout=0.6)
+        else:
+            self._req("peek", (addr, n), tag, tries=2, timeout=0.6)
+
+    def hash(self, addr, length, tag):
+        """MIDI Screen v18 HASH: reply dict {"status", "hash"} (P.fnv_hash of those bytes). Only when fast_reads()."""
+        self._req("hash", (addr, length), tag, tries=2, timeout=0.6)
 
     def poke(self, addr, data, tag, tries=2):
         """Write up to 32 bytes of the MPC's RAM (never flash). Only for code that checks allow_writes first.
