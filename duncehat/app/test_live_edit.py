@@ -517,7 +517,7 @@ before = blk()
 QTest.mouseDClick(grid, Qt.LeftButton, Qt.NoModifier, pt)
 settle(0.3)
 assert blk() == before and any("v13" in m for m in msgs), msgs
-wait(lambda: L.version == 15, 10, "ping again")
+wait(lambda: L.version == 17, 10, "ping again")
 print("ok  MIDI Screen v12: refused ('needs MIDI Screen v13'), version asked again")
 
 # ---- 8. LIVE EDIT off: the edge does nothing
@@ -1271,6 +1271,16 @@ list_read()
 assert SP.lst.error is None
 print("ok  broken chain: walk stops with a reason, last good list kept")
 
+# 50b. the chain changes WHILE we walk (chaos test 2026-12-22: an END marker read as a block size) and is fine a
+# moment later: the list walks again by itself, no 'not complete'
+from PySide6.QtCore import QTimer as _QT                     # noqa: E402
+mpc.arena_pre = bytes(bad)
+_QT.singleShot(100, lambda: setattr(mpc, 'arena_pre', saved))
+list_read()
+assert SP.lst.error is None and sorted(SP.lst.entries) == [1, 3, 7, 12], SP.lst.error
+assert "not complete" not in SP.state.text(), SP.state.text()
+print("ok  chain changed mid-walk: walked again by itself, full list, no 'not complete'")
+
 # 51. MPC recording: no walk (background SysEx could end up in the take)
 L.rec = True
 walks.clear()
@@ -1303,12 +1313,48 @@ wait(lambda: SP.row_text(7)[0].startswith("▶"), 5, "list mark on 7")
 print("ok  click sequence 07: [SEQUENCE], cursor walked from tempo to 'Sq:', wheel, read back = 07, list marks it")
 
 # 53. a far jump (more than one batch of clicks) and back, tempo untouched
-t0 = mpc.tempo
+# (the virtual MPC switches blocks now, like the real OS: every sequence keeps its OWN tempo, none may change)
+tempos = lambda: {b[S.NUM_OFF]: __import__("struct").unpack_from("<H", b, S.TEMPO_OFF)[0] for b in mpc.blocks()}
+t0 = tempos()
 pick_seq(30)
 assert mpc.seq_num == 30 and L.mpc_seq == 30, (mpc.seq_num, msgs)
 pick_seq(1)
-assert mpc.seq_num == 1 and L.mpc_seq == 1 and mpc.tempo == t0, (mpc.seq_num, mpc.tempo, t0, msgs)
+assert mpc.seq_num == 1 and L.mpc_seq == 1 and tempos() == t0, (mpc.seq_num, tempos(), t0, msgs)
 print("ok  07 -> 30 -> 01 in checked batches; the tempo field was never turned")
+
+# 53b. PLAY from the app while the wheel is still switching (01 -> 02 -> 03): it waits until the switch is done,
+#      so the MPC starts on 03, not on the empty 02 it passes (chaos test 2026-12-22)
+msgs.clear()
+SP.picked.emit(3)
+wait(lambda: SS.busy, 2, 'switch started')
+L.tap('PLAY')
+settle(0.1)
+assert not mpc.playing and L._held, (mpc.playing, L._held)
+wait(lambda: not SS.busy, 15, 'select 03')
+wait(lambda: mpc.playing, 3, 'PLAY sent after the switch')
+assert mpc.seq_num == 3 and not L._held, (mpc.seq_num, L._held, msgs)
+L.tap('STOP')
+wait(lambda: not mpc.playing, 3, 'stopped')
+L.playing = False
+settle(0.3)
+print('ok  PLAY during a switch waits for it: the MPC starts on 03, not on the 02 the wheel passed')
+
+# 53c. PLAY on the MPC itself during the switch (the app can't hold that): the job sees it and queues the target
+#      as 'next sequence' instead of giving up with 'MPC stays on 02'
+pick_seq(1)
+msgs.clear()
+SP.picked.emit(7)
+wait(lambda: SS.busy and SS.step in ('probe', 'check'), 5, 'wheel turning')
+mpc.playing = True                                # someone pressed PLAY on the MPC
+L.playing = True                                  # (the LED read sees it)
+wait(lambda: not SS.busy, 15, 'select 07 / queue')
+assert mpc.next_seq == 7, (mpc.seq_num, mpc.next_seq, msgs)
+assert any('started playing during the switch' in m and 'queued' in m for m in msgs), msgs
+mpc.playing = L.playing = False
+mpc.next_seq = None; L.mpc_next = 0              # both sides: the fake MPC and the app's copy
+pick_seq(1)
+print('ok  PLAY on the MPC mid-switch: target 07 queued as next sequence ("started playing during the switch")')
+
 
 # 54. playing = QUEUE ("next sequence", like the unit): the wheel queues, read back from P.NEXT_SEQ; the playing
 #     sequence doesn't change; list shows the queued one
@@ -1413,7 +1459,9 @@ assert not any(a.isEnabled() for a in acts.values()) and any("LIVE EDIT is off" 
 page._set_live(True)
 L.playing = True
 acts = menu_acts(3)
-assert not any(a.isEnabled() for a in acts.values()) and any("Stop the MPC first" in t for t in acts), list(acts)
+assert not any(a.isEnabled() for t, a in acts.items() if not t.startswith("Fix tempo")) and \
+    any("Stop the MPC first" in t for t in acts), list(acts)
+assert next(a for t, a in acts.items() if t.startswith("Fix tempo")).isEnabled(), "Fix tempo works while playing"
 L.playing = False
 L.version = 13
 assert any("Needs MIDI Screen v14" in t for t in menu_acts(3))
@@ -1499,6 +1547,55 @@ wait(lambda: live.seq and live.seq["addr"] == mpc.seq_addr and not live.reader.b
 assert n_events() == 0
 print("ok  v14 DELETE the open 01: MPC left on the empty number (row ▶ 01 (unused) shown); NEW 01 = empty again")
 SP.unused_cb.setChecked(False)
+
+# 64b. Fix tempo (SEQ EDIT's, from the menu): every sequence's +0x20 = one tempo, nothing else changes; while playing too
+def tempos():
+    return {b[S.NUM_OFF]: struct.unpack_from("<H", b, S.TEMPO_OFF)[0] for b in mpc.blocks()}
+
+
+import struct                                              # noqa: E402
+before_blocks = [bytes(b) for b in mpc.blocks()]
+t0 = tempos()
+assert len(set(t0.values())) > 1, t0                       # the demo set has different tempos
+asks = []
+page._ask_tempo = lambda cur: (asks.append(cur), 133.3)[1]
+answer[0] = False                                          # "no" at the question: nothing written
+asked.clear()
+do(3, "Fix tempo")
+assert asked and "133.3 BPM" in asked[-1] and tempos() == t0, (asked, tempos())
+answer[0] = True
+L.playing = True                                           # also while playing (plain header writes)
+r0 = mpc.redraws
+do(3, "Fix tempo")
+wait(lambda: live._aw is None and not SP.lst.busy, 10, "fix tempo")
+L.playing = False
+assert set(tempos().values()) == {1333}, tempos()
+for old_b, new_b in zip(before_blocks, mpc.blocks()):       # only the 2 tempo bytes changed in every block
+    d = [i for i in range(len(old_b)) if old_b[i] != new_b[i]]
+    assert all(S.TEMPO_OFF <= i < S.TEMPO_OFF + 2 for i in d), d
+assert all(e["tempo"] == 133.3 for e in SP.lst.entries.values()), SP.lst.entries
+wait(lambda: live.seq and live.seq["tempo"] == 133.3, 5, "current sequence's tempo shown")
+assert any("Fix tempo: " in m and "133.3" in m for m in msgs), msgs
+msgs.clear()
+do(3, "Fix tempo")                                         # all there already: nothing to do
+assert any("already at 133.3" in m for m in msgs), msgs
+# a block that moved / changed since the list read it: stop, nothing more written
+answer[0] = True
+page._ask_tempo = lambda cur: 99.0
+b0 = next(i for i, b in enumerate(mpc.blocks()) if b[S.NUM_OFF] != mpc.seq_num)
+first = mpc.blocks()[b0][S.NUM_OFF]
+SP.lst.entries[first]["tempo_raw"] = b"\x01\x02"             # pretend the list saw another tempo
+msgs.clear()
+do(3, "Fix tempo")
+wait(lambda: live._aw is None, 10, "fix tempo refused")
+assert tempos()[first] == 1333 and any("changed on the MPC" in m for m in msgs), (tempos(), msgs)
+page._ask_tempo = lambda cur: 120.0                        # put the demo back to one tempo the tests don't mind
+list_read()
+do(3, "Fix tempo")
+wait(lambda: live._aw is None and not SP.lst.busy, 10, "fix tempo 120")
+list_read()
+print("ok  Fix tempo (sequences menu, also while playing): asks the BPM + confirms; every block's +0x20 only, the list")
+print("     and the open sequence follow; 'already there' = nothing sent; a block that changed = stop")
 
 # 65. rename to a name another sequence has: refused (the MPC keeps names unique), nothing written
 page._ask_name = lambda title, cur: "Chorus"

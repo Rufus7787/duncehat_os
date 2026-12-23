@@ -13,3 +13,6 @@ __pycache__/
 /sdk/*.WAV
 /sdk/addons/*.WAV
 duncehat/build/
+
+# personal notes, not for the repo (Gemini sample guide for Claude)
+docs/claude_s_mpc500_sample_guide_beat_blueprints.md

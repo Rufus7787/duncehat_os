@@ -43,6 +43,18 @@ SEQ_DUMMY = 0x881D51B8           # where the OS points for an unused number (its
 TRACK_OP, TRACK_OP_R = 0x22, 0x23
 TOP_MUTE, TOP_SOLO, TOP_SWITCH, TOP_REDRAW = 1, 2, 3, 4
 TRACKOPS_VERSION = 15            # MIDI Screen version that knows TRACK_OP
+# MIDI Screen v16: USB_OP = switch the LOAD page's USB mode on / off WITHOUT pulling the cable (the OS's own Type-field
+#   handler: card to USB + USB start, or USB stop (soft disconnect) + card remount). Only on the LOAD page.
+#   request 7D 24 id op chk, reply 7D 25 id status flags mode chk. Firmware: usb-findings-2026-12-23.
+#   SAFETY: eject the drive in Windows BEFORE sending USB_EXIT (the card goes back to the MPC).
+USB_OP, USB_OP_R = 0x24, 0x25
+UOP_ENTER, UOP_EXIT, UOP_STATUS = 1, 2, 3
+USB_NOT_LOAD_PAGE, USB_ALREADY = 8, 9            # extra statuses (0 ok, 3 bad)
+USB_F_ON, USB_F_CABLE, USB_F_LOADPAGE = 1, 2, 4  # reply flags
+USB_STATUS = {0: "ok", 3: "the MPC refused the request", USB_NOT_LOAD_PAGE: "the MPC is not on the LOAD page",
+              USB_ALREADY: "the MPC is already in / out of USB mode"}
+USBOPS_VERSION = 17              # MIDI Screen version with a working USB_OP (v16: 2nd connect needed a replug)
+LS_MODES = ["Load", "Save", "Delete", "USB", "Format"]     # LOAD page function, byte 0x881C3F5C
 SOLO_SWITCH = 0x881D3B78         # u16: 1 = solo is on (only bit-6 tracks play, mutes ignored). The OS sets it when
                                  # TRACK MUTE opens in SOLO mode and clears it when the page is left.
 
@@ -246,6 +258,10 @@ def decode(data):
         if chk(data, 1, n - 1) != data[n - 1]:
             return {"type": "bad"}
         return {"type": "reply", "cmd": cmd, "id": data[2], "status": data[3], "bits": data[4], "switch": data[5]}
+    if cmd == USB_OP_R and n >= 7:
+        if chk(data, 1, n - 1) != data[n - 1]:
+            return {"type": "bad"}
+        return {"type": "reply", "cmd": cmd, "id": data[2], "status": data[3], "flags": data[4], "mode": data[5]}
     if cmd in (NOTE_ADD_R, NOTE_DEL_R, NOTE_MOVE_R) and n >= 8:
         if chk(data, 1, n - 1) != data[n - 1]:
             return {"type": "bad"}
@@ -364,10 +380,16 @@ def encode_track_op(rid, op, track, val):
     return body + [chk(body, 1, len(body))]
 
 
+def encode_usb_op(rid, op):
+    """USB_OP 0x24 (MIDI Screen v16): UOP_ENTER / UOP_EXIT / UOP_STATUS."""
+    body = [OPEN500, USB_OP, rid & 0x7F, op & 0x7F]
+    return body + [chk(body, 1, len(body))]
+
+
 def reply_for(cmd):
     return {PING: PONG, PEEK: PEEK_R, POKE: POKE_R, EVENT: EVENT_R, CAPS: CAPS_R, ACTION: ACTION_R,
             NOTE_ADD: NOTE_ADD_R, NOTE_DEL: NOTE_DEL_R, NOTE_MOVE: NOTE_MOVE_R, SEQ_OP: SEQ_OP_R,
-            TRACK_OP: TRACK_OP_R}[cmd]
+            TRACK_OP: TRACK_OP_R, USB_OP: USB_OP_R}[cmd]
 
 
 # ------------------------------------------------------------------ MPC500 default pad notes
@@ -394,4 +416,8 @@ if __name__ == "__main__":
     assert encode_track_op(91, TOP_MUTE, 3, 1) == [0x7D, 0x22, 91, 1, 3, 1, 0x22 ^ 91 ^ 1 ^ 3 ^ 1]
     r = decode([0x7D, 0x23, 91, 0, 2, 1, 0x23 ^ 91 ^ 0 ^ 2 ^ 1])
     assert (r["status"], r["bits"], r["switch"], r["id"]) == (0, 2, 1, 91), r
+    # USB_OP: same bytes as the emulator test (id 92, exit)
+    assert encode_usb_op(92, UOP_EXIT) == [0x7D, 0x24, 92, 2, 0x24 ^ 92 ^ 2]
+    r = decode([0x7D, 0x25, 92, 0, 6, 0, 0x25 ^ 92 ^ 0 ^ 6 ^ 0])
+    assert (r["status"], r["flags"], r["mode"], r["id"]) == (0, 6, 0, 92), r
     print("protocol ok")

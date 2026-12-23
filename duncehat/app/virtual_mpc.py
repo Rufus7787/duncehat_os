@@ -46,8 +46,72 @@ def demo_arena(total):
     return bytes(out)
 
 
+class FakeSynth:
+    """The app block of sdk/addons/wav_monosyn.py plus the HUB table that leads to it (addresses like on a real MPC).
+    No sound: tests look at .stack (held notes) and .params()."""
+    B, SLOT = 0x8FF20000, 2
+    S = 0xAFF4F000                       # the add-on's memory (uncached address)
+
+    def __init__(self, name=b"monosynd"):
+        self.mem, self.stack, self.log, self.rd = {}, [], [], 0
+        self.name = name
+        self.opened = self.load = 0
+        self.put(0x8848ED34, self.B)
+        tab = [b"midiscr1", b"octnotes", name] + [b"\0" * 8] * 13
+        for k, n in enumerate(tab):
+            self.put(self.B + 0x144 + 4 * k, 1 if k <= self.SLOT else 0)
+            self.put(self.B + 0x100 + 0x1C4 + 8 * k, int.from_bytes(n[:4], "little"))
+            self.put(self.B + 0x100 + 0x1C8 + 8 * k, int.from_bytes(n[4:], "little"))
+        self.put(self.B + 0x100 + 0x384 + 4 * self.SLOT, self.S)
+        for i, v in enumerate((0, 80, 50, 20, 5, 40, 1, 2)):
+            self.put(self.S + 0x44 + 4 * i, v)
+        self.put(self.S + 0x64, 0x314E5953)
+        for i in range(8):
+            self.put(self.S + 0x6C + 4 * i, 0)
+        self.tick()
+
+    def put(self, a, v):
+        for i in range(4):
+            self.mem[a + i] = v >> 8 * i & 0xFF
+
+    def get(self, a):
+        return sum(self.mem.get(a + i, 0) << 8 * i for i in range(4))
+
+    def params(self):
+        return [self.get(self.S + 0x44 + 4 * i) for i in range(8)]
+
+    def tick(self):
+        """What the add-on does every fire: take the commands (from the last position on), write the status."""
+        first = self.rd
+        for k in range(8):
+            pos = (first + k) % 8
+            a = self.S + 0x6C + 4 * pos
+            w = self.get(a)
+            if not w:
+                continue
+            self.put(a, 0)
+            self.rd = (pos + 1) % 8
+            self.log.append(w)
+            if w == 0x8002:
+                self.opened = 1
+            elif not self.hooked():
+                continue
+            elif w == 0x8001:
+                self.stack = []
+            else:
+                n = w & 0x7F
+                self.stack = [x for x in self.stack if x != n] + ([n] if w & 0x100 else [])
+        armed = self.params()[7] != 0
+        self.put(self.S + 0x68, int(self.hooked()) | armed << 2 | self.opened << 4 | (18 + 9 * bool(self.stack)) << 8
+                 | len(self.stack) << 16 | ((self.stack[-1] | 0x80) << 24 if self.stack else 0))
+
+    def hooked(self):
+        return bool(self.opened and self.params()[7])
+
+
 class VirtualMPC:
     def __init__(self):
+        self.synth = FakeSynth()         # None = MONOSYN.WAV not loaded (tests)
         self.out = []
         self.seq_counter = 0
         self.seq_num = 1                 # current sequence number (P.CUR_SEQ on the real MPC; MAIN 'Sq:' field)
@@ -85,7 +149,9 @@ class VirtualMPC:
         self.arena_pre = demo_arena(self.seq_addr - seqread.ARENA_LO)
         self.arena_post = b""            # blocks AFTER the open one (new / copied sequences go to the end of the chain)
         self.seq_dummy = False           # True = the MPC is on an unused number (pointer on the OS's empty template)
-        self.ms_version = P.TRACKOPS_VERSION     # MIDI Screen version it answers to PING (tests set 14 for the old path)
+        self.usb_on = False                      # USB_OP (v16): LOAD page Type = USB
+        self.ls_mode = 0                         # LOAD page function 0 Load .. 3 USB
+        self.ms_version = P.USBOPS_VERSION       # MIDI Screen version it answers to PING (tests set 14 for the old path)
         self.solo_switch = 0             # P.SOLO_SWITCH: the OS sets it when TRACK MUTE opens in SOLO mode, clears it
         self.redraws = 0                 # TRACK_OP page redraws (tests)
         self.tempo = 92.0                # lives in the sequence header (+0x20, x10), like on the real MPC
@@ -125,6 +191,23 @@ class VirtualMPC:
         """All blocks in memory order (the open one included, unless the MPC is on an unused number)."""
         return self._split(self.arena_pre) + ([] if self.seq_dummy else [self.seq_blk]) + self._split(self.arena_post)
 
+    def _poke_arena(self, a, v):
+        """A POKE into a block before / after the open one (the open one is handled before this). True = done."""
+        import seqread as S
+        pre_lo = S.ARENA_LO
+        if pre_lo <= a < pre_lo + len(self.arena_pre):
+            b = bytearray(self.arena_pre)
+            b[a - pre_lo] = v
+            self.arena_pre = bytes(b)
+            return True
+        post_lo = pre_lo + len(self.arena_pre) + (0 if self.seq_dummy else len(self.seq_blk))
+        if post_lo <= a < post_lo + len(self.arena_post):
+            b = bytearray(self.arena_post)
+            b[a - post_lo] = v
+            self.arena_post = bytes(b)
+            return True
+        return False
+
     def arena_bytes(self):
         return b"".join(bytes(b) for b in self.blocks())
 
@@ -161,6 +244,34 @@ class VirtualMPC:
             name = (name[:m.start()] + str(int(m.group(1)) + 1).zfill(len(m.group(1)))) if m else name + "2"
             name = name[:S.NAME_MAX]
         return name
+
+    def usb_op(self, body):
+        """MIDI Screen v16 USB_OP -> (status, flags). Same checks as the add-on (usb_subs): only on the LOAD page
+        (the real MPC's LOAD and SAVE are one page object), ENTER only when off, EXIT only in USB mode."""
+        if len(body) != 5 or body[4] != P.chk(body, 1, 4):
+            return 3, 0
+        op, load = body[3], self.page in ("LOAD", "SAVE")
+        if op == P.UOP_ENTER:
+            if not load:
+                st = P.USB_NOT_LOAD_PAGE
+            elif self.ls_mode == 3 or self.usb_on:
+                st = P.USB_ALREADY
+            else:
+                self.ls_mode, self.usb_on, st = 3, True, 0
+                self.flash("USB<===>MPC500 !!")
+        elif op == P.UOP_EXIT:
+            if not load:
+                st = P.USB_NOT_LOAD_PAGE
+            elif self.ls_mode != 3:
+                st = P.USB_ALREADY
+            else:
+                self.ls_mode, self.usb_on, st = 0, False, 0
+        elif op == P.UOP_STATUS:
+            st = 0
+        else:
+            return 3, 0
+        flags = (P.USB_F_ON if self.usb_on else 0) | P.USB_F_CABLE | (P.USB_F_LOADPAGE if load else 0)
+        return st, flags
 
     def track_op(self, body):
         """MIDI Screen v15 TRACK_OP -> (status, bits). Same checks as the add-on (trk_subs) and the OS setters
@@ -303,16 +414,26 @@ class VirtualMPC:
                     v = (nib[2 * k] << 4) | nib[2 * k + 1]
                     if self.seq_addr <= addr + k < self.seq_addr + len(self.seq_blk):
                         self.seq_blk[addr + k - self.seq_addr] = v      # writes into the sequence (mute...)
+                    elif self._poke_arena(addr + k, v):
+                        pass                                            # another sequence's block (Fix tempo...)
                     elif P.TC_WORD <= addr + k < P.TC_WORD + 2:
                         sh = 8 * (addr + k - P.TC_WORD)
                         self.tc_word = (self.tc_word & ~(0xFF << sh)) | (v << sh)
                     elif P.PROG_BASE <= addr + k < P.PROG_BASE + len(self.prog):
                         self.prog[addr + k - P.PROG_BASE] = v           # writes into program #0 (pad panel)
+                    elif self.synth and addr + k in self.synth.mem:
+                        self.synth.mem[addr + k] = v
                     else:
                         self.mem[addr + k] = v
+                if self.synth:
+                    self.synth.tick()
                 if addr == P.INPUT_OBJ + P.IN_CANCEL_ON:
                     self.menu_keys_off = True
                 self.sysex([P.OPEN500, P.POKE_R, rid])
+            elif cmd == P.USB_OP and self.ms_version >= P.USBOPS_VERSION:
+                st, flags = self.usb_op(body)
+                b = [P.OPEN500, P.USB_OP_R, rid, st, flags, self.ls_mode & 0x7F]
+                self.sysex(b + [P.chk(b, 1, len(b))])
             elif cmd == P.TRACK_OP and self.ms_version >= P.TRACKOPS_VERSION:
                 st, bits = self.track_op(body)
                 b = [P.OPEN500, P.TRACK_OP_R, rid, st, bits, self.solo_switch & 0x7F]
@@ -416,6 +537,8 @@ class VirtualMPC:
 
     def peek(self, addr, n):
         import seqread
+        if self.synth and addr in self.synth.mem:           # HUB table + Mono Synth add-on
+            return [self.synth.mem.get(addr + i, 0) for i in range(n)]
         if addr == seqread.LIT_A:                          # note player's voice-trigger literal: stock, or the
             lit = 0x88F5FC08 if getattr(self, "octnotes", False) else seqread.TRIG    # OCTNOTES wrapper (test flag)
             return list(lit.to_bytes(4, "little"))[:n]
@@ -592,7 +715,7 @@ class VirtualMPC:
             self.list_pos += -1 if name == "CURSOR_UP" else 1
         elif name in ("STEP_BACK", "STEP_FWD") and self.playing and self.next_seq:
             if name == "STEP_FWD":                               # manual: [STEP>] = play the next one now
-                self.seq_num = self.next_seq
+                self._select(self.next_seq)                     # the block switches too, like the real OS
             self.next_seq = None                                 # [<STEP] = cancel; either way the queue is used
         elif name in ("STEP_BACK", "STEP_FWD"):
             d = -1 if name == "STEP_BACK" else 1
@@ -618,7 +741,7 @@ class VirtualMPC:
             elif self.playing and not (self.rec or self.overdub):   # real MPC: queued as 'next sequence'
                 self._queue_step(delta)
             else:
-                self.seq_num = max(1, min(99, self.seq_num + delta))
+                self._select(max(1, min(99, self.seq_num + delta)))   # number AND block (was: number only)
         elif self.page == "TRACK":
             if self.trk_field == 0:
                 # like the real OS: one wheel message moves this field at most a few tracks (HW 2026-12-15)
@@ -664,7 +787,8 @@ class VirtualMPC:
                     if self.bar > 8:
                         self.bar = 1
                         if self.next_seq:                        # loop end: the queued sequence takes over
-                            self.seq_num, self.next_seq = self.next_seq, None
+                            self._select(self.next_seq)          # number AND block (was: number only)
+                            self.next_seq = None
         else:
             self.last_tick = now
         self.screen()

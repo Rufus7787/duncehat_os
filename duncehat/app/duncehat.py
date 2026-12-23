@@ -8,14 +8,16 @@ duncehat.py - duncehatOS: the MPC500 on your desktop.
     python duncehat.py --live-writes   SEQ + TRACK may write into the MPC's memory (mute/unmute); off by default
     python duncehat.py --daw      also show DAW mode (the old ADVANCED grid; parked, see below)
     python duncehat.py --seq-debug   print what the SEQ + TRACK watch sees (pointer, header changes, mutes)
+    python duncehat.py --debug-port 8765   remote control for tests / Claude (debugserver.py, 127.0.0.1 only)
 
-Modes (Ctrl+1 / Ctrl+2 / Ctrl+3, or the switch at the top):
+Modes (Ctrl+1 … Ctrl+4, or the switch at the top):
   MPC MODE     the front panel, every control clickable; it drives the real MPC (press H for keyboard stickers)
   SEQ + TRACK  the MPC's own sequence, LIVE: tracks, mutes, notes, playhead (seqtrack.py). The MPC is the boss.
                The LCD mirror and the most-used MPC keys sit in a strip at the top (like FL Studio 11's toolbar),
                so the sequence gets the whole width.
+  SYNTH        knobs + keyboard for the Mono Synth add-on that runs on the MPC (synth.py; needs MONOSYN.WAV loaded)
   HISTORY      every MPC action and every edit, full size (click an edit to jump back to it)
-  DAW          (--daw only, Ctrl+4) app-only patterns: grid editor, MIDI import/export, project files.
+  DAW          (--daw only, Ctrl+5) app-only patterns: grid editor, MIDI import/export, project files.
                Parked on 2026-12-12 so it doesn't get in the way; comes back later as "DAW mode"
                (build in the app, bounce to the MPC over USB).
 """
@@ -24,6 +26,8 @@ import sys
 import time
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+
+from debugserver import DebugServer, debug_port_from_argv
 
 from PySide6.QtCore import Qt, QTimer, QStandardPaths, QRectF, QPointF
 from PySide6.QtGui import QKeySequence, QShortcut, QPainter, QColor, QPen, QAction, QActionGroup, QIcon, QPixmap
@@ -39,6 +43,8 @@ from model import Project
 from grid import GridPage
 from history_panel import HistoryPanel
 from seqtrack import SeqTrackPage
+from synth import SynthPage
+from usb import UsbController, UsbButton
 
 APP = "duncehatOS"
 
@@ -233,7 +239,7 @@ class MainWindow(QMainWindow):
         brand.setStyleSheet("font-size: 17px; font-weight: 900; font-style: italic; letter-spacing: 1px;")
         tl.addWidget(brand)
         tl.addSpacing(18)
-        self.switch = ModeSwitch(self.set_mode, ("MPC MODE", "SEQ + TRACK", "HISTORY") + (("DAW",) if daw else ()))
+        self.switch = ModeSwitch(self.set_mode, ("MPC MODE", "SEQ + TRACK", "SYNTH", "HISTORY") + (("DAW",) if daw else ()))
         tl.addWidget(self.switch)
         tl.addSpacing(18)
         self.led = Led()
@@ -246,6 +252,9 @@ class MainWindow(QMainWindow):
             ("Save project", self.save_project, "Ctrl+S"), ("Save project as…", self.save_as, "Ctrl+Shift+S")])
         tl.addWidget(self.file_btn)
         self.file_btn.setVisible(daw)              # project files only hold DAW patterns
+        self.usb = UsbController(self.link, self)  # card over USB without a cable pull (usb.py, MIDI Screen v16)
+        self.usb_btn = UsbButton(self.usb)
+        tl.addWidget(self.usb_btn)
         self.port_btn = QToolButton()
         self.port_btn.setText("MIDI")
         self.port_btn.setPopupMode(QToolButton.InstantPopup)
@@ -270,7 +279,7 @@ class MainWindow(QMainWindow):
         ml.setContentsMargins(10, 8, 10, 4)
         ml.addWidget(self.panel, 1)
 
-        # --- the strip under the top bar: LCD mirror + the most-used MPC keys (SEQ + TRACK and HISTORY)
+        # --- the strip under the top bar: LCD mirror + the most-used MPC keys (every tab but MPC MODE)
         self.mirror = LcdWidget()
         self.mirror.setFixedSize(242, 55)                # the LCD keeps a 4.4 : 1 shape
         self.mirror.wheel_turned.connect(lambda d: (self.link.wheel(d), self.link.sent.emit(f"DATA {d:+d}")))
@@ -279,6 +288,9 @@ class MainWindow(QMainWindow):
 
         # --- SEQ + TRACK page: the live sequence gets the whole width now
         self.seqpage = SeqTrackPage(self.link)
+
+        # --- SYNTH page: the Mono Synth add-on on the MPC
+        self.synthpage = SynthPage(self.link)
 
         # --- HISTORY page: its own tab, full size
         self.history = HistoryPanel(self.project.history)
@@ -290,6 +302,7 @@ class MainWindow(QMainWindow):
         self.stack = QStackedWidget()
         self.stack.addWidget(mpc_page)
         self.stack.addWidget(self.seqpage)
+        self.stack.addWidget(self.synthpage)
         self.stack.addWidget(hist_page)
 
         # --- DAW page (parked: only with --daw)
@@ -354,18 +367,20 @@ class MainWindow(QMainWindow):
         L.message.connect(self.sample.on_message)
         L.sent.connect(self.on_sent)
         L.lcd_unknown.connect(lambda c: self.say(
-            f"LCD sent character code 0x{c:02X}: drawn as ♩ for now (tell Claude where it showed up)"))
+            f"MPC screen: character code 0x{c:02X} is not known yet (shown as ?)"))
         L.state_changed.connect(self._bank_follow)
-        for w in (self.panel, self.seqpage, self.gridpage, self.history):
+        for w in (self.panel, self.seqpage, self.synthpage, self.gridpage, self.history):
             sig = getattr(w, "status_msg", None) or getattr(w, "message", None)
             if sig:
                 sig.connect(self.say)
         self.seqpage.logged.connect(lambda text: self.project.history.log(text, "mpc"))
+        self.usb.say.connect(self.say)
+        self.usb.logged.connect(lambda text: self.project.history.log(text, "mpc"))
 
         keys = [("Ctrl+1", lambda: self.set_mode(0)), ("Ctrl+2", lambda: self.set_mode(1)),
-                ("Ctrl+3", lambda: self.set_mode(2)), ("F11", self._fullscreen)]
+                ("Ctrl+3", lambda: self.set_mode(2)), ("Ctrl+4", lambda: self.set_mode(3)), ("F11", self._fullscreen)]
         if daw:
-            keys += [("Ctrl+4", lambda: self.set_mode(3)), ("Ctrl+Z", self._undo), ("Ctrl+Y", self._redo),
+            keys += [("Ctrl+5", lambda: self.set_mode(4)), ("Ctrl+Z", self._undo), ("Ctrl+Y", self._redo),
                      ("Ctrl+Shift+Z", self._redo)]
             QShortcut(QKeySequence("Space"), self.gridpage, activated=self.gridpage.toggle_play,
                       context=Qt.WidgetWithChildrenShortcut)
@@ -456,11 +471,12 @@ class MainWindow(QMainWindow):
             return
         self.stack.setCurrentIndex(i)
         self.switch.set(i)
-        self.remote.setVisible(i in (1, 2))        # MPC MODE has the whole panel already
-        (self.panel, self.seqpage.grid, self.history.list, self.gridpage.grid if self.gridpage else None)[i].setFocus()
+        self.remote.setVisible(i in (1, 2, 3))        # MPC MODE has the whole panel already
+        (self.panel, self.seqpage.grid, self.synthpage, self.history.list, self.gridpage.grid if self.gridpage else None)[i].setFocus()
         self.say(("MPC MODE · click anything · press H for keyboard stickers",
                   "SEQ + TRACK · the MPC's sequence, live · click a track to highlight it, a note to see what it is"
                   + ("" if self.link.allow_writes else " · read-only"),
+                  "SYNTH · the Mono Synth on the MPC · turn the knobs, play the keys (Z S X … / Q 2 W …)",
                   "HISTORY · everything you did on the MPC and in the app · click an edit (✎) to jump back to it",
                   "DAW (parked) · grid: click to add, drag to move, right-click to delete, Ctrl+wheel to zoom")[i])
 
@@ -584,14 +600,19 @@ class MainWindow(QMainWindow):
             "• ▶ plays the pattern through the MPC's sounds. ● records what you hit on the MPC's pads.\n"
             "• Export a MIDI file from the pattern menu (⋯) and LOAD it on the MPC.\n"
             "• History (DAW side panel): every edit, click one to jump back. Ctrl+Z / Ctrl+Y.\n\n"
+            "SYNTH\n"
+            "• The Mono Synth runs on the MPC: LOAD HUB.WAV, then MONOSYN.WAV, then press TURN ON here.\n"
+            "• Knobs: drag up/down or scroll. Double-click = start value. Keys: Z S X … / Q 2 W …, Esc = panic.\n"
+            "• Sequence it with an MPC track of type MIDI on the synth's channel. Not together with Master FX.\n\n"
             "HISTORY\n"
             "• Every MPC action and every edit, in its own tab. Untick 'MPC actions' to see only your edits.\n\n"
-            "Ctrl+1 / Ctrl+2 / Ctrl+3 switch modes (Ctrl+4 = DAW with --daw) · F11 full screen"))
+            "Ctrl+1 … Ctrl+4 switch modes (Ctrl+5 = DAW with --daw) · F11 full screen"))
 
     def closeEvent(self, e):
         if self.gridpage:
             self.gridpage.set_playing(False)
         self._autosave()
+        self.synthpage.shutdown()
         self.seqpage.shutdown()                    # piano roll: put a retuned pad back before the link stops
         self.link.all_notes_off()
         self.link.stop()
@@ -605,6 +626,9 @@ def main():
     win = MainWindow(demo="--demo" in sys.argv, led_debug="--led-debug" in sys.argv, daw="--daw" in sys.argv,
                      live_writes="--live-writes" in sys.argv)
     win.show()
+    port = debug_port_from_argv(sys.argv)
+    if port:                                      # off unless asked: lets duncehat_mcp.py drive the app
+        win.debug_server = DebugServer(win, port)
     sys.exit(app.exec())
 
 

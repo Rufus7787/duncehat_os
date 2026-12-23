@@ -87,6 +87,7 @@ class LiveSeq(QObject):
         self._ew = None               # note (event) write in progress
         self._sw = None               # add / remove / move job in progress (MIDI Screen v13)
         self._bw = None               # tempo / name write in progress (write_fields)
+        self._aw = None               # guarded writes at absolute addresses in progress (write_abs: Fix Tempo)
         self.tc_word = None           # the MPC's Timing Correct word (P.TC_WORD), None = not read yet
         self._tcw = None              # Timing Correct write in progress
         self._pp = None               # last play pointer
@@ -160,7 +161,7 @@ class LiveSeq(QObject):
     # ---- watching
     def _watch(self):
         if (not (self.active and self.follow) or self.reader.busy or self._step or self._mw or self._ew or self._sw
-                or self._bw or self._tcw):
+                or self._bw or self._tcw or self._aw):
             return
         if self.link.recording:
             self.status.emit("MPC recording · live view paused (our messages would be recorded)")
@@ -195,7 +196,7 @@ class LiveSeq(QObject):
 
     def _poll_play(self):
         if (not (self.active and self.seq and self.link.playing) or self._step or self._mw or self._ew or self._sw or self._bw
-                or not self._idle()):
+                or self._aw or not self._idle()):
             if not self.link.playing:
                 self.anchor = None
             return
@@ -223,6 +224,9 @@ class LiveSeq(QObject):
             return
         if what.startswith("tcw_"):
             self._tc_step(what, d)
+            return
+        if what.startswith("aw_"):
+            self._aw_step(what, d)
             return
         self._step = None
         if d.get("timeout"):
@@ -491,7 +495,7 @@ class LiveSeq(QObject):
 
     # ---- writing: tempo and names (guarded, plain POKEs: nothing moves in memory, so also fine while playing)
     def _busy_writing(self):
-        return bool(self._mw or self._ew or self._sw or self._bw)
+        return bool(self._mw or self._ew or self._sw or self._bw or self._aw)
 
     def _set_head(self, b):
         """New header bytes (our own write, or a tempo/name change seen on the MPC): update what we show."""
@@ -710,6 +714,98 @@ class LiveSeq(QObject):
         self._bw = {"todo": todo, "label": label, "done": done, "after": after}
         L.peek(S.CURSEQ, 4, "seqw:bw_ptr")
         return True
+
+    def write_abs(self, items, label, done=None):
+        """Guarded writes anywhere in sequence memory, not only the current block (Fix Tempo: every sequence's
+        header). items = [(address, bytes the app expects there now, new bytes)], each at most 32 bytes; old == new
+        = a check only (e.g. "this block still has that number"). Per item: PEEK -> must equal old (else stop: the
+        MPC changed or moved something) -> POKE only if different -> PEEK back. done(ok, written) at the end, where
+        written = how many items really changed. No pointer check: the checks in the items do that job."""
+        L = self.link
+        if not L.allow_writes:
+            self.message.emit("LIVE EDIT is off: switch it on (top right) to change the MPC")
+            return False
+        if L.recording:
+            self.message.emit("The MPC is recording: no changes now")
+            return False
+        if self._busy_writing() or self.reader.busy:
+            self.message.emit("Busy with another change on the MPC: try again in a moment")
+            return False
+        todo = []
+        for addr, old, new in items:
+            assert len(old) == len(new) <= S.PEEK_MAX and S.ARENA_LO <= addr < S.ARENA_HI, (hex(addr), old, new)
+            todo.append((addr, bytes(old), bytes(new)))
+        if not todo:
+            return False
+        self._aw = {"todo": todo, "n": len(todo), "written": 0, "label": label, "done": done, "changed": []}
+        self._aw_next()
+        return True
+
+    def _aw_next(self):
+        aw = self._aw
+        if aw["todo"]:
+            addr, old, _new = aw["todo"][0]
+            self.link.peek(addr, len(old), "seqw:aw_get")
+            return
+        self._aw = None
+        self._aw_mine(aw["changed"])
+        self.logged.emit(aw["label"])
+        self.wrote.emit()                         # the MPC redraws its page
+        if aw["done"]:
+            aw["done"](True, aw["written"])
+
+    def _aw_mine(self, changed):
+        """Our writes that landed inside the current block: update the app's copy of its header (tempo shown)."""
+        if not self.seq:
+            return
+        head, base = bytearray(self.seq["head_raw"]), self.seq["addr"]
+        hit = False
+        for addr, new in changed:
+            if base <= addr and addr + len(new) <= base + len(head):
+                head[addr - base:addr - base + len(new)] = new
+                hit = True
+        if hit:
+            self._set_head(bytes(head))
+
+    def _aw_stop(self, text):
+        aw, self._aw = self._aw, None
+        self._aw_mine(aw["changed"])
+        done_n = aw["n"] - len(aw["todo"])
+        self.message.emit(f"{text} (stopped after {done_n} of {aw['n']} steps, {aw['written']} written)")
+        if aw["written"]:
+            self.logged.emit(aw["label"] + f" · stopped part way ({aw['written']} written)")
+            self.wrote.emit()
+        if aw["done"]:
+            aw["done"](False, aw["written"])
+
+    def _aw_step(self, what, d):
+        aw = self._aw
+        if not aw:
+            return
+        if d.get("timeout"):
+            self._aw_stop("The MPC didn't answer: the last change may or may not be in")
+            return
+        b = bytes(d.get("bytes") or [])
+        addr, old, new = aw["todo"][0]
+        if what == "aw_get":
+            if b != old:                          # changed / moved on the MPC since the app read it
+                self._aw_stop("Something changed on the MPC since the app read it: nothing more written")
+                return
+            if b == new:
+                aw["todo"].pop(0)
+                self._aw_next()
+                return
+            self.link.poke(addr, new, "seqw:aw_set")
+        elif what == "aw_set":
+            self.link.peek(addr, len(new), "seqw:aw_chk")
+        elif what == "aw_chk":
+            if b != new:
+                self._aw_stop("The MPC did not keep a change")
+                return
+            aw["todo"].pop(0)
+            aw["written"] += 1
+            aw["changed"].append((addr, new))
+            self._aw_next()
 
     def _bw_next(self):
         bw = self._bw
@@ -1446,9 +1542,13 @@ class SeqSelect(FieldSelect):
         super().__init__(link)
         self.used = used or (lambda: None)  # -> set of used sequence numbers (None = unknown)
         self.queue = False
+        self._requeued = False            # this request already switched from "switch" to "queue" once
+        self._why = ""                    # put in front of the finish message after such a switch
 
-    def select(self, v):
+    def select(self, v, _requeue=False):
         L = self.link
+        if not _requeue and not self.busy:
+            self._requeued, self._why = False, ""
         if self.busy:
             if self.queue == (L.playing and not L.recording):
                 self.want = v             # same mode: the running job aims at the new target
@@ -1521,7 +1621,54 @@ class SeqSelect(FieldSelect):
             return self.want - v
         return d * sum(1 for u in nxt if (self.want - u) * d >= 0)
 
+    # ---- the MPC started playing while we were switching (PLAY pressed on the MPC, or the app's hold ran out).
+    # The wheel now QUEUES instead of switching, so the old job can't reach its target and the MPC plays whatever
+    # number the wheel was passing. Do what the user wanted the playing way: queue the target as "next sequence".
+    def _play_started(self):
+        L = self.link
+        return (self.busy and self.step not in ("cancel", "rq") and not self.queue and not self._requeued
+                and L.playing and not L.recording)
+
+    def _requeue(self):
+        # Wheel clicks of the old batch that arrived after PLAY already turned the QUEUE (maybe all the way to our
+        # target). So first read where the queue is (after the clicks settled), then queue from there.
+        self.timer.stop()
+        self._requeued = True
+        self._why = f"The MPC started playing during the switch (on {self.link.mpc_seq or 0:02d}): "
+        self.step = "rq"
+        QTimer.singleShot(self.SETTLE + 200, lambda: self.link.peek(P.NEXT_SEQ, 2, self.TAG + "rq"))
+        self.timer.start(2000)
+
+    def _requeue_read(self, d):
+        self.timer.stop()
+        b = d.get("bytes") or []
+        if d.get("timeout") or len(b) < 2:
+            self._finish(False, "no answer when reading the queue back")
+            return
+        v = b[0] | b[1] << 8
+        self.link.mpc_next = v
+        self.link.state_changed.emit()
+        want = self.want
+        if v == want:                                   # the old clicks did it already
+            self.queue = True
+            self._finish(True)
+            return
+        self.step = None
+        self.select(want, _requeue=True)
+
+    def _turn(self, delta, next_step):
+        if self._play_started():
+            self._requeue()
+            return
+        super()._turn(delta, next_step)
+
     def _on_reply(self, tag, d):
+        if tag == self.TAG + "rq" and self.step == "rq":
+            self._requeue_read(d)
+            return
+        if self._play_started() and tag.startswith(self.TAG) and tag[len(self.TAG):] == self.step:
+            self._requeue()
+            return
         if tag == self.TAG + "cancel" and self.step == "cancel":
             self.timer.stop()
             b = d.get("bytes") or []
@@ -1544,9 +1691,12 @@ class SeqSelect(FieldSelect):
         super()._read()
 
     def _finish(self, ok, text=None):
+        if not ok and self._play_started():              # failed because playback began: queue it instead
+            self._requeue()
+            return
         if ok and text is None and self.queue:
             text = f"Sequence {self.want:02d} queued: the MPC plays it when this one ends"
-        super()._finish(ok, text)
+        super()._finish(ok, self._why + (text or f"MPC: sequence {self.want:02d} selected") if self._why else text)
 
     def _field_value(self, codes, cursor):
         n = seq_at(codes, cursor)
@@ -2871,8 +3021,11 @@ class SeqTrackPage(QWidget):
         self.seqsel = SeqSelect(link, used=lambda: set(self.seqs.lst.entries) if self.seqs.lst.used is not None
                                 else None)          # click in the sequences list -> the MPC switches / queues
         self.seqsel.done.connect(self._seqsel_done)
+        # PLAY / START / REC+PLAY from the app wait while the wheel is switching sequence (link.START_KEYS)
+        link.hold_start = lambda: self.seqsel.busy and not self.seqsel.queue
         self.seqs.op_requested.connect(self._seq_op)        # right-click in the list: new / copy / delete (v14)
         self.seqs.can_op = self._seq_op_why
+        self.seqs.can_fix = lambda: (None if self.link.allow_writes and not self.link.recording else "no")
         self._seqop = None                                  # label of the SEQ_OP waiting for its answer
         link.peek_reply.connect(self._seq_op_reply)
         self._pinned = {}                                   # tracks without notes shown by hand: track -> record
@@ -3238,6 +3391,55 @@ class SeqTrackPage(QWidget):
             return ""
         return "".join(chr(c) if 32 <= c < 127 else " " for c in self._lcd[0][:32])
 
+    def _ask_tempo(self, current):
+        """Ask the tempo for Fix tempo (tests replace this). None = cancelled."""
+        v, ok = QInputDialog.getDouble(self, "Fix tempo", "Tempo for ALL sequences (BPM):", current,
+                                       S.TEMPO_MIN, S.TEMPO_MAX, 1)
+        return v if ok else None
+
+    def _fix_tempo(self):
+        """SEQ EDIT → Fix tempo, from the app: every sequence's tempo (u16 x10 at block +0x20) set to one BPM.
+        Plain guarded header writes per block (write_abs): first check the block still has its number (+0x15),
+        then the tempo bytes the list read -> new. Fine while playing (a tempo POKE plays from the next loop)."""
+        L, lst = self.link, self.seqs.lst
+        if not L.allow_writes:
+            self.message.emit("LIVE EDIT is off: switch it on (top right) to fix the tempo on the MPC")
+            return
+        if L.recording:
+            self.message.emit("The MPC is recording: no changes now")
+            return
+        if lst.used is None or lst.busy or not lst.entries:
+            self.message.emit("The sequences list isn't read yet: try again in a moment")
+            return
+        cur = self.live.seq["tempo"] if self.live.seq and self.live.seq.get("tempo") else 120.0
+        bpm = self._ask_tempo(cur)
+        if bpm is None:
+            return
+        new = S.tempo_bytes(bpm)
+        bpm = struct.unpack("<H", new)[0] / 10
+        items, change = [], []
+        for n, e in sorted(lst.entries.items()):
+            if e["tempo_raw"] == new:
+                continue
+            items.append((e["addr"] + S.NUM_OFF, bytes([n]), bytes([n])))      # check: still sequence n here
+            items.append((e["addr"] + S.TEMPO_OFF, e["tempo_raw"], new))
+            change.append(n)
+        total = len(lst.entries)
+        if not change:
+            self.message.emit(f"All {total} sequences are already at {bpm:.1f} BPM")
+            return
+        if not self._confirm(f"Set all {total} sequences to {bpm:.1f} BPM?\n{len(change)} of them change "
+                             f"({', '.join(f'{n:02d}' for n in change[:12])}{' …' if len(change) > 12 else ''}).\n\n"
+                             "(Only the MPC's memory: SAVE on the MPC to keep it.)", "Fix tempo"):
+            return
+
+        def done(ok, written):
+            self.seqs.refresh()
+            if ok:
+                self.message.emit(f"Fix tempo: {written} sequence(s) now at {bpm:.1f} BPM")
+        if self.live.write_abs(items, f"Fix tempo: {len(change)} sequence(s) → {bpm:.1f} BPM on the MPC", done):
+            self.message.emit(f"Fix tempo: setting {len(change)} sequence(s) to {bpm:.1f} BPM on the MPC…")
+
     def _ask_name(self, title, current):
         """Ask for a name (tests replace this). None = cancelled."""
         text, ok = QInputDialog.getText(self, title, f"New name (max {S.NAME_MAX} characters):", text=current)
@@ -3447,6 +3649,9 @@ class SeqTrackPage(QWidget):
         return None
 
     def _seq_op(self, kind, a, b):
+        if kind == "fixtempo":
+            self._fix_tempo()
+            return
         why = self._seq_op_why()
         if why:
             self.message.emit(why)

@@ -28,6 +28,7 @@
 #     1A/1C/1E NOTE_ADD / NOTE_DEL / NOTE_MOVE (v13, duncehat): see the v13 block below (only with the MPC stopped)
 #     20 SEQ_OP (v14, duncehat): new / copy / delete a sequence with the OS's own routines (see the v14 block below)
 #     22 TRACK_OP (v15, duncehat): mute / solo a track, the MPC's solo switch, page redraw (see the v15 block below)
+#     24 USB_OP (v16, duncehat): LOAD page USB mode on / off without pulling the cable (see the v16 block below)
 #   Una risposta alla volta (il Mac aspetta prima di mandare la richiesta dopo); parte appena c'e' posto nella coda TX.
 # Display: copia dell'OS LCD_OBJ+0x28 (32 byte: codici CGRAM 0..7, ASCII, >= 0x80 -> 0x7F).
 import sys, os, struct
@@ -65,7 +66,7 @@ MBSEQ, CPART, CACT, CN, CHOPF = [pg.alloc_slot() for _ in range(5)]   # tagli: s
 pg.defaults[MBSEQ] = -1
 LASTCUR, PSEQ = pg.alloc_slot(), pg.alloc_slot(default=-1)   # cursore mandato, contatore ascolto mandato
 RXQ, RXQ_END, RXWR = 0x8848CBF8, 0x8848CC77, 0x881C067C
-VER = 15                  # v15: TRACK_OP (mute / solo / solo switch / redraw with the OS's own routines).  v13 (duncehat fork): NOTE_ADD / NOTE_DEL / NOTE_MOVE, see note_subs (v12: TX copy in pieces)
+VER = 17                  # v17: USB_OP writes the USB control register like JJOS (2nd connect works). v16: USB_OP (USB mode on / off without a cable pull).  v15: TRACK_OP (mute / solo / solo switch / redraw with the OS's own routines).  v13 (duncehat fork): NOTE_ADD / NOTE_DEL / NOTE_MOVE, see note_subs (v12: TX copy in pieces)
 DIN_CHUNK = 16            # bytes copied per blocked stretch (v11: the whole packet, up to 70 B)
 # v8 (2026-10-16) VISTE (docs/PROTOCOL.md §4.2): ogni vista viva della cassetta B+VBOX_OFF (battito < VALIVE) e' mandata
 #   quando il suo seq cambia e ogni VKEEP:  F0 7D 30 vista ver seq parte nparti <packed7 di <= VPART_B byte> chk F7
@@ -551,6 +552,105 @@ def trk_subs(m):
     a.movl_pool('ms_chk', 2); a.jmp(2); a.nop()
     m.pool_jump()
 
+# v16 (duncehat, 2026-12-23) USB: switch the LOAD page's USB mode on / off from the app, WITHOUT pulling the cable.
+#   Firmware RE (claude/usb-findings-2026-12-23.md): the MPC500 has no separate USB page. USB is function 3 of the
+#   LOAD page's Type field (byte 0x881C3F5C: 0 Load, 1 Save, 2 Delete, 3 USB, 4 Format). Its "changed" handler
+#   0x884D3E6E does everything: -> 3 = USB enter 0x884D39FA (card to USB 0x884A5DB8, USB start 0x884F2B58,
+#   0x881C3F58 = 1); away from 3 = USB leave 0x884D3A1C (0x881C3F58 = 0, USB stop 0x884F2B94 = soft disconnect,
+#   card remount 0x884A5DC0) + file list again. The stock OS only gets there after a cable pull, because the page
+#   handler 0x884D4074 swallows keys and the wheel while the USB cable bit (0xA4000241 bit 3) is set. We set the byte
+#   and call the same handler, exactly like the OS does on page enter. Only on the LOAD page; fixed OS calls only.
+#   SAFETY: the app must have ejected the drive in Windows BEFORE it sends EXIT (the card goes back to the MPC).
+#     24 USB_OP F0 7D 24 id op chk F7    op 1 ENTER (Type -> USB), 2 EXIT (Type -> Load), 3 STATUS (changes nothing)
+#   reply F0 7D 25 id status flags mode chk F7: status 0 ok, 3 bad request, 8 MPC not on the LOAD page, 9 already
+#   in (ENTER) / not in (EXIT) USB mode; flags bit 0 = USB on (0x881C3F58), bit 1 = cable bit, bit 2 = LOAD page
+#   open; mode = 0x881C3F5C afterwards.
+USB_OP, USB_LEN = 0x24, 5                                          # RXN = 7D 24 id op chk
+UOP_ENTER, UOP_EXIT, UOP_STATUS = 1, 2, 3
+ST_PAGE, ST_STATE = 8, 9
+LS_HANDLER, LS_MODE, LS_USBON, LS_WASUSB = 0x884D4074, 0x881C3F5C, 0x881C3F58, 0x881C40D4
+LS_FIELD, LS_MODE_USB = 0x884D3E6E, 3                              # Type field "changed" handler
+USB_REG1 = 0xA4000241                                              # bit 3 = cable (what the OS tests at 0x884F2BBE)
+# v17 (2026-12-23 HW): the stock USB stop / start never touch the u16 USB control register 0xA4000234; only power-on
+#   writes 1 there (0x884A4BD4). So after our EXIT the PC never mounted the card again (2nd ENTER: MPC "Connected",
+#   no drive) until the cable was replugged. JJOS (jv316 0x884A71E8 / 0x884A717E) writes 2 before its stop and 1 before
+#   its start: we do the same around the OS's own enter / leave. 1 = USB function on, 2 = off (power-on init
+#   0x884F2ABA also clears bit 1 and sets bit 0).
+USB_CTRL, USB_CTRL_ON, USB_CTRL_OFF = 0xA4000234, 1, 2
+PAGE_HANDLER_OFF = 0x30                                            # page object +0x30 = its event handler
+
+def usb_subs(m):
+    """v16: ms_usb = USB_OP (continues ms_cmd's dispatcher: r10 = reply, after F0 7D 25 id). OS calls keep r8-r14:
+    r11 = op, r12 = LOAD page open (0/1), r13 = new mode, r14 = status. Ends at ms_chk."""
+    a = m.a
+    e_bad, e_page, e_state, chg, rep_ = [m.newlabel(x) for x in ('ubad', 'upag', 'usta', 'uchg', 'urep')]
+    u_ent, u_ext = m.newlabel('uent'), m.newlabel('uext')
+    def os_call(addr): m.imm32(addr, 2); a.jsr(2); a.nop()
+    def rxb(off, rd): m.imm32(RXBUF + off, 1); a.movb_ld(1, rd); a.extu_b(rd, rd)
+
+    a.deflabel('ms_usb')
+    ld(m, RXN, 0); a.mov_imm(USB_LEN, 1); a.cmpeq(1, 0); m.bf_far(e_bad)
+    m.imm32(RXBUF + 1, 1); a.mov_imm(0, 3); a.mov_imm(USB_LEN - 2, 4)                 # chk = XOR RXBUF[1..3] & 0x7F
+    xl = m.newlabel('uxl'); a.deflabel(xl)
+    a.movb_ld(1, 0); a.extu_b(0, 0); a.xor_rr(0, 3); a.add_imm(1, 1); a.dt(4); a.bf_lbl(xl)
+    a.movb_ld(1, 4); a.extu_b(4, 4); a.mov_rm_rn(3, 0); a.and_imm(0x7F); a.cmpeq(4, 0); m.bf_far(e_bad)
+    rxb(3, 11)
+    a.mov_imm(0, 12); np_ = m.newlabel('unp')                                             # r12 = LOAD page open?
+    m.imm32(EVQ + 0x68, 1); a.movl_ld(1, 0); a.tst_rr(0, 0); a.bt_lbl(np_)
+    a.movl_ld_disp(0, PAGE_HANDLER_OFF, 0); m.imm32(LS_HANDLER, 1); a.cmpeq(1, 0); a.movt(12)
+    a.deflabel(np_)
+    m.pool_jump()
+    a.mov_imm(ST_OK, 14)
+    a.mov_imm(UOP_STATUS, 0); a.cmpeq(0, 11); m.bt_far(rep_)
+    a.mov_imm(UOP_ENTER, 0); a.cmpeq(0, 11); m.bt_far(u_ent)
+    a.mov_imm(UOP_EXIT, 0); a.cmpeq(0, 11); m.bt_far(u_ext)
+    a.bra_lbl(e_bad); a.nop()
+    m.pool_jump()
+
+    a.deflabel(u_ent)                                                                     # not in USB mode yet
+    a.tst_rr(12, 12); m.bt_far(e_page)
+    m.imm32(LS_MODE, 1); a.movb_ld(1, 0); a.extu_b(0, 0);
+    a.mov_imm(LS_MODE_USB, 2); a.cmpeq(2, 0); m.bt_far(e_state)
+    m.imm32(LS_USBON, 1); a.movl_ld(1, 0); a.tst_rr(0, 0); m.bf_far(e_state)
+    a.mov_imm(LS_MODE_USB, 13); a.movl_pool(chg, 2); a.jmp(2); a.nop()
+    m.pool_jump()
+
+    a.deflabel(u_ext)                                                                     # in USB mode
+    a.tst_rr(12, 12); m.bt_far(e_page)
+    m.imm32(LS_MODE, 1); a.movb_ld(1, 0); a.extu_b(0, 0); a.mov_imm(LS_MODE_USB, 2); a.cmpeq(2, 0); m.bf_far(e_state)
+    a.mov_imm(0, 13); a.movl_pool(chg, 2); a.jmp(2); a.nop()
+    m.pool_jump()
+
+    # ---- change the Type field like the OS: byte first, then its handler with {u16 18, u16 0, u32 mode}, r4 = 0
+    #      (the call the page itself makes on page enter, 0x884D4344), then draw the page ----
+    a.deflabel(chg)
+    on_ = m.newlabel('uon'); m.imm32(USB_CTRL, 1)                                       # v17: like JJOS
+    a.mov_imm(USB_CTRL_ON, 0); a.mov_imm(LS_MODE_USB, 2); a.cmpeq(2, 13); a.bt_lbl(on_)
+    a.mov_imm(USB_CTRL_OFF, 0)
+    a.deflabel(on_); a.movw_st(0, 1)
+    m.imm32(LS_MODE, 1); a.movb_st(13, 1)
+    a.add_imm(-8, 15)
+    a.mov_imm(18, 0); a.movw_st(0, 15); a.mov_rm_rn(15, 1); a.add_imm(2, 1); a.mov_imm(0, 0); a.movw_st(0, 1)
+    a.movl_st_disp(13, 4, 15)
+    a.mov_imm(0, 4); a.mov_rm_rn(15, 5); os_call(LS_FIELD)
+    a.add_imm(8, 15)
+    os_call(OS_GUI); a.mov_rm_rn(0, 4); a.mov_imm(1, 5); os_call(OS_REDRAW)
+    a.mov_imm(ST_OK, 14); a.movl_pool(rep_, 2); a.jmp(2); a.nop()
+    m.pool_jump()
+
+    for lbl, st_ in ((e_bad, ST_BAD), (e_page, ST_PAGE), (e_state, ST_STATE)):
+        a.deflabel(lbl); a.mov_imm(st_, 14); a.movl_pool(rep_, 2); a.jmp(2); a.nop()
+    m.pool_jump()
+    a.deflabel(rep_)                                                                      # status, flags, mode
+    a.movb_st(14, 10); a.add_imm(1, 10)
+    m.imm32(LS_USBON, 1); a.movl_ld(1, 3); a.tst_rr(3, 3); a.movt(3); a.mov_imm(1, 0); a.xor_rr(0, 3)   # bit 0
+    m.imm32(USB_REG1, 1); a.movb_ld(1, 0); a.and_imm(8); a.shlr2(0); a.or_rr(0, 3)                    # bit 1
+    a.mov_rm_rn(12, 0); a.shll2(0); a.or_rr(0, 3)                                                       # bit 2
+    a.movb_st(3, 10); a.add_imm(1, 10)
+    m.imm32(LS_MODE, 1); a.movb_ld(1, 0); a.and_imm(0x7F); a.movb_st(0, 10); a.add_imm(1, 10)
+    a.movl_pool('ms_chk', 2); a.jmp(2); a.nop()
+    m.pool_jump()
+
 def fire(m):
     a = m.a
     call(m, 'ms_maint')
@@ -756,6 +856,9 @@ def inactive_and_subs(m):
     c18 = m.newlabel('c18'); a.mov_imm(0x18, 0); a.cmpeq(0, 13); m.bt_far(c18)
     a.mov_imm(0x40, 0); a.cmpeq(0, 13); n40 = m.newlabel('n40'); a.bf_lbl(n40); a.movl_pool('ms_act', 2); a.jmp(2); a.nop()   # lontano: salto assoluto
     a.deflabel(n40)
+    nus = m.newlabel('nus'); a.mov_imm(USB_OP, 0); a.cmpeq(0, 13); a.bf_lbl(nus)          # v16: USB_OP
+    a.movl_pool('ms_usb', 2); a.jmp(2); a.nop()
+    a.deflabel(nus)
     ntk = m.newlabel('ntk'); a.mov_imm(TRACK_OP, 0); a.cmpeq(0, 13); a.bf_lbl(ntk)        # v15: TRACK_OP
     a.movl_pool('ms_trk', 2); a.jmp(2); a.nop()
     a.deflabel(ntk)
@@ -1079,6 +1182,7 @@ def inactive_and_subs(m):
     note_subs(m)
     seq_subs(m)
     trk_subs(m)
+    usb_subs(m)
     a.deflabel('ms_end')
 pg.on_inactive(inactive_and_subs)
 
@@ -1693,6 +1797,69 @@ if __name__ == '__main__':
         assert not (seen_pc & {OS_TR_MUTE, OS_TR_SOLO, OS_REDRAW}), (name, seen_pc)
     print("  ok v15 refused without calling the OS: bad request 3 (chk, length, track 0/49, val 2, op, extra track/val),")
     print("     no current sequence 7")
+    # ---- v16 (duncehat) tests: USB_OP enter / exit / status, running the REAL OS Type-field handler 0x884D3E6E ----
+    # Real: the field handler, USB enter / leave (0x884D39FA / 0x884D3A1C), 0x884BFD74, the GUI getter. Stubbed (rts),
+    # calls + r4 recorded: everything that touches the USB block, the CF card or the screen objects.
+    U_STUBS = {0x884F2B58: 'usb start', 0x884F2B94: 'usb stop', 0x884A5DB8: 'card to usb', 0x884A5DC0: 'card remount',
+               0x884D38A2: 'file list', 0x884D392E: 'fields', 0x884D3DF0: 'save fields', 0x884EB638: 'field list',
+               0x884CCE9C: 'type gui', 0x884E6EAA: 'tab', OS_REDRAW: 'redraw'}
+    # the page check compares the page's handler pointer with LS_HANDLER: it must be the handler's FIRST instruction
+    # (2026-12-23 HW: v16 first had 0x884D4076, one push too late, so the LOAD page was never recognised)
+    fw_w = lambda a_: struct.unpack_from('<H', fw, a_ - OSRAM)[0]
+    assert fw_w(LS_HANDLER) & 0xF00F == 0x2006 and fw_w(LS_HANDLER - 2) & 0xF00F != 0x2006, hex(fw_w(LS_HANDLER))
+    for a_ in U_STUBS:
+        for i, w_ in enumerate((0x000B, 0x0009)): e.wr(a_ + 2 * i, w_, 2)
+    calls = []; ustep = e.step
+    def step_usb():
+        if e.pc in U_STUBS: calls.append((U_STUBS[e.pc], e.r[4]))
+        ustep()
+    e.step = step_usb
+    vbus = [0]; e.mmio_r[USB_REG1] = lambda a_: vbus[0]
+    e.mmio_w[USB_CTRL] = lambda a_, v_: calls.append(('ctrl %d' % v_, a_))
+    FAKEPAGE, OTHERPAGE = 0x88E31000, 0x88E31100
+    h.ram_w32(FAKEPAGE + PAGE_HANDLER_OFF, LS_HANDLER); h.ram_w32(OTHERPAGE + PAGE_HANDLER_OFF, 0x884D6A98)
+    def ureq(op, bad_chk=False, extra=False):
+        body = [0x7D, USB_OP, 92, op]; x = 0
+        for c in body[1:]: x ^= c
+        msg = [0xF0] + body + [(x ^ (1 if bad_chk else 0)) & 0x7F] + ([5] if extra else []) + [0xF7]
+        del calls[:]; r = ask(msg, USB_OP + 1, nf=12); x = 0
+        for c in r[1:-1]: x ^= c
+        assert r[2] == 92 and r[-1] == x & 0x7F and len(r) == 7, r
+        return r[3], r[4], r[5]
+    def uset(page, mode=0, on=0, was=0):
+        h.ram_w32(EVQ + 0x68, page); h.ram_w8(LS_MODE, mode); h.ram_w32(LS_USBON, on); h.ram_w32(LS_WASUSB, was)
+    names = lambda: [c[0] for c in calls]
+    uset(OTHERPAGE); assert ureq(UOP_STATUS) == (ST_OK, 0, 0) and not calls
+    assert ureq(UOP_ENTER) == (ST_PAGE, 0, 0) and not calls, calls
+    assert ureq(UOP_EXIT) == (ST_PAGE, 0, 0) and not calls
+    uset(0); assert ureq(UOP_ENTER)[0] == ST_PAGE and not calls                       # no page at all
+    uset(FAKEPAGE, mode=1); vbus[0] = 8
+    assert ureq(UOP_STATUS) == (ST_OK, 6, 1) and not calls                             # cable bit + LOAD page, Save
+    st_ = ureq(UOP_ENTER)
+    assert st_ == (ST_OK, 7, LS_MODE_USB), st_
+    assert h.ram_r32(LS_USBON) == 1 and h.ram_r32(LS_WASUSB) == 1, (h.ram_r32(LS_USBON), h.ram_r32(LS_WASUSB))
+    n_ = names(); assert 'card to usb' in n_ and 'usb start' in n_ and 'usb stop' not in n_ and 'card remount' not in n_, n_
+    assert n_.index('card to usb') < n_.index('usb start') and n_[-1] == 'redraw', n_
+    assert n_[0] == 'ctrl 1' and n_.count('ctrl 1') == 1 and 'ctrl 2' not in n_, n_          # v17: on before start
+    assert ('usb start', 0x884A520C) in calls and ('card to usb', 0x881C6288) in calls, calls
+    print("  ok v16 USB_OP ENTER: Type -> USB via the OS field handler: card handed to USB, then USB start, flags set")
+    assert ureq(UOP_ENTER) == (ST_STATE, 7, LS_MODE_USB) and not calls                # already on
+    st_ = ureq(UOP_EXIT); assert st_ == (ST_OK, 6, 0), st_
+    assert h.ram_r32(LS_USBON) == 0 and h.ram_r32(LS_WASUSB) == 0
+    n_ = names(); assert n_.index('usb stop') < n_.index('card remount') and 'usb start' not in n_, n_
+    assert ('usb stop', 0x884A520C) in calls and ('card remount', 0x881C6288) in calls and ('file list', 1) in calls, calls
+    assert n_[-1] == 'redraw', n_
+    assert n_[0] == 'ctrl 2' and n_.count('ctrl 2') == 1 and 'ctrl 1' not in n_, n_          # v17: off before stop
+    print("  ok v17 USB control register: 1 before USB start, 2 before USB stop (like JJOS), written once each")
+    print("  ok v16 USB_OP EXIT with the cable still in: USB stop (soft disconnect), card remount, file list, Type = Load")
+    assert ureq(UOP_EXIT) == (ST_STATE, 6, 0) and not calls                           # already off
+    uset(FAKEPAGE, mode=LS_MODE_USB, on=1, was=1)
+    for name, want, kw in (("chk", ST_BAD, dict(bad_chk=True)), ("length", ST_BAD, dict(extra=True))):
+        st_ = ureq(UOP_EXIT, **kw); assert st_[0] == want and not calls and h.ram_r32(LS_USBON) == 1, (name, st_)
+    st_ = ureq(9); assert st_[0] == ST_BAD and not calls and e.rd(LS_MODE, 1) == LS_MODE_USB
+    print("  ok v16 refused without calling the OS: other page / no page 8, already on / off 9, bad request 3 (chk, length, op)")
+    del e.mmio_r[USB_REG1]; del e.mmio_w[USB_CTRL]
+    e.step = ustep
     e.step = step_sr
     e.step = step0
     if os.environ.get('O5_FIXTURE'):

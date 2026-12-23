@@ -58,9 +58,9 @@ def glyph(ch):
 
 
 # MPC character codes -> glyph. ASCII is ASCII; the rest comes from the HD44780 ROM and the OS's custom characters.
-# Codes below 0x20 are CGRAM characters the OS draws itself. Seen on the main screen: the tempo note.
-# The exact byte is not confirmed yet, so every unknown low code is drawn as the note and reported in the status bar.
-CODE_MAP = {0x7E: "→", 0x7F: "←", 0xFF: "█", 0x06: "▫", 0x07: "▪", 0x0E: "▪", 0x16: "▫"}
+# Codes below 0x20 are CGRAM characters the OS draws itself. 0x01 = the tempo note on the MAIN screen
+# (HW 2026-12-23: real MPC, '001.01 ♩:120.0 A'). Any other unknown low code is drawn as '?' and reported once.
+CODE_MAP = {0x01: "♩", 0x7E: "→", 0x7F: "←", 0xFF: "█", 0x06: "▫", 0x07: "▪", 0x0E: "▪", 0x16: "▫"}
 
 
 def char_for_code(code):
@@ -70,5 +70,5 @@ def char_for_code(code):
     if 32 <= code < 127:
         return chr(code), False
     if code < 32:
-        return "♩", True
+        return "?", True
     return "?", True

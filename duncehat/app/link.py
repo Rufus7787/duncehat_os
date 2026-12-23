@@ -16,6 +16,7 @@ import time
 
 from PySide6.QtCore import QObject, QThread, Signal, QTimer
 
+import lcdfont
 import protocol as P
 
 PORT_HINTS = ("u2midi", "mpc500", "mpc")
@@ -227,6 +228,8 @@ class LinkWorker(QThread):
             body = P.encode_seq_op(r.rid, *r.args)
         elif r.kind == "track_op":
             body = P.encode_track_op(r.rid, *r.args)
+        elif r.kind == "usb_op":
+            body = P.encode_usb_op(r.rid, *r.args)
         else:
             return
         r.sent_at = time.perf_counter()
@@ -260,10 +263,17 @@ class Link(QObject):
     sent = Signal(str)                   # human readable: "PLAY", "SHIFT+STOP", "PAD 5 (A05) vel 100", "DATA +3"
     lcd_unknown = Signal(int)
     peek_reply = Signal(str, dict)       # replies to PEEK/POKE tagged "seq…" (seqread.py, seqtrack.py)
+    usb_reply = Signal(str, dict)        # replies to USB_OP tagged "usb:…" (usb.py), timeouts included
+    dbg_reply = Signal(str, dict)        # replies tagged "dbg:…" (debugserver.py read-only peek)
 
     PAD_ROUTES = ("event+note", "event", "note")
 
     LEVEL_KEYS = ("FULL_LEVEL", "LEVELS_12")
+    # Keys that start the sequencer. While the app is switching sequence (seqtrack SeqSelect turns the DATA wheel
+    # 01 -> 02 -> 03), one of these would start whatever sequence the wheel is passing (chaos test 2026-12-22:
+    # PLAY mid-switch = the MPC played the empty 02). So they wait until the switch is done (`hold_start`).
+    START_KEYS = ("PLAY", "PLAY_START", "REC_PLAY", "OVERDUB_PLAY")
+    HOLD_MAX = 5.0                       # s: never hold a start key longer than this (then it goes anyway)
     # app LED attribute -> MPC LED index (P.IN_LED_*): filled in as we confirm them on the hardware (--led-debug)
     LED_MAP = {"rec": P.LED_REC, "overdub": P.LED_OVERDUB, "full_level": P.LED_FULL_LEVEL, "playing": P.LED_PLAY,
                "levels12": P.LED_12_LEVELS}        # Q-LINK AFTER: not mapped yet (still follows our own presses)
@@ -307,6 +317,12 @@ class Link(QObject):
         self._lcd_last = None            # LCD text as last received, and when it last changed
         self._lcd_at = 0.0
         self._lcd_checked = False        # did we already do the "LCD went still" LED check?
+        self.hold_start = None           # callable -> True while start keys must wait (set by seqtrack.py)
+        self._held = []                  # [(press?, name, shift)] start-key events waiting, in order
+        self._held_since = 0.0
+        self._hold_timer = QTimer(self)
+        self._hold_timer.setInterval(30)
+        self._hold_timer.timeout.connect(self._flush_held)
         self._caps = QTimer(self)
         self._caps.timeout.connect(self._subscribe)
         self._leds_timer = QTimer(self)
@@ -317,6 +333,11 @@ class Link(QObject):
         self.stop()
         demo, i, o = self.demo, self.in_name, self.out_name
         factory = (lambda: VirtualTransport()) if demo else (lambda: MidoTransport(i, o))
+        if demo:                                      # DUNCEHAT_CHAOS=1: a badly behaved virtual MPC (chaos.py)
+            from chaos import ChaosTransport, chaos_settings
+            cfg = chaos_settings()
+            if cfg:
+                factory = lambda: ChaosTransport(cfg)
         self.worker = LinkWorker(factory)
         self.worker.message.connect(self._on_message)
         self.worker.midi_in.connect(self._on_midi_in)
@@ -371,7 +392,42 @@ class Link(QObject):
             self.status.emit("MPC recording: app background traffic paused (so it doesn't get recorded)" if q
                              else "link up · background traffic back on", "wait" if q else "ok")
 
+    # ---- start keys wait while the app switches sequence (see START_KEYS)
+    def _must_hold(self, name):
+        if name not in self.START_KEYS:
+            return False
+        if self._held:                   # something is waiting already: stay in order behind it
+            return True
+        return bool(self.hold_start and self.hold_start())
+
+    def _hold(self, press, name, shift):
+        if not self._held:
+            self._held_since = time.perf_counter()
+            self._hold_timer.start()
+        self._held.append((press, name, shift))
+
+    def _flush_held(self):
+        waited = time.perf_counter() - self._held_since
+        if self.hold_start and self.hold_start() and waited < self.HOLD_MAX:
+            return
+        self._hold_timer.stop()
+        held, self._held = self._held, []
+        for press, name, shift in held:
+            (self._press_now if press else self._release_now)(name, shift)
+
     def press(self, name, shift=False):
+        if self._must_hold(name):
+            self._hold(True, name, shift)
+            return
+        self._press_now(name, shift)
+
+    def release(self, name, shift=False):
+        if name in self.START_KEYS and self._held:   # its press is still waiting: the release goes after it
+            self._hold(False, name, shift)
+            return
+        self._release_now(name, shift)
+
+    def _press_now(self, name, shift=False):
         if self._quiet:
             self._resync = True
         if name in self.LEVEL_KEYS and not shift:
@@ -381,7 +437,7 @@ class Link(QObject):
         self._req("event", (P.EV_PRESS, code, 0))
         self._track_leds(name, shift)
 
-    def release(self, name, shift=False):
+    def _release_now(self, name, shift=False):
         if name in self.LEVEL_KEYS and not shift:
             self._level_release(name)
             return
@@ -573,9 +629,10 @@ class Link(QObject):
     def peek(self, addr, n, tag):
         self._req("peek", (addr, n), tag, tries=2, timeout=0.6)
 
-    def poke(self, addr, data, tag):
-        """Write up to 32 bytes of the MPC's RAM (never flash). Only for code that checks allow_writes first."""
-        self._req("poke", (addr, list(data)), tag, tries=2, timeout=0.6)
+    def poke(self, addr, data, tag, tries=2):
+        """Write up to 32 bytes of the MPC's RAM (never flash). Only for code that checks allow_writes first.
+        tries=1 for writes that must never land twice (a resend after a slow reply would repeat them)."""
+        self._req("poke", (addr, list(data)), tag, tries=tries, timeout=0.6)
 
     # MIDI Screen v13: add / remove / move a note in the current sequence (seqtrack.py LiveSeq.edit_structure).
     # tries=1 on purpose: if the reply got lost, sending it again could add the note twice. A timeout = read again.
@@ -597,6 +654,16 @@ class Link(QObject):
     # value it already has changes nothing in the OS, so one resend after a lost reply is harmless.
     def track_op(self, op, track, val, tag):
         self._req("track_op", (op, track, val), tag, tries=2, timeout=1.0)
+
+    # MIDI Screen v16: LOAD page USB mode on / off without a cable pull. tries=1 for ENTER / EXIT: a second EXIT
+    # after a lost reply is refused anyway (status 9), but never resend a card hand-over blindly. STATUS may resend.
+    def usb_op(self, op, tag):
+        self._req("usb_op", (op,), tag, tries=2 if op == P.UOP_STATUS else 1, timeout=3.0)
+
+    @property
+    def usb_ops(self):
+        """True when MIDI Screen on the MPC knows USB_OP (v16)."""
+        return (self.version or 0) >= P.USBOPS_VERSION
 
     @property
     def track_ops(self):
@@ -651,7 +718,7 @@ class Link(QObject):
                 self._lcd_at = time.time()
                 self._lcd_checked = False
             for c in d["codes"]:
-                if c < 32 and c not in (0x06, 0x07, 0x0E, 0x16) and c not in self.seen_unknown:
+                if c < 32 and lcdfont.char_for_code(c)[1] and c not in self.seen_unknown:   # one list: lcdfont.CODE_MAP
                     self.seen_unknown.add(c)
                     self.lcd_unknown.emit(c)
             self.display.emit(d["codes"], d["cursor"])
@@ -680,6 +747,12 @@ class Link(QObject):
         self.peek(base + 32, 16, "notes1")
 
     def _on_reply(self, tag, d):
+        if tag.startswith("dbg:"):
+            self.dbg_reply.emit(tag, d)
+            return
+        if tag.startswith("usb:"):
+            self.usb_reply.emit(tag, d)
+            return
         if tag.startswith("seq"):               # "seq:" = SeqReader, "seqw:" = LiveSeq (seqtrack.py)
             self.peek_reply.emit(tag, d)
             return

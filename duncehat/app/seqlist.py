@@ -23,7 +23,7 @@ The two halves of this file, like seqread.py:
 """
 import struct
 
-from PySide6.QtCore import QObject, Signal, Qt
+from PySide6.QtCore import QObject, Signal, Qt, QTimer
 from PySide6.QtGui import QColor, QFont
 from PySide6.QtWidgets import (QWidget, QVBoxLayout, QHBoxLayout, QLabel, QPushButton, QCheckBox, QTreeWidget,
                                QTreeWidgetItem, QHeaderView, QProgressBar, QMenu)
@@ -36,6 +36,8 @@ ARENA_SIZE = S.ARENA_HI - S.ARENA_LO
 MAX_BLOCKS = 400                      # safety cap for the walk (the OS can't have more; protects against garbage)
 READ1 = S.PEEK_MAX                    # first PEEK: bytes 0x00..0x1F (size, name, number, bars)
 READ2 = S.TEMPO_OFF + 2 - READ1       # second PEEK: the tempo (0x20, 0x21)
+RETRIES = 2                           # a walk that hits a block mid-change (size grew/shrank while we walked) is
+RETRY_MS = 500                        # walked again, after a short wait, before the panel says "not complete"
 
 
 def parse_entry(addr, b):
@@ -43,6 +45,7 @@ def parse_entry(addr, b):
     h = S.parse_header(bytes(b[:S.HEAD_LEN]).ljust(S.HEAD_LEN, b"\0"))
     h["num"] = b[S.NUM_OFF]
     h["addr"] = addr
+    h["tempo_raw"] = bytes(b[S.TEMPO_OFF:S.TEMPO_OFF + 2])          # as stored: Fix Tempo checks it is still there
     return h
 
 
@@ -83,14 +86,32 @@ class SeqList(QObject):
             self._again = True               # asked again mid-walk: walk once more when this one ends
             return
         self.busy, self._again = True, False
+        self._tries = 0
+        self._walk()
+
+    def _walk(self):
         self._new, self._other, self._n = {}, [], 0
         self.addr = S.ARENA_LO
         self._ask()
+
+    def _retry(self):
+        if self.link.recording:              # started recording meanwhile: no background SysEx now
+            self._tries = RETRIES
+            self._finish("MPC is recording: list not read")
+            return
+        self._walk()
 
     def _ask(self):
         self.link.peek(self.addr, READ1, "seql:h")
 
     def _finish(self, error=None):
+        # Most failures mean the chain changed while we walked it (a note added / removed, a take recorded, a
+        # sequence copied): that is over in a moment. Walk again (busy stays True) before giving up. Seen in the
+        # chaos test 2026-12-22: the walk read a block's END marker 0x7FFFFFFF as the next block's size.
+        if error is not None and self._tries < RETRIES:
+            self._tries += 1
+            QTimer.singleShot(RETRY_MS, self._retry)
+            return
         self.busy = False
         if error is None:
             self.entries, self.other = self._new, self._other
@@ -144,7 +165,7 @@ class SeqPanel(QWidget):
     picked = Signal(int)                      # a row was clicked: sequence number
     play_next = Signal()                      # "▶ now": play the queued sequence right away ([STEP>])
     cancel_next = Signal()                    # "✕": cancel the queue ([<STEP])
-    op_requested = Signal(str, int, int)      # right-click menu: ("new" | "copy" | "delete", a, b)
+    op_requested = Signal(str, int, int)      # right-click menu: ("new" | "copy" | "delete" | "fixtempo", a, b)
 
     COLS = ("#", "Name", "Bars", "BPM", "Events")
 
@@ -156,6 +177,7 @@ class SeqPanel(QWidget):
         self.current = None                   # MPC's current sequence number (as last shown)
         self.next = 0                         # queued next sequence (0 = none)
         self.can_op = lambda: None            # the page sets it: None = new / copy / delete possible, else why not
+        self.can_fix = lambda: None           # the same for Fix tempo (allowed while playing)
 
         lay = QVBoxLayout(self)
         lay.setContentsMargins(8, 8, 4, 4)
@@ -359,6 +381,12 @@ class SeqPanel(QWidget):
             off(menu)
             menu.addSeparator()
             menu.addAction(why).setEnabled(False)
+        if E:                                                 # plain header writes: also fine while playing
+            menu.addSeparator()
+            f = menu.addAction(f"Fix tempo: all {len(E)} sequences to one BPM…")
+            f.setToolTip("Like SEQ EDIT → Fix tempo on the MPC: every sequence in memory gets the same tempo")
+            f.triggered.connect(lambda _c=False: self.op_requested.emit("fixtempo", 0, 0))
+            f.setEnabled(self.can_fix() is None)
         return menu
 
     def _menu(self, pos):
